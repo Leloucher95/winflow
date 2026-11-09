@@ -21,7 +21,7 @@ Projet personnel : l'objectif v1 est un outil que l'auteur utilise **réellement
 | Déclencheur | `FileAppeared` : un fichier est créé dans un dossier, ou y est déplacé/renommé. Option récursive. |
 | Conditions | Extension, nom contient, nom correspond à un glob, taille min, taille max. Combinaison **toutes** (ET) ou **au moins une** (OU). |
 | Actions | Renommer (gabarit), Déplacer, Copier, Convertir en PDF, Notifier. Exécutées en séquence, chaque action reçoit le chemin produit par la précédente. |
-| UI | Liste des règles (activer/désactiver), éditeur Quand/Si/Alors en formulaire, aperçu du renommage, historique des exécutions, état de l'agent. |
+| UI | Liste des règles (activer/désactiver), éditeur Quand/Si/Alors en formulaire, aperçu du renommage, **simulation d'une règle sur un fichier réel** (§6.5), historique des exécutions, état de l'agent. |
 | Agent | Processus utilisateur en arrière-plan, lancé à l'ouverture de session. |
 | Stockage | SQLite local. |
 
@@ -116,7 +116,9 @@ pub enum Action {
 }
 ```
 
-Sérialisation JSON : `serde` avec `#[serde(tag = "type", rename_all = "camelCase")]` sur les enums et `rename_all = "camelCase"` sur les structs. Les types TypeScript sont **générés** par `ts-rs` dans `apps/desktop/src/bindings/`. Ils ne sont jamais écrits à la main.
+> **Évolution prévue :** une règle linéaire comme celle-ci est un cas particulier de graphe (déclencheur → condition → action 1 → … → action n). Les garanties qui permettent de passer plus tard à un éditeur en nœuds sans perdre les règles existantes sont décrites au §14.
+
+Sérialisation JSON : `serde` avec `#[serde(tag = "type", rename_all = "camelCase")]` sur les enums et `rename_all = "camelCase"` sur les structs ; sur les enums, `rename_all_fields = "camelCase"` est aussi nécessaire (`rename_all` ne renomme que les variantes, pas leurs champs). Les types TypeScript sont **générés** par `ts-rs` dans `apps/desktop/src/bindings/`. Ils ne sont jamais écrits à la main.
 
 ### 5.2 Validation (`Rule::validate`)
 
@@ -140,7 +142,7 @@ CREATE TABLE rules (
   id          INTEGER PRIMARY KEY,
   name        TEXT    NOT NULL,
   enabled     INTEGER NOT NULL,
-  definition  TEXT    NOT NULL,   -- JSON {trigger, matchMode, conditions, actions}
+  definition  TEXT    NOT NULL,   -- JSON {schemaVersion, trigger, matchMode, conditions, actions}
   created_at  TEXT    NOT NULL,   -- RFC 3339
   updated_at  TEXT    NOT NULL
 );
@@ -170,7 +172,7 @@ Emplacement : `%APPDATA%\Winflow\` (`dirs::data_dir()/Winflow`), surchargeable p
 1. **Watcher** (`notify` + `notify-debouncer-full`, fenêtre 500 ms) : émet un chemin pour toute création ou renommage-vers d'un **fichier** dans un dossier surveillé.
 2. **Filtre** : ignore les fichiers temporaires et système (`~$*`, `.~lock.*#`, `*.tmp`, `*.crdownload`, `*.part`, `*.partial`, `desktop.ini`, `Thumbs.db`).
 3. **Anti-boucle** : ignore tout chemin que le moteur lui-même a produit dans les **10 dernières secondes** (`RecentWrites`).
-4. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms** et (Windows) que le fichier soit ouvrable en accès exclusif. Délai max **60 s**, sinon échec enregistré. Si le fichier disparaît pendant l'attente : abandon silencieux.
+4. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms** et (Windows) que le fichier soit ouvrable en accès exclusif. Délai max **60 s**. Si le fichier disparaît pendant l'attente : abandon silencieux. Si le délai expire : échec enregistré (§6.1-7), attribué à la première règle active (id croissant) dont le déclencheur couvre le chemin, car un `run` exige un nom de règle ; si aucune règle ne couvre le chemin, abandon silencieux.
 5. **Sélection** : parcourt les règles actives **par id croissant**. La **première** règle dont le déclencheur couvre le chemin et dont les conditions sont vraies est exécutée. Les suivantes sont ignorées (« la première règle gagne »).
 6. **Exécution** : actions en séquence, dans `spawn_blocking`. Arrêt à la première erreur (statut `failed`). Les fichiers produits sont ajoutés à `RecentWrites`.
 7. **Historique** : un `run` est enregistré pour chaque règle exécutée (`success` ou `failed`). Rien n'est enregistré quand aucune règle ne correspond.
@@ -203,6 +205,8 @@ Le gabarit de `Rename` produit le **nom sans extension** (l'extension d'origine 
 | `{modified}` / `{modified:FMT}` | date de dernière modification du fichier |
 | `{{` / `}}` | accolade littérale |
 
+Piège : dans un gabarit `Rename`, `{ext}` produit une double extension (`{name}.{ext}` → `scan.pdf.pdf`), puisque l'extension d'origine est ajoutée automatiquement. `{ext}` est surtout utile dans `Notify`.
+
 Jeton inconnu → `TemplateError::UnknownToken(nom)`. Accolade non fermée → `TemplateError::Unclosed`.
 
 ### 6.4 Assainissement des noms (Windows)
@@ -213,6 +217,12 @@ Jeton inconnu → `TemplateError::UnknownToken(nom)`. Accolade non fermée → `
 - si le résultat (insensible à la casse) vaut `CON PRN AUX NUL COM1…COM9 LPT1…LPT9`, ajoute `_` ;
 - chaîne vide → `_` ;
 - tronque à **200** caractères (marge sous `MAX_PATH`).
+
+### 6.5 Simulation
+
+Avant d'activer une règle, l'utilisateur peut la **simuler** sur un fichier de son choix (« Tester sur un fichier… »). La simulation évalue les conditions, puis calcule pour chaque action le chemin qu'elle produirait, avec les mêmes fonctions que l'exécution réelle (`plan_action`, partagée avec `apply`), y compris la résolution des collisions (§6.2). Elle n'écrit **rien** sur le disque : ni création de dossier, ni copie, ni conversion, ni notification.
+
+Limites assumées : le déclencheur est ignoré (le fichier d'essai peut être n'importe où) ; les collisions entre deux étapes d'une même chaîne sont approximatives, puisque le disque n'est pas modifié entre les étapes ; la présence d'un convertisseur PDF n'est pas vérifiée (l'éditeur l'indique déjà, §7).
 
 ## 7. Conversion PDF
 
@@ -251,7 +261,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 ## 10. Application desktop
 
 - Tauri 2, React 18 + TypeScript + Vite, Tailwind + shadcn/ui, Vitest + Testing Library.
-- Trois vues sans routeur : **Règles**, **Éditeur**, **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s).
+- Deux onglets sans routeur : **Règles** (la liste, d'où s'ouvre l'**Éditeur**) et **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s).
 - L'éditeur est un **formulaire en trois sections** (Quand / Si / Alors), pas un graphe : la cible est non technique.
 - Sélection de dossiers via `tauri-plugin-dialog`.
 - L'agent est embarqué comme `externalBin` (sidecar) et lancé en processus **détaché** (`DETACHED_PROCESS | CREATE_NO_WINDOW`) pour survivre à la fermeture de l'UI.
@@ -281,9 +291,102 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 
 ## 13. Roadmap après v1
 
-1. Déclencheur planifié (cron) + « exécuter maintenant » sur un dossier existant.
+1. Déclencheur planifié (cron) (voir aussi le point 8).
 2. Action « Exécuter un script » (PowerShell) avec avertissement explicite.
 3. Classement intelligent : OCR + extraction (fournisseur, date, montant) pour nommer les factures.
-4. Éditeur graphique React Flow avec branchements.
+4. Éditeur graphique React Flow avec branchements (préparé dès la v1, voir §14).
 5. Connecteurs HTTP / webhooks.
 6. Système de plugins (WASM).
+7. **Annuler une exécution** : l'historique garde déjà, pour chaque étape, l'entrée et la sortie ; l'annulation remet les fichiers déplacés ou renommés à leur place (en refusant si le fichier a changé depuis). Inspiré de Mouzi et FolderFresh.
+8. **« Exécuter maintenant »** sur les fichiers déjà présents dans un dossier, précédé de la simulation (§6.5) sur l'ensemble de ces fichiers. Aujourd'hui, une règle ne touche que les fichiers qui arrivent après sa création.
+9. **Exclusions par dossier** (fichier de motifs à la `.gitignore`) et **pause par dossier**, en complément de l'activation par règle.
+10. **Export / import de workflows** avec paramètres de dossiers, résumé lisible et activation manuelle (voir §15.7, phase 1).
+11. **Extensions et partage de workflows** : partage libre, puis soumission à un site, relecture et signature par l'administrateur (voir §15).
+
+## 14. Préparation de l'éditeur graphique (après la v1)
+
+Objectif : offrir plus tard un éditeur en nœuds, façon n8n, avec enchaînement et branchements, **sans réécrire le moteur et sans perdre les règles déjà créées**. Rien de ce chapitre n'est construit en v1, sauf les garanties du §14.3, qui coûtent peu et évitent une migration douloureuse.
+
+### 14.1 Principe
+
+Une règle v1 est un graphe dégénéré : `Déclencheur → Si (conditions) → Action 1 → … → Action n`. La conversion v1 → graphe est déterministe et sans perte. Le formulaire Quand/Si/Alors reste le « mode simple » et s'affiche tant que le graphe est une chaîne ; la vue graphe est une seconde vue sur les mêmes données, pas un second produit.
+
+### 14.2 Modèle cible (`schemaVersion` 2)
+
+- `nodes` : `{ id, kind: trigger | condition | action, config, position? }`. La configuration d'un nœud est exactement celle d'aujourd'hui (`Trigger`, `Condition`/`MatchMode`, `Action`).
+- `edges` : `{ from, port, to }`, avec les ports `out` (déclencheur, action) et `then` / `else` (nœud « Si »).
+- Contraintes de validation, en messages français : un seul déclencheur ; graphe acyclique ; une seule arête entrante par nœud (pas de fusion de branches) ; toute branche se termine sans erreur de configuration.
+- La donnée qui circule reste le chemin du fichier courant (§6.2). `Copy` reste une branche latérale qui ne change pas ce chemin.
+- Les ids de nœuds sont attribués **à la migration** (`n1`, `n2`, …) : la v1 n'a pas besoin d'en stocker.
+
+### 14.3 Garanties de compatibilité à respecter dès la v1
+
+1. **`definition` est versionné** : le JSON porte `schemaVersion` (1). Le store refuse une version supérieure à celle qu'il connaît (`UnsupportedSchema`) au lieu de la lire de travers. La migration v1 → v2 est une fonction du store.
+2. **Le moteur est découpé en trois briques** : évaluer *une* condition (`evaluate`), exécuter *une* action (`apply`, avec `plan_action` pour la simulation), exécuter *une chaîne* d'actions (`run_chain`). Un moteur de graphe n'est qu'un parcours qui appelle ces briques ; la simulation (§6.5) en profite aussi.
+3. **L'UI est découpée en trois couches** : état du brouillon (reducer pur `ruleDraft`), description des types d'éléments (registre `kinds`, avec libellé, valeur par défaut, résumé et formulaire de configuration) et vue (formulaire). Une vue graphe réutilise le reducer, le registre, la validation et les formulaires, qui deviennent le panneau de configuration d'un nœud.
+4. **Le registre est exhaustif pour le compilateur** (`Record<Action["type"], …>`) : ajouter une variante côté Rust sans la décrire pour l'UI casse `tsc`.
+5. **Les ajouts futurs sont additifs** : positions des nœuds, libellés, notes. Ils entrent dans le JSON avec une valeur par défaut serde, sans migration.
+
+### 14.4 Choix techniques prévus
+
+- Bibliothèque : React Flow (`@xyflow/react`), compatible avec React 18 et Tauri. Nœuds personnalisés dont le contenu vient du registre `kinds`. Aucune dépendance ajoutée en v1.
+- Positionnement initial d'une règle migrée : chaîne verticale calculée automatiquement.
+- Historique : `StepRecord` gagnera un `nodeId` optionnel en v2 ; en v1, l'identité d'une étape est son index.
+- Hors périmètre même après le graphe : boucles, fusion de branches, variables entre nœuds (à décider avec l'action « Exécuter un script » et l'OCR).
+
+## 15. Extensions et partage de workflows (tout à la fin de la feuille de route)
+
+> Chapitre de conception uniquement. Rien n'est construit en v1, qui n'a **aucun accès réseau** (§11). Cette fonctionnalité en suppose un, uniquement à la demande de l'utilisateur et jamais en arrière-plan.
+
+### 15.1 Idée
+
+Une **extension** n'est pas du code : c'est un **workflow empaqueté** (une règle ou, plus tard, un graphe, §14) avec un nom, une description, un auteur, une version et des paramètres. Elle ne peut faire que ce que les actions de Winflow savent faire. C'est ce qui rend la vérification humaine réaliste, et ce qui la distingue du système de plugins WASM du §13.6, qui exécuterait du vrai code.
+
+### 15.2 Deux circuits
+
+| | Partage libre | Extension validée |
+|---|---|---|
+| Qui publie | n'importe quel utilisateur | n'importe quel utilisateur, après relecture par l'administrateur |
+| Contrôle | aucun, l'utilisateur est averti | relecture manuelle puis **signature** |
+| Badge dans l'application | « Non vérifié » | « Vérifié » |
+| Installation | import d'un fichier ou d'un lien, règle créée **désactivée** | idem, depuis la galerie du site |
+
+### 15.3 Format d'un paquet
+
+Un fichier unique (`.winflow`, JSON ou archive) contenant :
+- un manifeste : `id`, `name`, `version`, `author`, `description`, `schemaVersion` (§14.3), la liste des types d'actions utilisés, et les convertisseurs requis ;
+- le workflow lui-même, dans le format de `definition` (§5.3) ;
+- des **paramètres** : un workflow partagé ne peut pas contenir `C:\Users\Juste\Entrée`. Les dossiers deviennent des paramètres nommés (`dossier_entree`, `dossier_classes`) que l'utilisateur renseigne à l'installation ;
+- pour une extension validée : l'empreinte du contenu et la signature de l'administrateur.
+
+### 15.4 Garde-fous à l'import (valables pour les deux circuits)
+
+1. La règle importée est **désactivée** tant que l'utilisateur ne l'a pas activée.
+2. Un **résumé lisible** s'affiche d'abord, produit par le registre `kinds` (§14.3) : « Ce workflow déplacera les fichiers `.pdf` de *Entrée* vers *Classés*, puis enverra une notification. »
+3. Les dossiers sont à choisir par l'utilisateur ; aucun chemin venu du paquet n'est utilisé tel quel.
+4. Les actions à risque sont signalées : suppression de l'original (`ConvertToPdf` sans conservation) et, un jour, scripts.
+5. L'utilisateur peut **simuler** (§6.5) le workflow importé sur un de ses fichiers avant de l'activer.
+6. Aucune mise à jour automatique : une nouvelle version d'une extension s'installe sur demande.
+
+### 15.5 Vérification et signature
+
+- L'administrateur dispose d'une file de relecture avec une liste de contrôle : actions utilisées, destinations et paramètres, suppressions, cohérence entre description et contenu, absence d'usurpation de nom ou de marque.
+- À la validation, le site signe l'empreinte du paquet (Ed25519). L'application embarque la **clé publique** et vérifie hors ligne ; toute modification du paquet invalide la signature.
+- La clé privée reste hors ligne, sur la machine de l'administrateur ; une procédure de rotation de clé est à prévoir.
+- Une **liste de révocation signée**, récupérable à la demande, permet de retirer une extension déjà publiée.
+
+### 15.6 Le site (projet séparé, hors de ce dépôt)
+
+Galerie des extensions validées, dépôt de paquets, file de modération, gestion des versions, signalements. L'application fonctionne sans compte ; seul le dépôt d'une extension en demande un. Technologie, hébergement et coût non décidés.
+
+### 15.7 Ordre de réalisation (chaque phase est utile seule)
+
+1. **Export / import de fichier** avec paramètres de dossiers, résumé lisible et règle importée désactivée. Aucun réseau.
+2. **Partage libre** par lien ou galerie, avec signalement.
+3. **Soumission, relecture et signature** de l'administrateur, badge « Vérifié », révocation.
+
+### 15.8 Prérequis et questions ouvertes
+
+- Prérequis déjà prévus : `definition` versionné (§14.3.1), registre `kinds` pour les résumés (§14.3.3), simulation (§6.5). Les paramètres de dossiers sont à concevoir avec le modèle de graphe.
+- L'action « Exécuter un script » (§13.2) ne doit **pas** être livrée avant ce modèle de confiance ; si elle l'est, elle sera exclue du partage libre.
+- À trancher plus tard : hébergement et coût du site ; responsabilité sur les contenus partagés librement (hébergés ou simplement échangés par fichier) ; licence des workflows partagés ; volume de relecture que l'administrateur peut absorber seul ; protection des données des comptes déposants.
