@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import * as api from "../../api";
@@ -9,6 +9,7 @@ import { AutostartToggle } from "./AutostartToggle";
 vi.mock("../../api", () => ({
   agentStatus: vi.fn(),
   startAgent: vi.fn(),
+  notifyAgentStopped: vi.fn(),
   getAutostart: vi.fn(),
   setAutostart: vi.fn(),
 }));
@@ -36,6 +37,30 @@ test("banner_shows_stopped_agent_and_starts_it", async () => {
   expect(
     await screen.findByText("Agent actif · 2 règle(s) · 1 dossier(s) surveillé(s)"),
   ).toBeInTheDocument();
+});
+
+test("un agent qui s'arrête déclenche une notification Windows, une seule fois", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  mocked.agentStatus.mockResolvedValueOnce(running).mockResolvedValue(null);
+  mocked.notifyAgentStopped.mockResolvedValue(undefined);
+  render(<AgentBanner />);
+  expect(await screen.findByText(/Agent actif/)).toBeInTheDocument();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(await screen.findByText("Agent arrêté")).toBeInTheDocument();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(mocked.notifyAgentStopped).toHaveBeenCalledTimes(1);
+  vi.useRealTimers();
+});
+
+test("pas de notification si l'agent était déjà arrêté à l'ouverture", async () => {
+  mocked.agentStatus.mockResolvedValue(null);
+  render(<AgentBanner />);
+  expect(await screen.findByText("Agent arrêté")).toBeInTheDocument();
+  expect(mocked.notifyAgentStopped).not.toHaveBeenCalled();
 });
 
 test("la case démarrage automatique appelle setAutostart", async () => {

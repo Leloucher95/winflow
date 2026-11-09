@@ -89,6 +89,7 @@ pub struct PlannedStep {
 pub const NOTE_UNCHANGED_NAME: &str = "Nom inchangé";
 pub const NOTE_CONVERSION_NOT_RUN: &str = "Conversion non exécutée en simulation";
 pub const NOTE_SOURCE_DELETED: &str = "L'original serait supprimé";
+pub const NOTE_ALREADY_PDF: &str = "Déjà au format PDF";
 
 /// Pure planning: never writes, and does not require `current` to exist (a later step of a simulated chain
 /// receives a path that does not exist yet). `modified` is the original file's modification time.
@@ -137,6 +138,14 @@ pub fn plan_action(
         }
         Action::ConvertToPdf { keep_source } => {
             let ext = parts.ext.clone().unwrap_or_default().to_lowercase();
+            if ext == "pdf" {
+                // Already a PDF: nothing to convert, the chain goes on with the same file.
+                return Ok(step(
+                    current.to_path_buf(),
+                    current.to_path_buf(),
+                    Some(NOTE_ALREADY_PDF.into()),
+                ));
+            }
             if !CONVERTIBLE_EXTENSIONS.contains(&ext.as_str()) {
                 return Err(ConvertError::Unsupported(ext).into());
             }
@@ -223,6 +232,12 @@ pub fn apply_with(
             Ok(placed(dst, true))
         }
         Action::ConvertToPdf { keep_source } => {
+            if plan.target == current {
+                return Ok(StepOutcome {
+                    output: plan.next,
+                    produced: vec![],
+                });
+            }
             let converter = ctx.converter.ok_or(ConvertError::NoConverter)?;
             // Never convert inside the watched folder: the converter's output would trigger rules.
             let work = tempfile::tempdir()?;

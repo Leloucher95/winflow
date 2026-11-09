@@ -232,7 +232,7 @@ Implémentations dans `platform`, ordre de détection :
 1. **Microsoft Word** (Windows uniquement), si la clé `HKEY_CLASSES_ROOT\Word.Application` existe. Pilotage par PowerShell + COM (`Documents.Open`, `SaveAs2` format `17`, `Quit`) via un script embarqué (`include_str!`).
 2. **LibreOffice** : `soffice --headless --convert-to pdf --outdir <out_dir> <input>`, cherché dans `C:\Program Files\LibreOffice\program\soffice.exe` puis dans le `PATH`.
 
-Extensions acceptées : `doc docx odt rtf`. Une autre extension → `ConvertError::Unsupported(ext)`. Délai max **120 s**, puis le processus est tué → `ConvertError::Timeout`. Aucun convertisseur → `ConvertError::NoConverter`, et l'UI l'indique dans l'éditeur (« Aucun convertisseur trouvé : installez Word ou LibreOffice »).
+Extensions acceptées : `doc docx odt rtf`. Un fichier déjà en `.pdf` est laissé tel quel : l'action ne fait rien et la chaîne continue avec le même fichier (« Déjà au format PDF »). Une autre extension → `ConvertError::Unsupported(ext)`. La variable d'environnement `WINFLOW_CONVERTER` (`none`, `word`, `libreoffice`) force le choix du convertisseur ; `none` sert à tester la recette « aucun convertisseur » sur une machine équipée de Word. Délai max **120 s**, puis le processus est tué → `ConvertError::Timeout`. Aucun convertisseur → `ConvertError::NoConverter`, et l'UI l'indique dans l'éditeur (« Aucun convertisseur trouvé : installez Word ou LibreOffice »).
 
 ## 8. Agent
 
@@ -242,6 +242,8 @@ Extensions acceptées : `doc docx odt rtf`. Une autre extension → `ConvertErro
 - Pas de fenêtre console : `#![windows_subsystem = "windows"]`.
 - Journaux : `tracing` + `tracing-appender`, rotation quotidienne, `%APPDATA%\Winflow\logs\agent.log`.
 - Arrêt propre sur Ctrl-C / fin de session.
+- **Icône dans la zone de notification** (portée par l'agent, puisqu'il tourne même interface fermée) : info-bulle « Winflow — agent actif », menu « Ouvrir Winflow » (lance `winflow-desktop.exe` situé à côté de l'agent ; double-clic idem) et « Quitter l'agent ». Pas de « pause » en v1 : tant que les fichiers arrivés pendant une pause ne sont pas rattrapés (file de tâches durable), une pause ferait perdre des fichiers sans le dire.
+- Journal : chaque fichier vu par l'agent laisse une ligne expliquant ce qui en a été fait (ignoré et pourquoi, ou exécution et son statut).
 
 ## 9. IPC
 
@@ -261,7 +263,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 ## 10. Application desktop
 
 - Tauri 2, React 18 + TypeScript + Vite, Tailwind + shadcn/ui, Vitest + Testing Library.
-- Deux onglets sans routeur : **Règles** (la liste, d'où s'ouvre l'**Éditeur**) et **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s).
+- Deux onglets sans routeur : **Règles** (la liste, d'où s'ouvre l'**Éditeur**) et **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s). Quand l'interface voit un agent actif s'arrêter, elle affiche aussi une notification Windows « Winflow — agent arrêté » (une seule par arrêt ; rien si l'agent était déjà arrêté à l'ouverture).
 - L'éditeur est un **formulaire en trois sections** (Quand / Si / Alors), pas un graphe : la cible est non technique.
 - Sélection de dossiers via `tauri-plugin-dialog`.
 - L'agent est embarqué comme `externalBin` (sidecar) et lancé en processus **détaché** (`DETACHED_PROCESS | CREATE_NO_WINDOW`) pour survivre à la fermeture de l'UI.

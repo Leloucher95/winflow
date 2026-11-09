@@ -68,7 +68,13 @@ impl Dispatcher {
 
     /// Runs the pipeline for one path. `None` when nothing ran and nothing was recorded.
     pub async fn handle_path(self: &Arc<Self>, path: PathBuf) -> Option<RunReport> {
-        if is_ignored(&path) || lock(&self.recent).contains(&path) {
+        let file = path.display();
+        if is_ignored(&path) {
+            tracing::debug!(%file, "ignoré : fichier temporaire ou système");
+            return None;
+        }
+        if lock(&self.recent).contains(&path) {
+            tracing::debug!(%file, "ignoré : produit par Winflow");
             return None;
         }
         let covering: Vec<Rule> = self
@@ -76,11 +82,16 @@ impl Dispatcher {
             .into_iter()
             .filter(|r| trigger_covers(&r.trigger, &path))
             .collect();
-        let first_covering = covering.first()?.clone();
+        let Some(first_covering) = covering.first().cloned() else {
+            tracing::info!(%file, "ignoré : aucune règle active ne surveille ce dossier");
+            return None;
+        };
 
         if !lock(&self.in_flight).insert(path.clone()) {
+            tracing::debug!(%file, "ignoré : déjà en cours de traitement");
             return None;
         }
+        tracing::info!(%file, "nouveau fichier : attente de la fin d'écriture");
         let report = self.process(&path, &covering, first_covering).await;
         lock(&self.in_flight).remove(&path);
         report
@@ -93,7 +104,10 @@ impl Dispatcher {
         first: Rule,
     ) -> Option<RunReport> {
         match wait_until_stable(path, &self.stability).await {
-            Err(StabilityError::Gone) => return None,
+            Err(StabilityError::Gone) => {
+                tracing::info!(file = %path.display(), "ignoré : le fichier a disparu pendant l'attente");
+                return None;
+            }
             Err(StabilityError::Timeout) => {
                 let now = Local::now();
                 let report = RunReport {
@@ -115,14 +129,25 @@ impl Dispatcher {
         }
         // The engine may have produced this path while we were waiting (e.g. a rename followed by a slow step).
         if lock(&self.recent).contains(path) {
+            tracing::debug!(file = %path.display(), "ignoré : produit par Winflow");
             return None;
         }
 
-        let facts = FileFacts::from_path(path).ok()?;
-        let rule = covering
+        let facts = match FileFacts::from_path(path) {
+            Ok(facts) => facts,
+            Err(e) => {
+                tracing::warn!(file = %path.display(), "ignoré : lecture impossible ({e})");
+                return None;
+            }
+        };
+        let Some(rule) = covering
             .iter()
-            .find(|r| matches(r.match_mode, &r.conditions, &facts))?
-            .clone();
+            .find(|r| matches(r.match_mode, &r.conditions, &facts))
+            .cloned()
+        else {
+            tracing::info!(file = %path.display(), "ignoré : aucune règle dont les conditions correspondent");
+            return None;
+        };
 
         let _permit = self.runs.acquire().await.ok()?;
         let this = Arc::clone(self);
@@ -144,6 +169,13 @@ impl Dispatcher {
         if report.status == RunStatus::Skipped {
             return None;
         }
+        tracing::info!(
+            file = %path.display(),
+            rule = %report.rule_name,
+            status = ?report.status,
+            error = report.error.as_deref().unwrap_or(""),
+            "exécution terminée"
+        );
         {
             let mut recent = lock(&self.recent);
             for produced in report.produced.iter().chain(report.final_path.iter()) {

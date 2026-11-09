@@ -22,8 +22,16 @@ fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let shutdown = CancellationToken::new();
     runtime.block_on(async move {
-        let shutdown = CancellationToken::new();
+        // A second agent quits at once: it must not show a second tray icon, even briefly.
+        let ping = winflow_ipc::request(&winflow_ipc::Request::Ping).await;
+        if let Ok(winflow_ipc::Response::Pong) = ping {
+            tracing::info!("un agent tourne déjà : arrêt");
+            return Ok(());
+        }
+        #[cfg(windows)]
+        winflow_agent::tray::spawn(shutdown.clone());
         let on_ctrl_c = shutdown.clone();
         tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {

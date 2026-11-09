@@ -55,6 +55,7 @@ pub fn run() {
             commands::list_runs,
             commands::agent_status,
             commands::start_agent,
+            commands::notify_agent_stopped,
             commands::get_autostart,
             commands::set_autostart,
             commands::preview_template,

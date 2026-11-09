@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { agentStatus, startAgent } from "../../api";
+import { useRef, useState } from "react";
+import { agentStatus, notifyAgentStopped, startAgent } from "../../api";
 import type { AgentStatus } from "../../bindings/AgentStatus";
 import { Button } from "@/components/ui/button";
 import { usePolling } from "../../lib/usePolling";
@@ -10,8 +10,15 @@ const POLL_MS = 5000;
 export function AgentBanner() {
   const [status, setStatus] = useState<AgentStatus | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
+  // Last status seen, to detect the running → stopped transition (one toast per stop).
+  const wasRunning = useRef(false);
   const refresh = usePolling(async () => {
-    setStatus(await agentStatus().catch(() => null));
+    const next = await agentStatus().catch(() => null);
+    if (next === null && wasRunning.current) {
+      notifyAgentStopped().catch(() => {});
+    }
+    wasRunning.current = next !== null;
+    setStatus(next);
   }, POLL_MS);
 
   async function start() {

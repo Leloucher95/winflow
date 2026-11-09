@@ -137,6 +137,23 @@ pub fn start_agent() -> Result<(), String> {
     spawn_detached(&agent_exe_path()).map_err(|e| format!("Impossible de démarrer l'agent : {e}"))
 }
 
+/// Toast shown when the UI sees a running agent stop (killed, crashed). The agent itself cannot announce it.
+#[tauri::command]
+pub fn notify_agent_stopped() {
+    use winflow_core::notifier::Notifier;
+    let notifier = if cfg!(debug_assertions) {
+        winflow_platform::ToastNotifier::development()
+    } else {
+        winflow_platform::ToastNotifier {
+            app_id: winflow_platform::ToastNotifier::INSTALLED_APP_ID.to_string(),
+        }
+    };
+    notifier.notify(
+        "Winflow — agent arrêté",
+        "Les règles ne s'appliquent plus. Ouvrez Winflow et cliquez sur « Démarrer ».",
+    );
+}
+
 #[tauri::command]
 pub fn get_autostart() -> Result<bool, String> {
     winflow_platform::is_autostart_enabled().map_err(|e| e.to_string())

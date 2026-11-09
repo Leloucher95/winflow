@@ -331,3 +331,18 @@ fn apply_reports_targets_before_writing_them() {
     .unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![(out.output.clone(), false)]);
 }
+
+#[test]
+fn convert_leaves_a_pdf_as_is() {
+    let f = Fixture::new();
+    let out = f
+        .apply(
+            Action::ConvertToPdf { keep_source: false },
+            &f.path("scan.pdf"),
+        )
+        .unwrap();
+    assert_eq!(out.output, f.path("scan.pdf"));
+    assert!(out.produced.is_empty());
+    assert!(f.path("scan.pdf").exists());
+    assert_eq!(f.converter.calls(), 0);
+}

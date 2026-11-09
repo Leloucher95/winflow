@@ -4,6 +4,8 @@ pub mod app;
 pub mod dispatcher;
 pub mod filter;
 pub mod stability;
+#[cfg(windows)]
+pub mod tray;
 pub mod watcher;
 
 pub use filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};

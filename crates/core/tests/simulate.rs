@@ -201,3 +201,19 @@ fn chain_uses_previous_step_output() {
     assert_eq!(sim.steps[1].input, d.path().join("a.pdf"));
     assert!(!d.path().join("a.pdf").exists());
 }
+
+#[test]
+fn convert_of_a_pdf_is_noted_as_already_pdf() {
+    let (d, scan) = setup();
+    let actions = vec![
+        Action::ConvertToPdf { keep_source: false },
+        Action::Move {
+            destination: d.path().join("out"),
+        },
+    ];
+    let sim = simulate_rule(&rule(vec![], actions), &scan, now());
+    assert_eq!(sim.error, None);
+    assert_eq!(sim.steps[0].target, scan);
+    assert_eq!(sim.steps[0].note.as_deref(), Some("Déjà au format PDF"));
+    assert_eq!(sim.final_path, Some(d.path().join("out").join("scan.pdf")));
+}

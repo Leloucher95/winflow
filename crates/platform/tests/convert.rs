@@ -86,3 +86,26 @@ fn word_converts_real_docx() {
     assert_eq!(pdf, out.path().join("hello.pdf"));
     assert_eq!(&std::fs::read(pdf).unwrap()[..4], b"%PDF");
 }
+
+#[test]
+fn converter_choice_reads_the_override() {
+    assert_eq!(converter_choice(None), ConverterChoice::Auto);
+    assert_eq!(converter_choice(Some("".into())), ConverterChoice::Auto);
+    assert_eq!(
+        converter_choice(Some("none".into())),
+        ConverterChoice::Disabled
+    );
+    assert_eq!(
+        converter_choice(Some(" NONE ".into())),
+        ConverterChoice::Disabled
+    );
+    assert_eq!(converter_choice(Some("word".into())), ConverterChoice::Word);
+    assert_eq!(
+        converter_choice(Some("LibreOffice".into())),
+        ConverterChoice::LibreOffice
+    );
+    assert_eq!(
+        converter_choice(Some("autre".into())),
+        ConverterChoice::Auto
+    );
+}

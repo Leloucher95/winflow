@@ -10,6 +10,7 @@ pub use libreoffice::{
 #[cfg(windows)]
 pub use word::WordConverter;
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,13 +20,42 @@ use winflow_core::convert::{ConvertError, PdfConverter};
 
 pub const CONVERSION_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Converter selection, overridable with the `WINFLOW_CONVERTER` environment variable
+/// (`none`, `word`, `libreoffice`), e.g. to test "no converter" on a machine that has Word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConverterChoice {
+    Auto,
+    Disabled,
+    Word,
+    LibreOffice,
+}
+
+pub fn converter_choice(env: Option<OsString>) -> ConverterChoice {
+    let value = env
+        .map(|v| v.to_string_lossy().trim().to_lowercase())
+        .unwrap_or_default();
+    match value.as_str() {
+        "none" => ConverterChoice::Disabled,
+        "word" => ConverterChoice::Word,
+        "libreoffice" => ConverterChoice::LibreOffice,
+        _ => ConverterChoice::Auto,
+    }
+}
+
 /// Word when `HKEY_CLASSES_ROOT\Word.Application` exists, else LibreOffice when found, else `None`.
 pub fn detect_converter() -> Option<Box<dyn PdfConverter>> {
+    let choice = converter_choice(std::env::var_os("WINFLOW_CONVERTER"));
+    if choice == ConverterChoice::Disabled {
+        return None;
+    }
     #[cfg(windows)]
-    if word::is_installed() {
+    if choice != ConverterChoice::LibreOffice && word::is_installed() {
         return Some(Box::new(WordConverter {
             timeout: CONVERSION_TIMEOUT,
         }));
+    }
+    if choice == ConverterChoice::Word {
+        return None;
     }
     find_soffice(&default_soffice_candidates(), std::env::var_os("PATH")).map(|soffice| {
         Box::new(LibreOfficeConverter {

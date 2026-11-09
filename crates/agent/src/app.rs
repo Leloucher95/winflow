@@ -43,7 +43,11 @@ impl Agent {
         watching.1 = None;
         let handle = start_watching(&folders, self.events.clone())?;
         *watching = (folders.into_iter().map(|(f, _)| f).collect(), Some(handle));
-        tracing::info!(rules = self.dispatcher.rules().len(), "règles rechargées");
+        tracing::info!(
+            rules = self.dispatcher.rules().len(),
+            folders = ?watching.0,
+            "règles rechargées"
+        );
         Ok(())
     }
 

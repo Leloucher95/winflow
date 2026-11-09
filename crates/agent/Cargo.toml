@@ -34,3 +34,8 @@ uuid = { version = "1.26.1", features = ["v4"] }
 [[bin]]
 name = "winflow-agent"
 path = "src/main.rs"
+
+[target."cfg(windows)".dependencies]
+png = "0.18.1"
+tray-icon = "0.24.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
