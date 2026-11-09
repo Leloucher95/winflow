@@ -1,28 +1,7 @@
-use std::path::PathBuf;
+mod common;
+
+use common::*;
 use winflow_core::*;
-
-fn folder() -> PathBuf {
-    std::env::temp_dir().join("entree")
-}
-
-fn sample_rule() -> Rule {
-    Rule {
-        id: None,
-        name: "Factures".into(),
-        enabled: true,
-        trigger: Trigger::FileAppeared {
-            folder: folder(),
-            recursive: false,
-        },
-        match_mode: MatchMode::All,
-        conditions: vec![Condition::Extension {
-            any_of: vec!["pdf".into()],
-        }],
-        actions: vec![Action::Move {
-            destination: std::env::temp_dir().join("classes"),
-        }],
-    }
-}
 
 #[test]
 fn rule_json_roundtrip_uses_camel_case_tags() {

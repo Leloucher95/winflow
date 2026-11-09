@@ -1,5 +1,6 @@
 //! Rule normalization and validation (spec §5.2). Messages are shown verbatim in the UI.
 
+use crate::conditions::compile_glob;
 use crate::model::{Action, Condition, Rule, Trigger};
 
 pub const ERR_NAME_REQUIRED: &str = "Le nom de la règle est obligatoire.";
@@ -57,6 +58,14 @@ impl Rule {
             .count();
         if conversions > 1 {
             errors.push(ERR_SEVERAL_PDF_CONVERSIONS.to_string());
+        }
+
+        for condition in &self.conditions {
+            if let Condition::NameGlob { pattern } = condition {
+                if compile_glob(pattern).is_none() {
+                    errors.push(format!("Motif invalide : {pattern}"));
+                }
+            }
         }
 
         if errors.is_empty() {
