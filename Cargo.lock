@@ -962,6 +962,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "winflow-agent"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tokio",
+ "winflow-core",
+]
+
+[[package]]
 name = "winflow-core"
 version = "0.1.0"
 dependencies = [

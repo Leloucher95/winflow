@@ -1,0 +1,7 @@
+//! Winflow background agent: watches folders, filters events, waits for writes to finish and runs rules.
+
+pub mod filter;
+pub mod stability;
+
+pub use filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};
+pub use stability::{wait_until_stable, StabilityError, StabilityOpts};
