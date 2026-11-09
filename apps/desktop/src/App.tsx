@@ -1,3 +1,25 @@
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { RulesPage } from "./features/rules/RulesPage";
+
+type Tab = "rules" | "history";
+
 export default function App() {
-  return <main className="p-6 text-2xl font-semibold">Winflow</main>;
+  const [tab, setTab] = useState<Tab>("rules");
+  return (
+    <div className="mx-auto flex max-w-5xl flex-col gap-4 p-6">
+      <header className="flex items-center justify-between">
+        <h1 className="text-2xl font-semibold">Winflow</h1>
+        <nav className="flex gap-2" aria-label="Sections">
+          <Button variant={tab === "rules" ? "default" : "ghost"} onClick={() => setTab("rules")}>
+            Règles
+          </Button>
+          <Button variant={tab === "history" ? "default" : "ghost"} onClick={() => setTab("history")}>
+            Historique
+          </Button>
+        </nav>
+      </header>
+      <main>{tab === "rules" ? <RulesPage /> : null}</main>
+    </div>
+  );
 }
