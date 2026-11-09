@@ -1,0 +1,82 @@
+//! PDF converters (spec §7): Microsoft Word through COM, then LibreOffice.
+
+mod libreoffice;
+#[cfg(windows)]
+mod word;
+
+pub use libreoffice::{
+    default_soffice_candidates, find_soffice, libreoffice_args, LibreOfficeConverter,
+};
+#[cfg(windows)]
+pub use word::WordConverter;
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use wait_timeout::ChildExt;
+use winflow_core::convert::{ConvertError, PdfConverter};
+
+pub const CONVERSION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Word when `HKEY_CLASSES_ROOT\Word.Application` exists, else LibreOffice when found, else `None`.
+pub fn detect_converter() -> Option<Box<dyn PdfConverter>> {
+    #[cfg(windows)]
+    if word::is_installed() {
+        return Some(Box::new(WordConverter {
+            timeout: CONVERSION_TIMEOUT,
+        }));
+    }
+    find_soffice(&default_soffice_candidates(), std::env::var_os("PATH")).map(|soffice| {
+        Box::new(LibreOfficeConverter {
+            soffice,
+            timeout: CONVERSION_TIMEOUT,
+        }) as Box<dyn PdfConverter>
+    })
+}
+
+/// Runs `command`, kills it after `timeout`, and checks that `expected` was written.
+/// stderr goes to a file in `out_dir` so that a chatty converter can never block on a full pipe.
+fn run_converter(
+    mut command: Command,
+    timeout: Duration,
+    out_dir: &Path,
+    expected: PathBuf,
+) -> Result<PathBuf, ConvertError> {
+    let failed = |e: std::io::Error| ConvertError::Failed(e.to_string());
+    let stderr_path = out_dir.join("converter-stderr.log");
+    let stderr = File::create(&stderr_path).map_err(failed)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .map_err(failed)?;
+
+    let status = match child.wait_timeout(timeout).map_err(failed)? {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ConvertError::Timeout);
+        }
+    };
+
+    if status.success() && expected.is_file() {
+        let _ = std::fs::remove_file(&stderr_path);
+        return Ok(expected);
+    }
+    let detail = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let detail = detail.trim();
+    Err(ConvertError::Failed(if detail.is_empty() {
+        format!("le convertisseur s'est terminé ({status}) sans produire de PDF")
+    } else {
+        detail.to_string()
+    }))
+}
+
+fn pdf_path(input: &Path, out_dir: &Path) -> PathBuf {
+    out_dir
+        .join(input.file_stem().unwrap_or_default())
+        .with_extension("pdf")
+}
