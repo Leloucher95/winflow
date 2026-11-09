@@ -124,3 +124,18 @@ fn action_kinds_are_stable() {
         "notify"
     );
 }
+
+#[test]
+fn validate_rejects_bad_template() {
+    let r = Rule {
+        actions: vec![Action::Rename {
+            template: "{oops}".into(),
+        }],
+        ..sample_rule()
+    };
+    let errors = r.validate().unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.starts_with("Gabarit invalide : ")),
+        "{errors:?}"
+    );
+}

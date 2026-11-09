@@ -2,6 +2,24 @@
 
 use crate::conditions::compile_glob;
 use crate::model::{Action, Condition, Rule, Trigger};
+use crate::template::{render, TemplateContext};
+use chrono::Local;
+
+/// Renders the template against a dummy file; it must succeed and produce a non-blank name.
+fn check_rename_template(template: &str) -> Result<(), String> {
+    let now = Local::now();
+    let ctx = TemplateContext {
+        stem: "x".into(),
+        ext: Some("txt".into()),
+        now,
+        modified: now,
+    };
+    let rendered = render(template, &ctx).map_err(|e| e.to_string())?;
+    if rendered.trim().is_empty() {
+        return Err("le nom produit est vide".into());
+    }
+    Ok(())
+}
 
 pub const ERR_NAME_REQUIRED: &str = "Le nom de la règle est obligatoire.";
 pub const ERR_FOLDER_NOT_ABSOLUTE: &str = "Le dossier surveillé doit être un chemin absolu.";
@@ -49,6 +67,14 @@ impl Rule {
         });
         if relative_destination {
             errors.push(ERR_DESTINATION_NOT_ABSOLUTE.to_string());
+        }
+
+        for action in &self.actions {
+            if let Action::Rename { template } = action {
+                if let Err(detail) = check_rename_template(template) {
+                    errors.push(format!("Gabarit invalide : {detail}"));
+                }
+            }
         }
 
         let conversions = self

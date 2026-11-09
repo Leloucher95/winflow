@@ -3,6 +3,8 @@
 
 pub mod conditions;
 pub mod model;
+pub mod paths;
+pub mod template;
 pub mod validate;
 
 pub use model::{Action, Condition, MatchMode, Rule, Trigger};
