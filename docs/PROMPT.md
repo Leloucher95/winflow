@@ -11,8 +11,8 @@ Tu es l'ingénieur principal de **Winflow**, un moteur d'automatisation local po
 ## Sources de vérité (à lire en entier avant toute ligne de code)
 
 1. `docs/ARCHITECTURE.md` : la spec. Elle **prime sur tout le reste**, y compris le plan.
-2. `docs/superpowers/plans/2026-11-09-winflow-v1.md` : le plan, en 15 tâches ordonnées. Chacune donne les fichiers, les interfaces exactes, les tests et les commandes de vérification.
-3. `docs/ACCEPTANCE.md` (créé à la tâche 15) : la recette manuelle Windows.
+2. `docs/superpowers/plans/2026-11-09-winflow-v1.md` : le plan, en 16 tâches ordonnées. Chacune donne les fichiers, les interfaces exactes, les tests et les commandes de vérification.
+3. `docs/ACCEPTANCE.md` (créé à la tâche 16) : la recette manuelle Windows.
 
 Si le plan contredit la spec, corrige le plan dans le même commit et signale-le dans ton compte rendu. Si la spec elle-même est ambiguë ou fausse, **arrête-toi et pose la question** : ne tranche jamais seul une question de comportement visible par l'utilisateur.
 
@@ -24,7 +24,7 @@ Utilise `superpowers:subagent-driven-development` (ou `superpowers:executing-pla
 2. Écris les tests de la tâche, avec les valeurs exactes du plan.
 3. Lance-les et constate l'échec attendu. Un test qui passe avant l'implémentation est un test faux.
 4. Implémente le minimum pour les faire passer.
-5. Lance la commande de vérification de la tâche, puis `cargo test --workspace --exclude winflow-desktop` pour détecter les régressions.
+5. Lance la commande de vérification de la tâche, puis `cargo test --workspace` pour détecter les régressions (à partir de la tâche 12, quand le crate `winflow-desktop` existe : `cargo test --workspace --exclude winflow-desktop`).
 6. `cargo fmt` et `cargo clippy -- -D warnings` sur les crates touchées.
 7. Coche les cases de la tâche dans le plan et commite avec le message indiqué.
 
@@ -50,18 +50,20 @@ Ne passe à la tâche suivante que si tout est vert. Ne regroupe pas plusieurs t
 
 ## Points de vigilance (spec §12 et « Review Focus » du plan)
 
-Ces cinq cas sont ceux qui casseraient l'outil chez un vrai utilisateur. Chacun a un test nommé dans le plan, qui doit exister et passer :
+Ces six cas sont ceux qui casseraient l'outil chez un vrai utilisateur. Chacun a un test nommé dans le plan, qui doit exister et passer :
 
 1. Fichiers temporaires Office (`~$…`) et téléchargements partiels (`.crdownload`, `.part`) jamais traités.
 2. Une règle qui renomme dans son propre dossier ne se redéclenche pas.
 3. Un gros fichier en cours de copie n'est traité qu'une fois la copie terminée.
 4. `{date:%d/%m/%Y}` et les noms réservés (`CON`, `COM1`…) produisent des noms valides.
 5. Enregistrer une règle fonctionne même quand l'agent est arrêté.
+6. La simulation (tâche 15) n'écrit rien sur le disque et annonce le même chemin final que l'exécution réelle.
 
 ## Environnement
 
 - Développement : Linux (Rust stable ≥ 1.85, Node 20+, pnpm). Les tests Windows (`#[cfg(windows)]`, conversion Word, toasts, démarrage auto) tournent dans le job CI `windows-latest`.
-- Données de dev isolées : `WINFLOW_DATA_DIR=$(mktemp -d)`.
+- L'auteur développe en réalité sous **Windows 11** (Rust via rustup dans `L:\dev\tools`, MSVC Build Tools, Node 24, pnpm) : les tests `#[cfg(windows)]` tournent donc en local. Adapte les commandes bash du plan à PowerShell, sans changer leur sens.
+- Données de dev isolées : `WINFLOW_DATA_DIR=$(mktemp -d)` (bash) ou `$env:WINFLOW_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP "winflow-$(Get-Random)")).FullName` (PowerShell).
 - Si une commande échoue pour une raison d'environnement (dépendance système Tauri manquante, LibreOffice absent), signale-le avec la sortie exacte au lieu de contourner le test.
 
 ## Compte rendu attendu à la fin de chaque tâche

@@ -21,7 +21,7 @@ Projet personnel : l'objectif v1 est un outil que l'auteur utilise **réellement
 | Déclencheur | `FileAppeared` : un fichier est créé dans un dossier, ou y est déplacé/renommé. Option récursive. |
 | Conditions | Extension, nom contient, nom correspond à un glob, taille min, taille max. Combinaison **toutes** (ET) ou **au moins une** (OU). |
 | Actions | Renommer (gabarit), Déplacer, Copier, Convertir en PDF, Notifier. Exécutées en séquence, chaque action reçoit le chemin produit par la précédente. |
-| UI | Liste des règles (activer/désactiver), éditeur Quand/Si/Alors en formulaire, aperçu du renommage, historique des exécutions, état de l'agent. |
+| UI | Liste des règles (activer/désactiver), éditeur Quand/Si/Alors en formulaire, aperçu du renommage, **simulation d'une règle sur un fichier réel** (§6.5), historique des exécutions, état de l'agent. |
 | Agent | Processus utilisateur en arrière-plan, lancé à l'ouverture de session. |
 | Stockage | SQLite local. |
 
@@ -116,7 +116,7 @@ pub enum Action {
 }
 ```
 
-Sérialisation JSON : `serde` avec `#[serde(tag = "type", rename_all = "camelCase")]` sur les enums et `rename_all = "camelCase"` sur les structs. Les types TypeScript sont **générés** par `ts-rs` dans `apps/desktop/src/bindings/`. Ils ne sont jamais écrits à la main.
+Sérialisation JSON : `serde` avec `#[serde(tag = "type", rename_all = "camelCase")]` sur les enums et `rename_all = "camelCase"` sur les structs ; sur les enums, `rename_all_fields = "camelCase"` est aussi nécessaire (`rename_all` ne renomme que les variantes, pas leurs champs). Les types TypeScript sont **générés** par `ts-rs` dans `apps/desktop/src/bindings/`. Ils ne sont jamais écrits à la main.
 
 ### 5.2 Validation (`Rule::validate`)
 
@@ -170,7 +170,7 @@ Emplacement : `%APPDATA%\Winflow\` (`dirs::data_dir()/Winflow`), surchargeable p
 1. **Watcher** (`notify` + `notify-debouncer-full`, fenêtre 500 ms) : émet un chemin pour toute création ou renommage-vers d'un **fichier** dans un dossier surveillé.
 2. **Filtre** : ignore les fichiers temporaires et système (`~$*`, `.~lock.*#`, `*.tmp`, `*.crdownload`, `*.part`, `*.partial`, `desktop.ini`, `Thumbs.db`).
 3. **Anti-boucle** : ignore tout chemin que le moteur lui-même a produit dans les **10 dernières secondes** (`RecentWrites`).
-4. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms** et (Windows) que le fichier soit ouvrable en accès exclusif. Délai max **60 s**, sinon échec enregistré. Si le fichier disparaît pendant l'attente : abandon silencieux.
+4. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms** et (Windows) que le fichier soit ouvrable en accès exclusif. Délai max **60 s**. Si le fichier disparaît pendant l'attente : abandon silencieux. Si le délai expire : échec enregistré (§6.1-7), attribué à la première règle active (id croissant) dont le déclencheur couvre le chemin, car un `run` exige un nom de règle ; si aucune règle ne couvre le chemin, abandon silencieux.
 5. **Sélection** : parcourt les règles actives **par id croissant**. La **première** règle dont le déclencheur couvre le chemin et dont les conditions sont vraies est exécutée. Les suivantes sont ignorées (« la première règle gagne »).
 6. **Exécution** : actions en séquence, dans `spawn_blocking`. Arrêt à la première erreur (statut `failed`). Les fichiers produits sont ajoutés à `RecentWrites`.
 7. **Historique** : un `run` est enregistré pour chaque règle exécutée (`success` ou `failed`). Rien n'est enregistré quand aucune règle ne correspond.
@@ -203,6 +203,8 @@ Le gabarit de `Rename` produit le **nom sans extension** (l'extension d'origine 
 | `{modified}` / `{modified:FMT}` | date de dernière modification du fichier |
 | `{{` / `}}` | accolade littérale |
 
+Piège : dans un gabarit `Rename`, `{ext}` produit une double extension (`{name}.{ext}` → `scan.pdf.pdf`), puisque l'extension d'origine est ajoutée automatiquement. `{ext}` est surtout utile dans `Notify`.
+
 Jeton inconnu → `TemplateError::UnknownToken(nom)`. Accolade non fermée → `TemplateError::Unclosed`.
 
 ### 6.4 Assainissement des noms (Windows)
@@ -213,6 +215,12 @@ Jeton inconnu → `TemplateError::UnknownToken(nom)`. Accolade non fermée → `
 - si le résultat (insensible à la casse) vaut `CON PRN AUX NUL COM1…COM9 LPT1…LPT9`, ajoute `_` ;
 - chaîne vide → `_` ;
 - tronque à **200** caractères (marge sous `MAX_PATH`).
+
+### 6.5 Simulation
+
+Avant d'activer une règle, l'utilisateur peut la **simuler** sur un fichier de son choix (« Tester sur un fichier… »). La simulation évalue les conditions, puis calcule pour chaque action le chemin qu'elle produirait, avec les mêmes fonctions que l'exécution réelle (`plan_action`, partagée avec `apply`), y compris la résolution des collisions (§6.2). Elle n'écrit **rien** sur le disque : ni création de dossier, ni copie, ni conversion, ni notification.
+
+Limites assumées : le déclencheur est ignoré (le fichier d'essai peut être n'importe où) ; les collisions entre deux étapes d'une même chaîne sont approximatives, puisque le disque n'est pas modifié entre les étapes ; la présence d'un convertisseur PDF n'est pas vérifiée (l'éditeur l'indique déjà, §7).
 
 ## 7. Conversion PDF
 
@@ -251,7 +259,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 ## 10. Application desktop
 
 - Tauri 2, React 18 + TypeScript + Vite, Tailwind + shadcn/ui, Vitest + Testing Library.
-- Trois vues sans routeur : **Règles**, **Éditeur**, **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s).
+- Deux onglets sans routeur : **Règles** (la liste, d'où s'ouvre l'**Éditeur**) et **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s).
 - L'éditeur est un **formulaire en trois sections** (Quand / Si / Alors), pas un graphe : la cible est non technique.
 - Sélection de dossiers via `tauri-plugin-dialog`.
 - L'agent est embarqué comme `externalBin` (sidecar) et lancé en processus **détaché** (`DETACHED_PROCESS | CREATE_NO_WINDOW`) pour survivre à la fermeture de l'UI.
@@ -281,9 +289,12 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 
 ## 13. Roadmap après v1
 
-1. Déclencheur planifié (cron) + « exécuter maintenant » sur un dossier existant.
+1. Déclencheur planifié (cron) (voir aussi le point 8).
 2. Action « Exécuter un script » (PowerShell) avec avertissement explicite.
 3. Classement intelligent : OCR + extraction (fournisseur, date, montant) pour nommer les factures.
 4. Éditeur graphique React Flow avec branchements.
 5. Connecteurs HTTP / webhooks.
 6. Système de plugins (WASM).
+7. **Annuler une exécution** : l'historique garde déjà, pour chaque étape, l'entrée et la sortie ; l'annulation remet les fichiers déplacés ou renommés à leur place (en refusant si le fichier a changé depuis). Inspiré de Mouzi et FolderFresh.
+8. **« Exécuter maintenant »** sur les fichiers déjà présents dans un dossier, précédé de la simulation (§6.5) sur l'ensemble de ces fichiers. Aujourd'hui, une règle ne touche que les fichiers qui arrivent après sa création.
+9. **Exclusions par dossier** (fichier de motifs à la `.gitignore`) et **pause par dossier**, en complément de l'activation par règle.

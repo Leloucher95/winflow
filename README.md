@@ -13,7 +13,7 @@ Moteur d'automatisation **local** pour Windows : *quand* un fichier apparaît da
 | Fichier | Rôle |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Spécification : périmètre, modèle de données, sémantique d'exécution, décisions techniques, pièges Windows. **Source de vérité.** |
-| [docs/superpowers/plans/2026-11-09-winflow-v1.md](docs/superpowers/plans/2026-11-09-winflow-v1.md) | Plan d'implémentation en 15 tâches TDD : fichiers, interfaces, tests, commandes. |
+| [docs/superpowers/plans/2026-11-09-winflow-v1.md](docs/superpowers/plans/2026-11-09-winflow-v1.md) | Plan d'implémentation en 16 tâches TDD : fichiers, interfaces, tests, commandes. |
 | [docs/PROMPT.md](docs/PROMPT.md) | Prompt de lancement à donner à un agent de code (Claude Code) pour exécuter le plan. |
 
 ## Architecture en bref
