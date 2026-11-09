@@ -1,0 +1,30 @@
+// Typed wrappers around the Tauri commands (src-tauri/src/commands.rs).
+// Types come only from ts-rs (src/bindings), never written by hand.
+import { invoke } from "@tauri-apps/api/core";
+import type { AgentStatus } from "./bindings/AgentStatus";
+import type { Rule } from "./bindings/Rule";
+import type { RunRow } from "./bindings/RunRow";
+
+export const listRules = () => invoke<Rule[]>("list_rules");
+
+export const saveRule = (rule: Rule) => invoke<Rule>("save_rule", { rule });
+
+export const deleteRule = (id: number) => invoke<void>("delete_rule", { id });
+
+export const setRuleEnabled = (id: number, enabled: boolean) =>
+  invoke<void>("set_rule_enabled", { id, enabled });
+
+export const listRuns = (limit: number) => invoke<RunRow[]>("list_runs", { limit });
+
+export const agentStatus = () => invoke<AgentStatus | null>("agent_status");
+
+export const startAgent = () => invoke<void>("start_agent");
+
+export const getAutostart = () => invoke<boolean>("get_autostart");
+
+export const setAutostart = (enabled: boolean) => invoke<void>("set_autostart", { enabled });
+
+export const previewTemplate = (template: string, sampleFileName: string) =>
+  invoke<string>("preview_template", { template, sampleFileName });
+
+export const converterName = () => invoke<string | null>("converter_name");

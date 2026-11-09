@@ -1,0 +1,193 @@
+//! Tauri commands. The logic lives in `*_impl` functions, testable without a Tauri runtime.
+//! Saving never depends on the agent: the database is the source of truth, `Reload` is best effort.
+
+use crate::agent_process::{agent_exe_path, spawn_detached};
+use chrono::{DateTime, Local};
+use std::path::Path;
+use std::sync::Mutex;
+use tauri::State;
+use winflow_core::paths::sanitize_file_stem;
+use winflow_core::template::{render, TemplateContext};
+use winflow_core::Rule;
+use winflow_ipc::{AgentStatus, Request, Response};
+use winflow_store::{RunRow, Store, StoreError};
+
+pub struct AppState {
+    pub store: Mutex<Store>,
+}
+
+fn store_error(e: StoreError) -> String {
+    // `Invalid` displays its messages joined by "\n".
+    e.to_string()
+}
+
+pub fn save_rule_impl(store: &Store, rule: Rule) -> Result<Rule, String> {
+    store.save_rule(&rule).map_err(store_error)
+}
+
+/// Full file name (extension kept) that `Rename { template }` would give `sample_file_name`.
+pub fn preview_template_impl(
+    template: &str,
+    sample_file_name: &str,
+    now: DateTime<Local>,
+) -> Result<String, String> {
+    let sample = Path::new(sample_file_name);
+    let stem = sample
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = sample.extension().map(|e| e.to_string_lossy().into_owned());
+    let ctx = TemplateContext {
+        stem,
+        ext: ext.clone(),
+        now,
+        modified: now,
+    };
+    let rendered = render(template, &ctx).map_err(|e| e.to_string())?;
+    let stem = sanitize_file_stem(&rendered);
+    Ok(match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    })
+}
+
+fn with_store<T>(
+    state: &State<'_, AppState>,
+    f: impl FnOnce(&Store) -> Result<T, String>,
+) -> Result<T, String> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "Base de données indisponible.".to_string())?;
+    f(&store)
+}
+
+/// Asks the agent to re-read the rules; ignored when the agent is not running.
+fn reload_agent_in_background() {
+    tauri::async_runtime::spawn(async {
+        if let Err(e) = winflow_ipc::request(&Request::Reload).await {
+            if !matches!(e, winflow_ipc::IpcError::Unavailable) {
+                eprintln!("reload: {e}");
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub fn list_rules(state: State<'_, AppState>) -> Result<Vec<Rule>, String> {
+    with_store(&state, |s| s.list_rules().map_err(store_error))
+}
+
+#[tauri::command]
+pub fn save_rule(state: State<'_, AppState>, rule: Rule) -> Result<Rule, String> {
+    let saved = with_store(&state, |s| save_rule_impl(s, rule))?;
+    reload_agent_in_background();
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn delete_rule(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    with_store(&state, |s| s.delete_rule(id).map_err(store_error))?;
+    reload_agent_in_background();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_rule_enabled(state: State<'_, AppState>, id: i64, enabled: bool) -> Result<(), String> {
+    with_store(&state, |s| s.set_enabled(id, enabled).map_err(store_error))?;
+    reload_agent_in_background();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_runs(state: State<'_, AppState>, limit: u32) -> Result<Vec<RunRow>, String> {
+    with_store(&state, |s| s.list_runs(limit).map_err(store_error))
+}
+
+#[tauri::command]
+pub async fn agent_status() -> Option<AgentStatus> {
+    match winflow_ipc::request(&Request::Status).await {
+        Ok(Response::Status(status)) => Some(status),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+pub fn start_agent() -> Result<(), String> {
+    spawn_detached(&agent_exe_path()).map_err(|e| format!("Impossible de démarrer l'agent : {e}"))
+}
+
+#[tauri::command]
+pub fn get_autostart() -> Result<bool, String> {
+    winflow_platform::is_autostart_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    winflow_platform::set_autostart(enabled, &agent_exe_path()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn preview_template(template: String, sample_file_name: String) -> Result<String, String> {
+    preview_template_impl(&template, &sample_file_name, Local::now())
+}
+
+#[tauri::command]
+pub fn converter_name() -> Option<String> {
+    winflow_platform::detect_converter().map(|c| c.name().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Local, TimeZone};
+    use winflow_core::{Action, MatchMode, Rule, Trigger};
+    use winflow_store::Store;
+
+    fn rule(name: &str) -> Rule {
+        Rule {
+            id: None,
+            name: name.into(),
+            enabled: true,
+            trigger: Trigger::FileAppeared {
+                folder: std::env::temp_dir().join("entree"),
+                recursive: false,
+            },
+            match_mode: MatchMode::All,
+            conditions: vec![],
+            actions: vec![Action::Move {
+                destination: std::env::temp_dir().join("classes"),
+            }],
+        }
+    }
+
+    #[test]
+    fn preview_keeps_original_extension() {
+        let now = Local.with_ymd_and_hms(2026, 3, 5, 0, 0, 0).unwrap();
+        assert_eq!(
+            preview_template_impl("{date}_{name}", "scan.PDF", now).unwrap(),
+            "2026-03-05_scan.PDF"
+        );
+        assert_eq!(
+            preview_template_impl("{date:%d/%m}", "a.txt", now).unwrap(),
+            "05_03.txt"
+        );
+        assert!(preview_template_impl("{nope}", "a.txt", now)
+            .unwrap_err()
+            .contains("jeton inconnu"));
+    }
+
+    #[test]
+    fn save_rule_returns_validation_messages() {
+        let store = Store::open_in_memory().unwrap();
+        let err = save_rule_impl(&store, rule("")).unwrap_err();
+        assert!(err.contains("Le nom de la règle est obligatoire."), "{err}");
+    }
+
+    #[test]
+    fn save_rule_succeeds_when_agent_is_down() {
+        let store = Store::open_in_memory().unwrap();
+        let saved = save_rule_impl(&store, rule("Factures")).unwrap();
+        assert!(saved.id.is_some());
+    }
+}
