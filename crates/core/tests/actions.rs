@@ -253,3 +253,81 @@ fn missing_source_errors() {
         );
     }
 }
+
+#[test]
+fn move_file_never_replaces_an_existing_file() {
+    let f = Fixture::new();
+    fs::write(f.path("b.pdf"), "b").unwrap();
+    let err = move_file(&f.path("scan.pdf"), &f.path("b.pdf")).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(f.path("b.pdf")).unwrap(), "b");
+    assert!(f.path("scan.pdf").exists());
+}
+
+/// Simulates another run creating the PDF name while this conversion is in progress.
+struct RacingConverter;
+impl winflow_core::convert::PdfConverter for RacingConverter {
+    fn name(&self) -> &'static str {
+        "Racing"
+    }
+    fn convert(&self, input: &Path, out_dir: &Path) -> Result<PathBuf, ConvertError> {
+        fs::write(input.with_file_name("rapport.pdf"), "other run").unwrap();
+        let out = out_dir.join("rapport.pdf");
+        fs::write(&out, "%PDF-new").unwrap();
+        Ok(out)
+    }
+}
+
+#[test]
+fn convert_never_overwrites_a_pdf_created_during_conversion() {
+    let f = Fixture::new();
+    fs::write(f.path("rapport.docx"), "doc").unwrap();
+    let ctx = ActionContext {
+        converter: Some(&RacingConverter),
+        ..f.ctx()
+    };
+    let out = apply(
+        &Action::ConvertToPdf { keep_source: true },
+        &f.path("rapport.docx"),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(out.output, f.path("rapport (1).pdf"));
+    assert_eq!(
+        fs::read_to_string(f.path("rapport.pdf")).unwrap(),
+        "other run"
+    );
+    assert_eq!(
+        fs::read_to_string(f.path("rapport (1).pdf")).unwrap(),
+        "%PDF-new"
+    );
+}
+
+#[test]
+fn convert_keeps_dots_in_the_name() {
+    let f = Fixture::new();
+    fs::write(f.path("Facture 2026.03.docx"), "doc").unwrap();
+    let out = f
+        .apply(
+            Action::ConvertToPdf { keep_source: true },
+            &f.path("Facture 2026.03.docx"),
+        )
+        .unwrap();
+    assert_eq!(out.output, f.path("Facture 2026.03.pdf"));
+}
+
+#[test]
+fn apply_reports_targets_before_writing_them() {
+    let f = Fixture::new();
+    let seen = std::sync::Mutex::new(Vec::new());
+    let out = apply_with(
+        &Action::Rename {
+            template: "renamed".into(),
+        },
+        &f.path("scan.pdf"),
+        &f.ctx(),
+        &|p: &Path| seen.lock().unwrap().push((p.to_path_buf(), p.exists())),
+    )
+    .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![(out.output.clone(), false)]);
+}

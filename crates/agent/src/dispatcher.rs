@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 use winflow_core::actions::ActionContext;
 use winflow_core::conditions::{matches, FileFacts};
 use winflow_core::convert::PdfConverter;
-use winflow_core::engine::{run_rule, trigger_covers, RunReport, RunStatus};
+use winflow_core::engine::{run_rule_with, trigger_covers, RunReport, RunStatus};
 use winflow_core::notifier::Notifier;
 use winflow_core::Rule;
 use winflow_store::Store;
@@ -113,6 +113,10 @@ impl Dispatcher {
             }
             Ok(()) => {}
         }
+        // The engine may have produced this path while we were waiting (e.g. a rename followed by a slow step).
+        if lock(&self.recent).contains(path) {
+            return None;
+        }
 
         let facts = FileFacts::from_path(path).ok()?;
         let rule = covering
@@ -129,7 +133,10 @@ impl Dispatcher {
                 converter: this.converter.as_deref(),
                 notifier: this.notifier.as_ref(),
             };
-            run_rule(&rule, &file, &ctx)
+            // Each target is known to the loop guard before it exists on disk, so the watcher event that
+            // follows is ignored even while the rest of the chain is still running.
+            let record = |target: &Path| lock(&this.recent).record(target);
+            run_rule_with(&rule, &file, &ctx, &record)
         })
         .await
         .ok()?;

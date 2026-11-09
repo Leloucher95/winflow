@@ -46,6 +46,14 @@ fn run_converter(
     let failed = |e: std::io::Error| ConvertError::Failed(e.to_string());
     let stderr_path = out_dir.join("converter-stderr.log");
     let stderr = File::create(&stderr_path).map_err(failed)?;
+    // The agent has no console: without this flag, powershell.exe would open a visible window the user
+    // could close mid-conversion.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -76,7 +84,23 @@ fn run_converter(
 }
 
 fn pdf_path(input: &Path, out_dir: &Path) -> PathBuf {
-    out_dir
-        .join(input.file_stem().unwrap_or_default())
-        .with_extension("pdf")
+    // Not `with_extension`: "Facture 2026.03" must give "Facture 2026.03.pdf", like the converters do.
+    let mut name = input.file_stem().unwrap_or_default().to_os_string();
+    name.push(".pdf");
+    out_dir.join(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pdf_path;
+    use std::path::Path;
+
+    #[test]
+    fn pdf_path_keeps_dots_in_the_stem() {
+        let out = Path::new("out");
+        assert_eq!(
+            pdf_path(Path::new("Facture 2026.03.docx"), out),
+            out.join("Facture 2026.03.pdf")
+        );
+    }
 }

@@ -171,8 +171,8 @@ Emplacement : `%APPDATA%\Winflow\` (`dirs::data_dir()/Winflow`), surchargeable p
 
 1. **Watcher** (`notify` + `notify-debouncer-full`, fenêtre 500 ms) : émet un chemin pour toute création ou renommage-vers d'un **fichier** dans un dossier surveillé.
 2. **Filtre** : ignore les fichiers temporaires et système (`~$*`, `.~lock.*#`, `*.tmp`, `*.crdownload`, `*.part`, `*.partial`, `desktop.ini`, `Thumbs.db`).
-3. **Anti-boucle** : ignore tout chemin que le moteur lui-même a produit dans les **10 dernières secondes** (`RecentWrites`).
-4. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms** et (Windows) que le fichier soit ouvrable en accès exclusif. Délai max **60 s**. Si le fichier disparaît pendant l'attente : abandon silencieux. Si le délai expire : échec enregistré (§6.1-7), attribué à la première règle active (id croissant) dont le déclencheur couvre le chemin, car un `run` exige un nom de règle ; si aucune règle ne couvre le chemin, abandon silencieux.
+3. **Anti-boucle** : ignore tout chemin que le moteur lui-même a produit dans les **10 dernières secondes** (`RecentWrites`). Chaque chemin est enregistré **avant** d'être créé, et vérifié à nouveau après l'attente de stabilité : un renommage suivi d'une action lente ne redéclenche pas la règle.
+4. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms**, qu'aucun autre programme ne tienne le fichier **en écriture** (Windows : ouverture qui ne partage que la lecture ; un lecteur, comme une visionneuse PDF, ne bloque pas) et qu'aucun fichier `<nom>.part` voisin n'existe (téléchargement Firefox). Le délai de **60 s** ne court que **sans progression** : un fichier qui grossit (copie lente de plusieurs Go) est attendu jusqu'à un plafond de **30 min**. Si le fichier disparaît pendant l'attente : abandon silencieux. Si le délai ou le plafond expire : échec enregistré (§6.1-7), attribué à la première règle active (id croissant) dont le déclencheur couvre le chemin, car un `run` exige un nom de règle ; si aucune règle ne couvre le chemin, abandon silencieux.
 5. **Sélection** : parcourt les règles actives **par id croissant**. La **première** règle dont le déclencheur couvre le chemin et dont les conditions sont vraies est exécutée. Les suivantes sont ignorées (« la première règle gagne »).
 6. **Exécution** : actions en séquence, dans `spawn_blocking`. Arrêt à la première erreur (statut `failed`). Les fichiers produits sont ajoutés à `RecentWrites`.
 7. **Historique** : un `run` est enregistré pour chaque règle exécutée (`success` ou `failed`). Rien n'est enregistré quand aucune règle ne correspond.
@@ -190,7 +190,7 @@ Concurrence : au plus **4** exécutions simultanées (sémaphore Tokio).
 | `ConvertToPdf` | Convertit vers un dossier temporaire puis place `{stem}.pdf` à côté de la source. Supprime la source si `keep_source == false`. | Le PDF |
 | `Notify` | Toast Windows avec `title`/`body` rendus comme gabarits. | Inchangé |
 
-**Invariant absolu : Winflow n'écrase jamais un fichier existant.** Toute collision est résolue par `unique_destination` : `nom.ext`, puis `nom (1).ext`, `nom (2).ext`…
+**Invariant absolu : Winflow n'écrase jamais un fichier existant.** Toute collision est résolue par `unique_destination` : `nom.ext`, puis `nom (1).ext`, `nom (2).ext`… Le fichier est ensuite posé par une opération qui échoue si le nom a été pris entre-temps (lien physique puis suppression, ou copie en création exclusive), et Winflow passe alors au numéro suivant. Le nom du PDF est choisi après la conversion.
 
 ### 6.3 Gabarits
 

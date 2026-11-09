@@ -46,7 +46,9 @@ impl PdfConverter for FakeConverter {
     fn convert(&self, input: &Path, out_dir: &Path) -> Result<PathBuf, ConvertError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let stem = input.file_stem().unwrap_or_default();
-        let out = out_dir.join(stem).with_extension("pdf");
+        let mut name = stem.to_os_string();
+        name.push(".pdf");
+        let out = out_dir.join(name);
         std::fs::write(&out, "%PDF-fake").map_err(|e| ConvertError::Failed(e.to_string()))?;
         Ok(out)
     }

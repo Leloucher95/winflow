@@ -54,6 +54,7 @@ impl Fx {
                 poll: Duration::from_millis(50),
                 stable_polls: 2,
                 timeout: Duration::from_secs(2),
+                max_wait: Duration::from_secs(30),
             },
         );
         d.set_rules(rules);
@@ -187,7 +188,9 @@ async fn still_writing_is_recorded_against_the_covering_rule() {
         StabilityOpts {
             poll: Duration::from_millis(50),
             stable_polls: 2,
-            timeout: Duration::from_millis(300),
+            timeout: Duration::from_secs(2),
+            // Still growing when the cap is reached.
+            max_wait: Duration::from_millis(300),
         },
     );
     d.set_rules(vec![fx.rule(
@@ -220,4 +223,64 @@ async fn still_writing_is_recorded_against_the_covering_rule() {
     );
     assert_eq!(fx.runs(), 1);
     assert!(file.exists());
+}
+
+/// A converter that takes a while, like Word.
+struct SlowConverter;
+impl winflow_core::convert::PdfConverter for SlowConverter {
+    fn name(&self) -> &'static str {
+        "Slow"
+    }
+    fn convert(
+        &self,
+        input: &Path,
+        out_dir: &Path,
+    ) -> Result<PathBuf, winflow_core::convert::ConvertError> {
+        std::thread::sleep(Duration::from_millis(800));
+        let mut name = input.file_stem().unwrap().to_os_string();
+        name.push(".pdf");
+        let out = out_dir.join(name);
+        std::fs::write(&out, "%PDF").unwrap();
+        Ok(out)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_output_is_ignored_while_the_run_is_still_going() {
+    let fx = Fx::new();
+    let r = fx.rule(
+        "Scans",
+        vec![Condition::Extension {
+            any_of: vec!["docx".into()],
+        }],
+        vec![
+            Action::Rename {
+                template: "{name}_ok".into(),
+            },
+            Action::ConvertToPdf { keep_source: true },
+        ],
+    );
+    let d = Dispatcher::new(
+        fx.store.clone(),
+        Some(Arc::new(SlowConverter)),
+        fx.notifier.clone(),
+        StabilityOpts {
+            poll: Duration::from_millis(50),
+            stable_polls: 2,
+            timeout: Duration::from_secs(2),
+            max_wait: Duration::from_secs(30),
+        },
+    );
+    d.set_rules(vec![r]);
+    let first = {
+        let d = d.clone();
+        let path = fx.write("in/a.docx");
+        tokio::spawn(async move { d.handle_path(path).await })
+    };
+    // The watcher reports the renamed file while the slow conversion is still running.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(d.handle_path(fx.p("in/a_ok.docx")).await.is_none());
+    assert!(first.await.unwrap().is_some());
+    assert!(!fx.p("in/a_ok_ok.docx").exists());
+    assert_eq!(fx.runs(), 1);
 }

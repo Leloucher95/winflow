@@ -160,47 +160,83 @@ pub fn apply(
     current: &Path,
     ctx: &ActionContext,
 ) -> Result<StepOutcome, ActionError> {
+    apply_with(action, current, ctx, &|_| {})
+}
+
+/// Like [`apply`], and calls `on_target` with every path it is about to create, *before* creating it,
+/// so the agent's loop guard knows the engine's own output before the watcher reports it.
+pub fn apply_with(
+    action: &Action,
+    current: &Path,
+    ctx: &ActionContext,
+    on_target: &dyn Fn(&Path),
+) -> Result<StepOutcome, ActionError> {
     if !current.is_file() {
         return Err(ActionError::SourceMissing(current.to_path_buf()));
     }
     let modified = modified_time(current, ctx.now);
     let plan = plan_action(action, current, modified, ctx.now)?;
-    let done = |produced: Vec<PathBuf>| StepOutcome {
-        output: plan.next.clone(),
-        produced,
+    let parts = NameParts::of(current);
+    let placed = |dst: PathBuf, keeps_current: bool| StepOutcome {
+        output: if keeps_current {
+            current.to_path_buf()
+        } else {
+            dst.clone()
+        },
+        produced: vec![dst],
     };
 
     match action {
         Action::Rename { .. } => {
             if plan.target == current {
-                return Ok(done(vec![]));
+                return Ok(StepOutcome {
+                    output: plan.next,
+                    produced: vec![],
+                });
             }
-            fs::rename(current, &plan.target)?;
-            Ok(done(vec![plan.target.clone()]))
+            let stem = file_stem_of(&plan.target);
+            let dst = place(parts.dir, &stem, parts.ext.as_deref(), on_target, |d| {
+                move_file(current, d)
+            })?;
+            Ok(placed(dst, false))
         }
         Action::Move { destination } => {
             fs::create_dir_all(destination)?;
-            move_file(current, &plan.target)?;
-            Ok(done(vec![plan.target.clone()]))
+            let dst = place(
+                destination,
+                &parts.stem,
+                parts.ext.as_deref(),
+                on_target,
+                |d| move_file(current, d),
+            )?;
+            Ok(placed(dst, false))
         }
         Action::Copy { destination } => {
             fs::create_dir_all(destination)?;
-            fs::copy(current, &plan.target)?;
-            Ok(done(vec![plan.target.clone()]))
+            let dst = place(
+                destination,
+                &parts.stem,
+                parts.ext.as_deref(),
+                on_target,
+                |d| copy_no_clobber(current, d),
+            )?;
+            Ok(placed(dst, true))
         }
         Action::ConvertToPdf { keep_source } => {
             let converter = ctx.converter.ok_or(ConvertError::NoConverter)?;
             // Never convert inside the watched folder: the converter's output would trigger rules.
             let work = tempfile::tempdir()?;
             let pdf = converter.convert(current, work.path())?;
-            move_file(&pdf, &plan.target)?;
+            // The name is chosen only now: another run may have taken it during the conversion.
+            let dst = place(parts.dir, &parts.stem, Some("pdf"), on_target, |d| {
+                move_file(&pdf, d)
+            })?;
             if !keep_source {
                 fs::remove_file(current)?;
             }
-            Ok(done(vec![plan.target.clone()]))
+            Ok(placed(dst, false))
         }
         Action::Notify { title, body } => {
-            let parts = NameParts::of(current);
             let tctx = TemplateContext {
                 stem: parts.stem,
                 ext: parts.ext,
@@ -209,26 +245,75 @@ pub fn apply(
             };
             ctx.notifier
                 .notify(&render(title, &tctx)?, &render(body, &tctx)?);
-            Ok(done(vec![]))
+            Ok(StepOutcome {
+                output: plan.next,
+                produced: vec![],
+            })
         }
     }
 }
 
-/// `fs::rename`, falling back to copy + delete when the destination is on another volume.
+/// Puts a file at the first free `dir/stem[ (n)].ext` using `op`, which must fail with `AlreadyExists`
+/// instead of replacing a file. Another process taking the name between the check and the write only
+/// moves us to the next number: an existing file is never overwritten (spec §6.2).
+fn place(
+    dir: &Path,
+    stem: &str,
+    ext: Option<&str>,
+    on_target: &dyn Fn(&Path),
+    op: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    const ATTEMPTS: usize = 1000;
+    let mut last = io::Error::new(io::ErrorKind::AlreadyExists, "aucun nom libre");
+    for _ in 0..ATTEMPTS {
+        let dst = unique_destination(dir, stem, ext);
+        on_target(&dst);
+        match op(&dst) {
+            Ok(()) => return Ok(dst),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+fn file_stem_of(path: &Path) -> String {
+    lossy(path.file_stem())
+}
+
+/// Moves `src` to `dst` without ever replacing `dst` (`AlreadyExists` if it exists).
+/// Same volume: hard link then unlink. Otherwise (other volume, FAT/exFAT…): copy, then delete the source
+/// only once the copy succeeded.
 pub fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
-    match fs::rename(src, dst) {
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_then_remove(src, dst),
-        other => other,
+    match fs::hard_link(src, dst) {
+        Ok(()) => fs::remove_file(src),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => copy_then_remove(src, dst),
     }
 }
 
-/// Copies, then deletes the source only once the copy succeeded. A failed copy leaves no partial file.
+/// Copies without replacing `dst`, then deletes the source. A failed copy leaves no partial file.
 pub fn copy_then_remove(src: &Path, dst: &Path) -> io::Result<()> {
-    if let Err(e) = fs::copy(src, dst) {
+    copy_no_clobber(src, dst)?;
+    fs::remove_file(src)
+}
+
+/// Copies `src` into a file that must not exist yet (`AlreadyExists` otherwise); keeps the modification time.
+pub fn copy_no_clobber(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut from = fs::File::open(src)?;
+    let mut to = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    if let Err(e) = io::copy(&mut from, &mut to) {
+        drop(to);
         let _ = fs::remove_file(dst);
         return Err(e);
     }
-    fs::remove_file(src)
+    if let Ok(modified) = from.metadata().and_then(|m| m.modified()) {
+        let _ = to.set_modified(modified);
+    }
+    Ok(())
 }
 
 struct NameParts<'p> {

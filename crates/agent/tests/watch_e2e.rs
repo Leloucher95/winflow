@@ -47,6 +47,7 @@ fn setup() -> (tempfile::TempDir, Arc<Dispatcher>) {
             poll: Duration::from_millis(50),
             stable_polls: 2,
             timeout: Duration::from_secs(2),
+            max_wait: Duration::from_secs(30),
         },
     );
     d.set_rules(vec![rule]);
@@ -85,5 +86,20 @@ async fn renamed_into_folder_triggers() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     std::fs::rename(&partial, dir.path().join("in/c.zip")).unwrap();
     let moved = dir.path().join("out/c.zip");
+    assert!(eventually(|| moved.exists()).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwatchable_folder_does_not_stop_the_others() {
+    let (dir, d) = setup();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let folders = [
+        (dir.path().join("disparu"), false),
+        (dir.path().join("in"), false),
+    ];
+    let _watch = start_watching(&folders, tx).unwrap();
+    pump(d, rx);
+    std::fs::write(dir.path().join("in/d.txt"), "x").unwrap();
+    let moved = dir.path().join("out/d.txt");
     assert!(eventually(|| moved.exists()).await);
 }

@@ -17,6 +17,7 @@ fn config(data_dir: &Path) -> AgentConfig {
             poll: Duration::from_millis(50),
             stable_polls: 2,
             timeout: Duration::from_secs(2),
+            max_wait: Duration::from_secs(30),
         },
     }
 }

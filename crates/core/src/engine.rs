@@ -1,7 +1,7 @@
 //! Running a rule on one file (spec §6.1-5 to 7). The chain runner is the building block a future
 //! graph editor reuses for each branch (spec §14.3).
 
-use crate::actions::{apply, ActionContext};
+use crate::actions::{apply_with, ActionContext};
 use crate::conditions::{matches, FileFacts};
 use crate::model::{Action, Rule, Trigger};
 use chrono::{DateTime, Local};
@@ -78,6 +78,16 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// Runs actions in sequence; each one receives the path produced by the previous one. Stops at the first error.
 pub fn run_chain(actions: &[Action], start: &Path, ctx: &ActionContext) -> ChainOutcome {
+    run_chain_with(actions, start, ctx, &|_| {})
+}
+
+/// [`run_chain`] that reports every path an action is about to create (see `apply_with`).
+pub fn run_chain_with(
+    actions: &[Action],
+    start: &Path,
+    ctx: &ActionContext,
+    on_target: &dyn Fn(&Path),
+) -> ChainOutcome {
     let mut outcome = ChainOutcome {
         steps: Vec::with_capacity(actions.len()),
         produced: Vec::new(),
@@ -86,7 +96,7 @@ pub fn run_chain(actions: &[Action], start: &Path, ctx: &ActionContext) -> Chain
     };
     for action in actions {
         let input = outcome.final_path.clone();
-        match apply(action, &input, ctx) {
+        match apply_with(action, &input, ctx, on_target) {
             Ok(step) => {
                 outcome.steps.push(StepRecord {
                     action: action.kind().into(),
@@ -115,6 +125,16 @@ pub fn run_chain(actions: &[Action], start: &Path, ctx: &ActionContext) -> Chain
 
 /// Evaluates the rule's conditions on `path`, then runs its actions.
 pub fn run_rule(rule: &Rule, path: &Path, ctx: &ActionContext) -> RunReport {
+    run_rule_with(rule, path, ctx, &|_| {})
+}
+
+/// [`run_rule`] that reports every path an action is about to create (see `apply_with`).
+pub fn run_rule_with(
+    rule: &Rule,
+    path: &Path,
+    ctx: &ActionContext,
+    on_target: &dyn Fn(&Path),
+) -> RunReport {
     let started_at = Local::now();
     let mut report = RunReport {
         rule_id: rule.id,
@@ -136,7 +156,7 @@ pub fn run_rule(rule: &Rule, path: &Path, ctx: &ActionContext) -> RunReport {
         }
         Ok(facts) if !matches(rule.match_mode, &rule.conditions, &facts) => {}
         Ok(_) => {
-            let chain = run_chain(&rule.actions, path, ctx);
+            let chain = run_chain_with(&rule.actions, path, ctx, on_target);
             report.status = if chain.error.is_some() {
                 RunStatus::Failed
             } else {

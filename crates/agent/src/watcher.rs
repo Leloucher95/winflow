@@ -62,7 +62,10 @@ pub fn start_watching(
         } else {
             RecursiveMode::NonRecursive
         };
-        debouncer.watch(folder, mode)?;
+        // One folder that cannot be watched (deleted, access denied, flaky share) must not stop the others.
+        if let Err(e) = debouncer.watch(folder, mode) {
+            tracing::warn!(folder = %folder.display(), "surveillance impossible : {e}");
+        }
     }
     Ok(WatchHandle {
         _debouncer: debouncer,
