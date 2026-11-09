@@ -1,0 +1,50 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, test, vi } from "vitest";
+import * as api from "../../api";
+import type { AgentStatus } from "../../bindings/AgentStatus";
+import { AgentBanner } from "./AgentBanner";
+import { AutostartToggle } from "./AutostartToggle";
+
+vi.mock("../../api", () => ({
+  agentStatus: vi.fn(),
+  startAgent: vi.fn(),
+  getAutostart: vi.fn(),
+  setAutostart: vi.fn(),
+}));
+
+const mocked = vi.mocked(api);
+
+afterEach(() => vi.clearAllMocks());
+
+const running: AgentStatus = {
+  version: "0.1.0",
+  pid: 42,
+  startedAt: "2026-03-05T10:00:00Z",
+  activeRules: 2,
+  watchedFolders: ["C:\\in"],
+};
+
+test("banner_shows_stopped_agent_and_starts_it", async () => {
+  mocked.agentStatus.mockResolvedValueOnce(null).mockResolvedValue(running);
+  mocked.startAgent.mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<AgentBanner />);
+  expect(await screen.findByText("Agent arrêté")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Démarrer" }));
+  expect(mocked.startAgent).toHaveBeenCalled();
+  expect(
+    await screen.findByText("Agent actif · 2 règle(s) · 1 dossier(s) surveillé(s)"),
+  ).toBeInTheDocument();
+});
+
+test("la case démarrage automatique appelle setAutostart", async () => {
+  mocked.getAutostart.mockResolvedValue(true);
+  mocked.setAutostart.mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<AutostartToggle />);
+  const box = await screen.findByRole("checkbox", { name: "Lancer l'agent au démarrage de Windows" });
+  await waitFor(() => expect(box).toBeChecked());
+  await user.click(box);
+  await waitFor(() => expect(mocked.setAutostart).toHaveBeenCalledWith(false));
+});
