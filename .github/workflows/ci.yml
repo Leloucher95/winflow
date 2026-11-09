@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (core, store, ipc, platform, agent, UI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --exclude winflow-desktop --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude winflow-desktop
+      - name: TypeScript bindings are up to date
+        run: git diff --exit-code -- apps/desktop/src/bindings
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+      - working-directory: apps/desktop
+        run: pnpm vitest run
+      - working-directory: apps/desktop
+        run: pnpm tsc --noEmit
+
+  windows:
+    name: Windows (full workspace + NSIS installer)
+    # Private repository: Windows minutes count double, so only on main and pull requests.
+    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+      - working-directory: apps/desktop
+        run: pnpm build
+      # tauri-build checks that the sidecar exists, even for `cargo test`.
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-agent.ps1 -Configuration debug
+      - run: cargo test --workspace
+      - working-directory: apps/desktop
+        run: pnpm tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winflow-installer
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
