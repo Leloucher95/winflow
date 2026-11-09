@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
 publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [lib]
 # The `_lib` suffix keeps the lib name distinct from the bin name (cargo#8519 on Windows).

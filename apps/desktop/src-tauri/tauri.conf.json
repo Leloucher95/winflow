@@ -37,6 +37,8 @@
     ],
     "externalBin": [
       "binaries/winflow-agent"
-    ]
+    ],
+    "copyright": "Copyright 2026 AHOYO Juste",
+    "licenseFile": "../../../LICENSE"
   }
 }

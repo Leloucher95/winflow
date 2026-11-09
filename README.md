@@ -91,4 +91,4 @@ Les types TypeScript de `apps/desktop/src/bindings/` sont générés par `ts-rs`
 
 ## Licence
 
-À définir.
+[Apache-2.0](LICENSE) © 2026 AHOYO Juste. Le nom « Winflow » et le badge « Vérifié » des extensions relues ne sont pas couverts par la licence (section 6, voir [NOTICE](NOTICE)).
