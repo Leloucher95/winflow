@@ -8,10 +8,12 @@ use crate::notifier::Notifier;
 use crate::paths::{sanitize_file_stem, unique_destination};
 use crate::template::{render, TemplateContext, TemplateError};
 use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use ts_rs::TS;
 
 pub struct ActionContext<'a> {
     pub now: DateTime<Local>,
@@ -68,6 +70,91 @@ impl From<ConvertError> for ActionError {
     }
 }
 
+/// What an action would do, computed without touching the disk except to check which names are taken.
+/// Shared by [`apply`] and the simulation (spec §6.5), so the two can never disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PlannedStep {
+    /// `Action::kind()`.
+    pub action: String,
+    pub input: PathBuf,
+    /// Where the effect lands: new name, destination, PDF.
+    pub target: PathBuf,
+    /// Path handed to the next action (spec §6.2: `Copy` hands the original on).
+    pub next: PathBuf,
+    pub note: Option<String>,
+}
+
+pub const NOTE_UNCHANGED_NAME: &str = "Nom inchangé";
+pub const NOTE_CONVERSION_NOT_RUN: &str = "Conversion non exécutée en simulation";
+pub const NOTE_SOURCE_DELETED: &str = "L'original serait supprimé";
+
+/// Pure planning: never writes, and does not require `current` to exist (a later step of a simulated chain
+/// receives a path that does not exist yet). `modified` is the original file's modification time.
+pub fn plan_action(
+    action: &Action,
+    current: &Path,
+    modified: DateTime<Local>,
+    now: DateTime<Local>,
+) -> Result<PlannedStep, ActionError> {
+    let parts = NameParts::of(current);
+    let tctx = TemplateContext {
+        stem: parts.stem.clone(),
+        ext: parts.ext.clone(),
+        now,
+        modified,
+    };
+    let step = |target: PathBuf, next: PathBuf, note: Option<String>| PlannedStep {
+        action: action.kind().into(),
+        input: current.to_path_buf(),
+        target,
+        next,
+        note,
+    };
+
+    Ok(match action {
+        Action::Rename { template } => {
+            let new_stem = sanitize_file_stem(&render(template, &tctx)?);
+            if same_file_name(&parts.file_name_with_stem(&new_stem), &parts.file_name) {
+                step(
+                    current.to_path_buf(),
+                    current.to_path_buf(),
+                    Some(NOTE_UNCHANGED_NAME.into()),
+                )
+            } else {
+                let target = unique_destination(parts.dir, &new_stem, parts.ext.as_deref());
+                step(target.clone(), target, None)
+            }
+        }
+        Action::Move { destination } => {
+            let target = unique_destination(destination, &parts.stem, parts.ext.as_deref());
+            step(target.clone(), target, None)
+        }
+        Action::Copy { destination } => {
+            let target = unique_destination(destination, &parts.stem, parts.ext.as_deref());
+            step(target, current.to_path_buf(), None)
+        }
+        Action::ConvertToPdf { keep_source } => {
+            let ext = parts.ext.clone().unwrap_or_default().to_lowercase();
+            if !CONVERTIBLE_EXTENSIONS.contains(&ext.as_str()) {
+                return Err(ConvertError::Unsupported(ext).into());
+            }
+            let target = unique_destination(parts.dir, &parts.stem, Some("pdf"));
+            let note = if *keep_source {
+                NOTE_CONVERSION_NOT_RUN.to_string()
+            } else {
+                format!("{NOTE_CONVERSION_NOT_RUN} · {NOTE_SOURCE_DELETED}")
+            };
+            step(target.clone(), target, Some(note))
+        }
+        Action::Notify { title, body } => {
+            let note = format!("{} — {}", render(title, &tctx)?, render(body, &tctx)?);
+            step(current.to_path_buf(), current.to_path_buf(), Some(note))
+        }
+    })
+}
+
 pub fn apply(
     action: &Action,
     current: &Path,
@@ -76,71 +163,53 @@ pub fn apply(
     if !current.is_file() {
         return Err(ActionError::SourceMissing(current.to_path_buf()));
     }
-    let parts = NameParts::of(current);
+    let modified = modified_time(current, ctx.now);
+    let plan = plan_action(action, current, modified, ctx.now)?;
+    let done = |produced: Vec<PathBuf>| StepOutcome {
+        output: plan.next.clone(),
+        produced,
+    };
 
     match action {
-        Action::Rename { template } => {
-            let rendered = render(template, &template_context(current, &parts, ctx.now))?;
-            let new_stem = sanitize_file_stem(&rendered);
-            let new_name = parts.file_name_with_stem(&new_stem);
-            if same_file_name(&new_name, &parts.file_name) {
-                return Ok(StepOutcome {
-                    output: current.to_path_buf(),
-                    produced: vec![],
-                });
+        Action::Rename { .. } => {
+            if plan.target == current {
+                return Ok(done(vec![]));
             }
-            let dst = unique_destination(parts.dir, &new_stem, parts.ext.as_deref());
-            fs::rename(current, &dst)?;
-            Ok(StepOutcome {
-                output: dst.clone(),
-                produced: vec![dst],
-            })
+            fs::rename(current, &plan.target)?;
+            Ok(done(vec![plan.target.clone()]))
         }
         Action::Move { destination } => {
             fs::create_dir_all(destination)?;
-            let dst = unique_destination(destination, &parts.stem, parts.ext.as_deref());
-            move_file(current, &dst)?;
-            Ok(StepOutcome {
-                output: dst.clone(),
-                produced: vec![dst],
-            })
+            move_file(current, &plan.target)?;
+            Ok(done(vec![plan.target.clone()]))
         }
         Action::Copy { destination } => {
             fs::create_dir_all(destination)?;
-            let dst = unique_destination(destination, &parts.stem, parts.ext.as_deref());
-            fs::copy(current, &dst)?;
-            Ok(StepOutcome {
-                output: current.to_path_buf(),
-                produced: vec![dst],
-            })
+            fs::copy(current, &plan.target)?;
+            Ok(done(vec![plan.target.clone()]))
         }
         Action::ConvertToPdf { keep_source } => {
-            let ext = parts.ext.clone().unwrap_or_default().to_lowercase();
-            if !CONVERTIBLE_EXTENSIONS.contains(&ext.as_str()) {
-                return Err(ConvertError::Unsupported(ext).into());
-            }
             let converter = ctx.converter.ok_or(ConvertError::NoConverter)?;
             // Never convert inside the watched folder: the converter's output would trigger rules.
             let work = tempfile::tempdir()?;
             let pdf = converter.convert(current, work.path())?;
-            let dst = unique_destination(parts.dir, &parts.stem, Some("pdf"));
-            move_file(&pdf, &dst)?;
+            move_file(&pdf, &plan.target)?;
             if !keep_source {
                 fs::remove_file(current)?;
             }
-            Ok(StepOutcome {
-                output: dst.clone(),
-                produced: vec![dst],
-            })
+            Ok(done(vec![plan.target.clone()]))
         }
         Action::Notify { title, body } => {
-            let tctx = template_context(current, &parts, ctx.now);
+            let parts = NameParts::of(current);
+            let tctx = TemplateContext {
+                stem: parts.stem,
+                ext: parts.ext,
+                now: ctx.now,
+                modified,
+            };
             ctx.notifier
                 .notify(&render(title, &tctx)?, &render(body, &tctx)?);
-            Ok(StepOutcome {
-                output: current.to_path_buf(),
-                produced: vec![],
-            })
+            Ok(done(vec![]))
         }
     }
 }
@@ -192,17 +261,12 @@ fn lossy(s: Option<&std::ffi::OsStr>) -> String {
         .unwrap_or_default()
 }
 
-fn template_context(path: &Path, parts: &NameParts, now: DateTime<Local>) -> TemplateContext {
-    let modified = fs::metadata(path)
+/// Last modification time of `path`, or `now` if unavailable.
+pub fn modified_time(path: &Path, now: DateTime<Local>) -> DateTime<Local> {
+    fs::metadata(path)
         .and_then(|m| m.modified())
         .map(DateTime::<Local>::from)
-        .unwrap_or(now);
-    TemplateContext {
-        stem: parts.stem.clone(),
-        ext: parts.ext.clone(),
-        now,
-        modified,
-    }
+        .unwrap_or(now)
 }
 
 /// File names are case-insensitive on Windows.

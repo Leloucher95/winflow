@@ -16,6 +16,8 @@ export type FormProps<T> = { value: T; onChange: (value: T) => void };
 
 export type ActionKindDef<K extends ActionType> = {
   label: string;
+  /** Verb used in the simulation and the history (« Déplacer », not « Déplacer vers »). */
+  stepLabel: string;
   create: () => Extract<Action, { type: K }>;
   summary: (value: Extract<Action, { type: K }>) => string;
   Form: ComponentType<FormProps<Extract<Action, { type: K }>>>;
@@ -134,6 +136,7 @@ const sizeText = (bytes: number) => `${Math.round(bytes / KIB)} Ko`;
 
 export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   rename: {
+    stepLabel: "Renommer",
     label: "Renommer",
     create: ACTION_DEFAULTS.rename,
     summary: (a) => `Renommer en « ${a.template} »`,
@@ -145,6 +148,7 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
     ),
   },
   move: {
+    stepLabel: "Déplacer",
     label: "Déplacer vers",
     create: ACTION_DEFAULTS.move,
     summary: (a) => `Déplacer vers ${a.destination}`,
@@ -153,6 +157,7 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
     ),
   },
   copy: {
+    stepLabel: "Copier",
     label: "Copier vers",
     create: ACTION_DEFAULTS.copy,
     summary: (a) => `Copier vers ${a.destination}`,
@@ -161,6 +166,7 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
     ),
   },
   convertToPdf: {
+    stepLabel: "Convertir en PDF",
     label: "Convertir en PDF",
     create: ACTION_DEFAULTS.convertToPdf,
     summary: (a) => (a.keepSource ? "Convertir en PDF" : "Convertir en PDF (sans conserver l'original)"),
@@ -169,6 +175,7 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
     ),
   },
   notify: {
+    stepLabel: "Notifier",
     label: "Notifier",
     create: ACTION_DEFAULTS.notify,
     summary: (a) => `Notifier « ${a.title} »`,
@@ -236,4 +243,9 @@ export function actionKind(action: Action): ActionKindDef<ActionType> {
 
 export function conditionKind(condition: Condition): ConditionKindDef<ConditionType> {
   return CONDITION_KINDS[condition.type] as unknown as ConditionKindDef<ConditionType>;
+}
+
+/** Step verb for an action kind coming from the backend as a plain string (history, simulation). */
+export function stepLabel(kind: string): string {
+  return kind in ACTION_KINDS ? ACTION_KINDS[kind as ActionType].stepLabel : kind;
 }

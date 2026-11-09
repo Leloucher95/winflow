@@ -1,18 +1,11 @@
 import { Fragment, useState } from "react";
 import { listRuns } from "../../api";
 import type { RunRow } from "../../bindings/RunRow";
+import { stepLabel } from "../../lib/kinds";
 import { usePolling } from "../../lib/usePolling";
 
 const POLL_MS = 2000;
 const LIMIT = 200;
-
-const ACTION_LABELS: Record<string, string> = {
-  rename: "Renommer",
-  move: "Déplacer",
-  copy: "Copier",
-  convertToPdf: "Convertir en PDF",
-  notify: "Notifier",
-};
 
 function fileName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
@@ -81,7 +74,7 @@ export function HistoryPage() {
                   <ol className="list-decimal pl-5">
                     {run.steps.map((step, i) => (
                       <li key={i}>
-                        {ACTION_LABELS[step.action] ?? step.action} :{" "}
+                        {stepLabel(step.action)} :{" "}
                         {step.error ? <span className="text-destructive">{step.error}</span> : step.output}
                       </li>
                     ))}

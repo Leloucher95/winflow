@@ -9,6 +9,7 @@ import { emptyRule } from "../../lib/rules";
 import { validateRule } from "../../lib/validate";
 import { ActionsSection } from "./ActionsSection";
 import { ConditionsSection } from "./ConditionsSection";
+import { SimulationPanel } from "./SimulationPanel";
 import { TriggerSection } from "./TriggerSection";
 
 /** Shell: draft state, save and errors. The three sections below are the form view of the draft. */
@@ -56,6 +57,7 @@ export function RuleEditor({
       <TriggerSection trigger={rule.trigger} dispatch={dispatch} />
       <ConditionsSection matchMode={rule.matchMode} conditions={rule.conditions} dispatch={dispatch} />
       <ActionsSection actions={rule.actions} dispatch={dispatch} hasConverter={hasConverter} />
+      <SimulationPanel rule={rule} />
 
       {errors.length > 0 && (
         <ul role="alert" className="list-disc pl-5 text-sm text-destructive">

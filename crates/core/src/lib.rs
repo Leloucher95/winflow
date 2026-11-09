@@ -8,6 +8,7 @@ pub mod engine;
 pub mod model;
 pub mod notifier;
 pub mod paths;
+pub mod simulate;
 pub mod template;
 pub mod testing;
 pub mod validate;

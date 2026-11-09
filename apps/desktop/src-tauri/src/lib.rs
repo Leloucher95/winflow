@@ -59,6 +59,7 @@ pub fn run() {
             commands::set_autostart,
             commands::preview_template,
             commands::converter_name,
+            commands::simulate_rule,
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {

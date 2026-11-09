@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AgentStatus } from "./bindings/AgentStatus";
 import type { Rule } from "./bindings/Rule";
 import type { RunRow } from "./bindings/RunRow";
+import type { Simulation } from "./bindings/Simulation";
 
 export const listRules = () => invoke<Rule[]>("list_rules");
 
@@ -28,3 +29,6 @@ export const previewTemplate = (template: string, sampleFileName: string) =>
   invoke<string>("preview_template", { template, sampleFileName });
 
 export const converterName = () => invoke<string | null>("converter_name");
+
+/** Dry run of a (possibly unsaved) rule on one file: nothing is modified. */
+export const simulateRule = (rule: Rule, file: string) => invoke<Simulation>("simulate_rule", { rule, file });

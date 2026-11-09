@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use tauri::State;
 use winflow_core::paths::sanitize_file_stem;
+use winflow_core::simulate::Simulation;
 use winflow_core::template::{render, TemplateContext};
 use winflow_core::Rule;
 use winflow_ipc::{AgentStatus, Request, Response};
@@ -49,6 +50,25 @@ pub fn preview_template_impl(
         Some(ext) => format!("{stem}.{ext}"),
         None => stem,
     })
+}
+
+/// Dry run of `rule` on `file` (spec §6.5). The rule is normalized and validated first.
+pub fn simulate_rule_impl(
+    rule: Rule,
+    file: &Path,
+    now: DateTime<Local>,
+) -> Result<Simulation, String> {
+    let rule = rule.normalized();
+    rule.validate().map_err(|errors| errors.join("\n"))?;
+    if !file.is_file() {
+        return Err("Fichier introuvable.".into());
+    }
+    Ok(winflow_core::simulate::simulate_rule(&rule, file, now))
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn simulate_rule(rule: Rule, file: String) -> Result<Simulation, String> {
+    simulate_rule_impl(rule, Path::new(&file), Local::now())
 }
 
 fn with_store<T>(
@@ -189,5 +209,22 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let saved = save_rule_impl(&store, rule("Factures")).unwrap();
         assert!(saved.id.is_some());
+    }
+
+    #[test]
+    fn simulate_rejects_invalid_rule() {
+        let file = std::env::temp_dir().join("winflow-sim-invalid.pdf");
+        std::fs::write(&file, "x").unwrap();
+        let err = simulate_rule_impl(rule(""), &file, Local::now()).unwrap_err();
+        assert!(err.contains("Le nom de la règle est obligatoire."), "{err}");
+    }
+
+    #[test]
+    fn simulate_missing_file() {
+        let missing = std::env::temp_dir().join("winflow-absent-7f3a.pdf");
+        assert_eq!(
+            simulate_rule_impl(rule("Factures"), &missing, Local::now()).unwrap_err(),
+            "Fichier introuvable."
+        );
     }
 }
