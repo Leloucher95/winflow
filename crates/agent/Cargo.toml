@@ -10,8 +10,12 @@ name = "winflow_agent"
 path = "src/lib.rs"
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+notify-debouncer-full = "0.7.0"
 tokio = { version = "1.54.1", features = ["rt", "time", "macros", "sync"] }
+tracing = "0.1.44"
 winflow-core = { path = "../core" }
+winflow-store = { version = "0.1.0", path = "../store" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

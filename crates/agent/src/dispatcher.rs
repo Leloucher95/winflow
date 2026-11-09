@@ -1,0 +1,161 @@
+//! Event pipeline (spec §6.1): filter → loop guard → stability → first matching rule → run → history.
+
+use crate::filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};
+use crate::stability::{wait_until_stable, StabilityError, StabilityOpts};
+use chrono::Local;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::Semaphore;
+use winflow_core::actions::ActionContext;
+use winflow_core::conditions::{matches, FileFacts};
+use winflow_core::convert::PdfConverter;
+use winflow_core::engine::{run_rule, trigger_covers, RunReport, RunStatus};
+use winflow_core::notifier::Notifier;
+use winflow_core::Rule;
+use winflow_store::Store;
+
+pub const MAX_CONCURRENT_RUNS: usize = 4;
+pub const FAILURE_TITLE: &str = "Winflow — échec";
+const STILL_WRITING: &str = "Le fichier est resté en cours d'écriture";
+
+pub struct Dispatcher {
+    store: Arc<Mutex<Store>>,
+    converter: Option<Arc<dyn PdfConverter>>,
+    notifier: Arc<dyn Notifier>,
+    stability: StabilityOpts,
+    rules: Mutex<Vec<Rule>>,
+    recent: Mutex<RecentWrites>,
+    /// Paths being processed right now: a second event for the same file is dropped.
+    in_flight: Mutex<HashSet<PathBuf>>,
+    runs: Semaphore,
+}
+
+/// A poisoned lock only means another task panicked; the data is still usable.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Dispatcher {
+    pub fn new(
+        store: Arc<Mutex<Store>>,
+        converter: Option<Arc<dyn PdfConverter>>,
+        notifier: Arc<dyn Notifier>,
+        stability: StabilityOpts,
+    ) -> Arc<Dispatcher> {
+        Arc::new(Dispatcher {
+            store,
+            converter,
+            notifier,
+            stability,
+            rules: Mutex::new(vec![]),
+            recent: Mutex::new(RecentWrites::new(RECENT_WRITES_TTL)),
+            in_flight: Mutex::new(HashSet::new()),
+            runs: Semaphore::new(MAX_CONCURRENT_RUNS),
+        })
+    }
+
+    /// Keeps the enabled rules only, ordered by increasing id ("the first rule wins").
+    pub fn set_rules(&self, rules: Vec<Rule>) {
+        let mut rules: Vec<Rule> = rules.into_iter().filter(|r| r.enabled).collect();
+        rules.sort_by_key(|r| r.id.unwrap_or(i64::MAX));
+        *lock(&self.rules) = rules;
+    }
+
+    pub fn rules(&self) -> Vec<Rule> {
+        lock(&self.rules).clone()
+    }
+
+    /// Runs the pipeline for one path. `None` when nothing ran and nothing was recorded.
+    pub async fn handle_path(self: &Arc<Self>, path: PathBuf) -> Option<RunReport> {
+        if is_ignored(&path) || lock(&self.recent).contains(&path) {
+            return None;
+        }
+        let covering: Vec<Rule> = self
+            .rules()
+            .into_iter()
+            .filter(|r| trigger_covers(&r.trigger, &path))
+            .collect();
+        let first_covering = covering.first()?.clone();
+
+        if !lock(&self.in_flight).insert(path.clone()) {
+            return None;
+        }
+        let report = self.process(&path, &covering, first_covering).await;
+        lock(&self.in_flight).remove(&path);
+        report
+    }
+
+    async fn process(
+        self: &Arc<Self>,
+        path: &Path,
+        covering: &[Rule],
+        first: Rule,
+    ) -> Option<RunReport> {
+        match wait_until_stable(path, &self.stability).await {
+            Err(StabilityError::Gone) => return None,
+            Err(StabilityError::Timeout) => {
+                let now = Local::now();
+                let report = RunReport {
+                    rule_id: first.id,
+                    rule_name: first.name.clone(),
+                    source: path.to_path_buf(),
+                    final_path: None,
+                    status: RunStatus::Failed,
+                    error: Some(STILL_WRITING.into()),
+                    steps: vec![],
+                    produced: vec![],
+                    started_at: now,
+                    finished_at: now,
+                };
+                self.finish(&report);
+                return Some(report);
+            }
+            Ok(()) => {}
+        }
+
+        let facts = FileFacts::from_path(path).ok()?;
+        let rule = covering
+            .iter()
+            .find(|r| matches(r.match_mode, &r.conditions, &facts))?
+            .clone();
+
+        let _permit = self.runs.acquire().await.ok()?;
+        let this = Arc::clone(self);
+        let file = path.to_path_buf();
+        let report = tokio::task::spawn_blocking(move || {
+            let ctx = ActionContext {
+                now: Local::now(),
+                converter: this.converter.as_deref(),
+                notifier: this.notifier.as_ref(),
+            };
+            run_rule(&rule, &file, &ctx)
+        })
+        .await
+        .ok()?;
+
+        if report.status == RunStatus::Skipped {
+            return None;
+        }
+        {
+            let mut recent = lock(&self.recent);
+            for produced in report.produced.iter().chain(report.final_path.iter()) {
+                recent.record(produced);
+            }
+        }
+        self.finish(&report);
+        Some(report)
+    }
+
+    /// Records the run and announces failures.
+    fn finish(&self, report: &RunReport) {
+        if let Err(e) = lock(&self.store).insert_run(report) {
+            tracing::error!("historique : {e}");
+        }
+        if report.status == RunStatus::Failed {
+            let error = report.error.as_deref().unwrap_or("erreur inconnue");
+            self.notifier
+                .notify(FAILURE_TITLE, &format!("{} : {error}", report.rule_name));
+        }
+    }
+}
