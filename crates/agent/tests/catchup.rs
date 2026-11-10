@@ -2,7 +2,8 @@ use chrono::{TimeDelta, Utc};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use winflow_agent::catchup::{catch_up, scan_since, CatchUp, CATCHUP_TITLE};
+use tokio_util::sync::CancellationToken;
+use winflow_agent::catchup::{scan_since, CatchUp, CATCHUP_TITLE};
 use winflow_agent::dispatcher::{Dispatcher, JobResult};
 use winflow_agent::queue::QueueOpts;
 use winflow_agent::StabilityOpts;
@@ -110,6 +111,17 @@ fn backdate(path: &Path, to: SystemTime) {
         .unwrap()
         .set_modified(to)
         .unwrap();
+}
+
+/// The catch-up of an agent that is not shutting down.
+fn catch_up(
+    d: &Dispatcher,
+    folders: &[(PathBuf, bool)],
+    last_alive: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+    opts: &QueueOpts,
+) -> CatchUp {
+    winflow_agent::catchup::catch_up(d, folders, last_alive, now, opts, &CancellationToken::new())
 }
 
 /// File times come from a coarser clock than `Utc::now()`: keep events well apart.
@@ -387,6 +399,31 @@ fn catchup_notifies_count() {
             "2 fichier(s) arrivé(s) pendant l'arrêt de l'agent en cours de traitement.".to_string()
         )]
     );
+}
+
+/// Shutdown during the catch-up: nothing more is enqueued, nothing is notified.
+#[test]
+fn catchup_stops_on_shutdown() {
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.rule("Tri", vec![], vec![mv(&fx.p("out"))])]);
+    fx.write("in/a.txt");
+    fx.write("in/b.txt");
+    let now = Utc::now();
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+
+    let result = winflow_agent::catchup::catch_up(
+        &d,
+        &fx.folders(),
+        Some(now - TimeDelta::hours(1)),
+        now,
+        &QueueOpts::default(),
+        &shutdown,
+    );
+
+    assert_eq!(result, CatchUp::Enqueued(0));
+    assert!(fx.active().is_empty());
+    assert!(fx.notifier.calls().is_empty());
 }
 
 #[test]

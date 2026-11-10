@@ -7,6 +7,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use tokio_util::sync::CancellationToken;
 use winflow_core::engine::trigger_covers;
 use winflow_core::paths::path_key;
 
@@ -27,10 +28,19 @@ pub enum CatchUp {
 /// arrived after `since`: `max(creation, modification) > since`. Creation counts because an Explorer copy
 /// keeps the modification time. Each file once, oldest first.
 pub fn scan_since(folders: &[(PathBuf, bool)], since: SystemTime) -> Vec<PathBuf> {
+    scan(folders, since, &|| false)
+}
+
+/// [`scan_since`], cut short (with what was found so far) as soon as `stopped` holds.
+fn scan(
+    folders: &[(PathBuf, bool)],
+    since: SystemTime,
+    stopped: &dyn Fn() -> bool,
+) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut found = vec![];
     for (folder, recursive) in folders {
-        scan_dir(folder, *recursive, since, &mut seen, &mut found);
+        scan_dir(folder, *recursive, since, stopped, &mut seen, &mut found);
     }
     found.sort();
     found.into_iter().map(|(_, path)| path).collect()
@@ -40,6 +50,7 @@ fn scan_dir(
     dir: &Path,
     recursive: bool,
     since: SystemTime,
+    stopped: &dyn Fn() -> bool,
     seen: &mut HashSet<String>,
     found: &mut Vec<(SystemTime, PathBuf)>,
 ) {
@@ -51,6 +62,9 @@ fn scan_dir(
         }
     };
     for entry in entries.flatten() {
+        if stopped() {
+            return;
+        }
         let path = entry.path();
         // `file_type` does not follow links: a linked folder cannot send the walk round in circles.
         let Ok(kind) = entry.file_type() else {
@@ -58,7 +72,7 @@ fn scan_dir(
         };
         if kind.is_dir() {
             if recursive {
-                scan_dir(&path, recursive, since, seen, found);
+                scan_dir(&path, recursive, since, stopped, seen, found);
             }
             continue;
         }
@@ -90,13 +104,15 @@ fn arrival(meta: &std::fs::Metadata) -> Option<SystemTime> {
 }
 
 /// Spec §6.6.7: enqueues the files that arrived since `last_alive − margin` if the downtime is at most
-/// `catchup_max_gap`, and notifies the count; beyond it, enqueues nothing and only notifies.
+/// `catchup_max_gap`, and notifies the count; beyond it, enqueues nothing and only notifies. Once `shutdown` is
+/// cancelled the scan stops early and nothing more is enqueued.
 pub fn catch_up(
     d: &Dispatcher,
     folders: &[(PathBuf, bool)],
     last_alive: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     opts: &QueueOpts,
+    shutdown: &CancellationToken,
 ) -> CatchUp {
     let Some(last_alive) = last_alive else {
         tracing::info!("rattrapage : aucun battement précédent, rien à rattraper");
@@ -120,10 +136,16 @@ pub fn catch_up(
         .checked_sub_signed(margin)
         .unwrap_or(DateTime::UNIX_EPOCH)
         .max(DateTime::UNIX_EPOCH);
-    let candidates: Vec<PathBuf> = scan_since(folders, since.into())
+    let stopped = || shutdown.is_cancelled();
+    let candidates: Vec<PathBuf> = scan(folders, since.into(), &stopped)
         .into_iter()
         .filter(|path| !outputs.contains(&path_key(path)))
         .collect();
+
+    if stopped() {
+        tracing::info!(%last_alive, "rattrapage interrompu par l'arrêt");
+        return CatchUp::Enqueued(0);
+    }
 
     let gap = now - last_alive;
     let max_gap = TimeDelta::from_std(opts.catchup_max_gap).unwrap_or(TimeDelta::MAX);
@@ -145,10 +167,16 @@ pub fn catch_up(
         return CatchUp::TooOld(count);
     }
 
-    let count = candidates
-        .iter()
-        .filter(|path| d.enqueue_path(path).is_some())
-        .count();
+    let mut count = 0;
+    for path in &candidates {
+        if stopped() {
+            tracing::info!(%last_alive, files = count, "rattrapage interrompu par l'arrêt");
+            return CatchUp::Enqueued(count);
+        }
+        if d.enqueue_path(path).is_some() {
+            count += 1;
+        }
+    }
     tracing::info!(%last_alive, files = count, "rattrapage terminé");
     if count > 0 {
         d.notify(

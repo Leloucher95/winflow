@@ -175,8 +175,14 @@ fn killed_agent_resumes_job_after_restart() {
 #[test]
 fn files_created_while_binary_down_are_processed() {
     let (d, inp, out) = setup();
-    // `last_alive_at` is written at startup, right after the pong.
-    Agent::start(d.path()).kill();
+    // `last_alive_at` is written at startup, before the agent answers `Ping`: killed right after the pong, it
+    // still leaves the checkpoint the catch-up needs.
+    let first = Agent::start(d.path());
+    assert!(
+        db(d.path()).last_alive().unwrap().is_some(),
+        "no heartbeat before the pong"
+    );
+    first.kill();
 
     std::fs::write(inp.join("a.txt"), "a").unwrap();
     std::fs::write(inp.join("b.txt"), "b").unwrap();

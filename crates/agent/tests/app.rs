@@ -309,6 +309,73 @@ async fn graceful_shutdown_releases_waiting_jobs_without_consuming_attempt() {
     assert!(!file.exists());
 }
 
+/// The UI starts a second agent when `Ping` goes unanswered for 2 s. During a long catch-up the first agent must
+/// already answer, so the second one quits at once instead of requeuing the first one's live jobs.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_agent_during_catch_up_exits_without_touching_jobs() {
+    let (d, inp, _out) = sorting_setup();
+    let previous = Utc::now() - chrono::TimeDelta::minutes(5);
+    db(d.path()).set_last_alive(previous).unwrap();
+    // Arrived while the agent was down: the catch-up will see it.
+    let late = inp.join("late.txt");
+    std::fs::write(&late, "x").unwrap();
+
+    let mut cfg = config(d.path());
+    cfg.queue.catchup_pause = Duration::from_secs(60);
+    let (token, first) = spawn_agent(cfg.clone());
+    wait_for_pong(&cfg.socket_name).await;
+    // The first heartbeat is written before the agent answers.
+    let alive = db(d.path()).last_alive().unwrap().unwrap();
+    assert!(alive > previous, "no heartbeat before serving: {alive}");
+    assert_eq!(
+        request_on(&cfg.socket_name, &Request::Reload)
+            .await
+            .unwrap(),
+        Response::Ok
+    );
+
+    // A job the first agent holds.
+    let held = inp.join("held.txt");
+    std::fs::write(&held, "x").unwrap();
+    let id = {
+        let store = db(d.path());
+        let print = fingerprint(&std::fs::metadata(&held).unwrap());
+        match store.enqueue_job(&held, &print, Utc::now()).unwrap() {
+            winflow_store::Enqueued::New(id) => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    db(d.path())
+        .claim_job(id, "premier", Utc::now())
+        .unwrap()
+        .unwrap();
+
+    let second = run(
+        cfg.clone(),
+        None,
+        Arc::new(RecordingNotifier::default()),
+        CancellationToken::new(),
+    );
+    tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("second instance kept running")
+        .unwrap();
+
+    let job = db(d.path()).get_job(id).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Running);
+    assert_eq!(job.owner.as_deref(), Some("premier"));
+    assert_eq!(job.attempts, 1);
+    // The first agent is still in its catch-up: nothing enqueued yet.
+    let active = db(d.path()).list_active_jobs().unwrap();
+    assert_eq!(active.len(), 1, "{active:?}");
+
+    // Shutdown during the catch-up: it stops early and enqueues nothing more.
+    stop(token, first).await;
+    let active = db(d.path()).list_active_jobs().unwrap();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert!(late.exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn heartbeat_writes_last_alive() {
     let d = tempfile::tempdir().unwrap();

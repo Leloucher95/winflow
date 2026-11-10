@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use winflow_core::convert::PdfConverter;
 use winflow_core::notifier::Notifier;
-use winflow_ipc::{request_on, serve_on, AgentStatus, Request, Response};
+use winflow_ipc::{listen_on, request_on, serve, AgentStatus, Request, Response};
 use winflow_store::Store;
 
 /// Finished jobs are purged at startup, then this often (spec §6.6.3).
@@ -104,17 +104,13 @@ pub async fn run(
     )?));
     let queue = config.queue.clone();
 
-    // Startup order of spec §6.6.4. The previous heartbeat is read before anything writes a new one.
+    // Startup order of spec §6.6.4. The previous heartbeat is read before the first one is written.
     let last_alive = lock(&store).last_alive().unwrap_or_else(|e| {
         tracing::error!("lecture du dernier battement : {e}");
         None
     });
-    match lock(&store).requeue_orphans(Utc::now()) {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(jobs = n, "travaux interrompus remis en file"),
-        Err(e) => tracing::error!("reprise des travaux interrompus : {e}"),
-    }
-    purge(&store, &queue);
+    // Written before this agent answers `Ping`: whoever finds it running finds its heartbeat too.
+    beat(&store);
 
     let dispatcher = Dispatcher::new(
         store.clone(),
@@ -131,8 +127,33 @@ pub async fn run(
         watching: Mutex::new((vec![], None)),
         started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
+
+    // Served from now on, before any job is touched: a second agent started meanwhile (the UI starts one when
+    // `Ping` goes unanswered) quits at once instead of requeuing this one's jobs. `Reload` works at any time;
+    // the rules are loaded below anyway. `stop` also ends the workers and the heartbeat.
+    let stop = shutdown.child_token();
+    let server = listen_on(&config.socket_name)?;
+    let handler_agent = agent.clone();
+    let handler = move |request: Request| {
+        let agent = handler_agent.clone();
+        async move { agent.handle(request) }
+    };
+    let serving = tokio::spawn(serve(server, handler, stop.clone()));
+    tracing::info!(socket = %config.socket_name, "agent à l'écoute");
+
+    match lock(&store).requeue_orphans(Utc::now()) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(jobs = n, "travaux interrompus remis en file"),
+        Err(e) => tracing::error!("reprise des travaux interrompus : {e}"),
+    }
+    purge(&store, &queue);
+
     // The watcher starts before the catch-up, so that no file falls in between; duplicates are absorbed.
-    agent.reload()?;
+    if let Err(e) = agent.reload() {
+        stop.cancel();
+        let _ = serving.await;
+        return Err(e);
+    }
     let pump = {
         let dispatcher = dispatcher.clone();
         tokio::spawn(async move {
@@ -142,11 +163,17 @@ pub async fn run(
         })
     };
 
+    if !queue.catchup_pause.is_zero() {
+        tokio::select! {
+            _ = tokio::time::sleep(queue.catchup_pause) => {}
+            _ = stop.cancelled() => {}
+        }
+    }
     let caught_up = {
-        let (dispatcher, queue) = (dispatcher.clone(), queue.clone());
+        let (dispatcher, queue, stop) = (dispatcher.clone(), queue.clone(), stop.clone());
         tokio::task::spawn_blocking(move || {
             let folders = watched_folders(&dispatcher.rules());
-            catch_up(&dispatcher, &folders, last_alive, Utc::now(), &queue)
+            catch_up(&dispatcher, &folders, last_alive, Utc::now(), &queue, &stop)
         })
         .await
     };
@@ -154,18 +181,13 @@ pub async fn run(
         tracing::error!("rattrapage interrompu : {e}");
     }
 
-    // Stops the workers and the heartbeat even if the IPC server ends on its own.
-    let stop = shutdown.child_token();
     let scheduler = dispatcher.spawn_scheduler(stop.clone());
     let heartbeat = spawn_heartbeat(store.clone(), queue, stop.clone());
-
-    let handler_agent = agent.clone();
-    let handler = move |request: Request| {
-        let agent = handler_agent.clone();
-        async move { agent.handle(request) }
+    tracing::info!("agent démarré");
+    let served = match serving.await {
+        Ok(served) => served.map_err(|e| anyhow::anyhow!(e.to_string())),
+        Err(e) => Err(anyhow::anyhow!("serveur IPC : {e}")),
     };
-    tracing::info!(socket = %config.socket_name, "agent démarré");
-    let served = serve_on(&config.socket_name, handler, shutdown.clone()).await;
 
     // Clean shutdown (spec §6.6.4): no more events nor claims, waiting jobs given back, a last heartbeat.
     stop.cancel();
@@ -179,7 +201,7 @@ pub async fn run(
     }
     beat(&store);
     tracing::info!("agent arrêté");
-    served.map_err(|e| anyhow::anyhow!(e.to_string()))
+    served
 }
 
 /// Deletes the jobs finished more than `retention` ago (spec §6.6.3).

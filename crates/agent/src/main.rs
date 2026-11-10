@@ -2,11 +2,15 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use winflow_agent::app::{run, AgentConfig};
 use winflow_agent::{QueueOpts, StabilityOpts};
 use winflow_core::convert::PdfConverter;
 use winflow_platform::{detect_converter, ToastNotifier};
+
+/// Once `run` returned, the time left to the tasks still running before the process ends.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 fn main() -> anyhow::Result<()> {
     let data_dir = winflow_store::data_dir();
@@ -23,7 +27,7 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let shutdown = CancellationToken::new();
-    runtime.block_on(async move {
+    let result = runtime.block_on(async move {
         // A second agent quits at once: it must not show a second tray icon, even briefly.
         // `WINFLOW_SOCKET` lets tests run beside the real agent of the machine.
         let socket_name = std::env::var("WINFLOW_SOCKET")
@@ -67,5 +71,9 @@ fn main() -> anyhow::Result<()> {
             tracing::error!("arrêt sur erreur : {e:#}");
         }
         result
-    })
+    });
+    // `run` answers no more `Ping`: do not linger waiting for a chain still in `spawn_blocking`. Killing it
+    // mid-step is safe; the step is reconciled and resumed at the next start (spec §6.6.4, §6.6.5).
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    result
 }
