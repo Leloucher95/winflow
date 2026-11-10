@@ -325,8 +325,9 @@ Une écriture du journal qui échoue arrête la chaîne (erreur passagère) : Wi
 | | `I` et `T` absents | échec `Le fichier n'existe plus` ; `P` est **conservé** (ce peut être la seule copie) |
 | `Copy` | `T` présent et identique à `I` | supprimer `P` ; étape terminée, sortie `I` |
 | | sinon, `I` présent | supprimer `P` ; refaire |
-| `ConvertToPdf` | phase `placed` | supprimer `P` ; supprimer `I` si `keep_source == false` et s'il existe ; étape terminée, sortie `T` |
-| | phase `planned`, `P` et `T` présents et identiques | le PDF était posé : comme `placed` |
+| `ConvertToPdf` | phase `placed`, `T` présent | supprimer `P` ; supprimer `I` si `keep_source == false` et s'il existe ; étape terminée, sortie `T` |
+| | phase `placed`, `T` absent | pas de PDF en place : l'original n'est jamais supprimé sur cette supposition. `I` présent : supprimer `P` ; refaire la conversion. `I` absent : échec `Le fichier n'existe plus` |
+| | phase `planned`, `P` et `T` présents et identiques | le PDF était posé : comme `placed` avec `T` présent |
 | | phase `planned`, autre cas, `I` présent | supprimer `P` ; refaire la conversion |
 | tout | `I` absent sans autre cas applicable | échec `Le fichier n'existe plus` |
 
