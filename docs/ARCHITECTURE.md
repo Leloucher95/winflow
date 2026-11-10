@@ -398,6 +398,7 @@ Extensions acceptées : `doc docx odt rtf`. Un fichier déjà en `.pdf` est lais
 - **Processus utilisateur, pas service Windows.** Un service tourne en session 0 : pas de toasts, pas d'accès aux lecteurs réseau mappés de l'utilisateur, COM Word inutilisable. C'est une décision ferme.
 - Démarrage automatique : valeur `Winflow Agent` dans `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, activable depuis l'UI (activée par défaut au premier lancement).
 - Instance unique : au démarrage, l'agent envoie `Ping` ; s'il reçoit `Pong`, il se termine (code 0).
+- La variable d'environnement `WINFLOW_SOCKET` surcharge le nom du socket IPC (tests, dev), comme `WINFLOW_DATA_DIR` (§5) et `WINFLOW_CONVERTER` (§7) : un agent de test ne rencontre pas l'agent réel de la machine.
 - Pas de fenêtre console : `#![windows_subsystem = "windows"]`.
 - Journaux : `tracing` + `tracing-appender`, rotation quotidienne, `%APPDATA%\Winflow\logs\agent.log`.
 - Arrêt propre sur Ctrl-C / fin de session (§6.6.4).

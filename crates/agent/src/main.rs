@@ -25,7 +25,10 @@ fn main() -> anyhow::Result<()> {
     let shutdown = CancellationToken::new();
     runtime.block_on(async move {
         // A second agent quits at once: it must not show a second tray icon, even briefly.
-        let ping = winflow_ipc::request(&winflow_ipc::Request::Ping).await;
+        // `WINFLOW_SOCKET` lets tests run beside the real agent of the machine.
+        let socket_name = std::env::var("WINFLOW_SOCKET")
+            .unwrap_or_else(|_| winflow_ipc::SOCKET_NAME.to_string());
+        let ping = winflow_ipc::request_on(&socket_name, &winflow_ipc::Request::Ping).await;
         if let Ok(winflow_ipc::Response::Pong) = ping {
             tracing::info!("un agent tourne déjà : arrêt");
             return Ok(());
@@ -55,7 +58,7 @@ fn main() -> anyhow::Result<()> {
 
         let config = AgentConfig {
             data_dir,
-            socket_name: winflow_ipc::SOCKET_NAME.to_string(),
+            socket_name,
             stability: StabilityOpts::default(),
             queue: QueueOpts::default(),
         };
