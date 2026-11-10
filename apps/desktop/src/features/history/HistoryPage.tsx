@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { listJobs, listRuns, retryJob } from "../../api";
 import type { JobRow } from "../../bindings/JobRow";
 import type { RunRow } from "../../bindings/RunRow";
@@ -38,7 +38,13 @@ export function HistoryPage() {
 
   usePolling(refresh, POLL_MS);
 
+  const retrying = useRef<number | null>(null);
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+
   const retry = async (jobId: number) => {
+    if (retrying.current !== null) return;
+    retrying.current = jobId;
+    setRetryingId(jobId);
     try {
       await retryJob(jobId);
       setRetryError(null);
@@ -46,6 +52,8 @@ export function HistoryPage() {
       setRetryError(String(e));
     }
     await refresh();
+    retrying.current = null;
+    setRetryingId(null);
   };
 
   if (error) return <p className="text-sm text-destructive">{error}</p>;
@@ -93,7 +101,8 @@ export function HistoryPage() {
                     {run.canRetry && run.jobId !== null && (
                       <button
                         type="button"
-                        className="ml-2 rounded border px-2 py-0.5 hover:bg-muted"
+                        disabled={retryingId !== null}
+                        className="ml-2 rounded border px-2 py-0.5 hover:bg-muted disabled:opacity-50"
                         onClick={() => void retry(run.jobId as number)}
                       >
                         Réessayer

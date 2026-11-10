@@ -124,6 +124,23 @@ test("retry error is shown", async () => {
   expect(await screen.findByText("Ce fichier est déjà en file d'attente.")).toBeInTheDocument();
 });
 
+test("retry button is disabled while retrying", async () => {
+  mocked.listRuns.mockResolvedValue([{ ...failed, jobId: 4, canRetry: true }]);
+  let resolve!: () => void;
+  mocked.retryJob.mockReturnValue(new Promise<void>((r) => (resolve = r)));
+  const user = userEvent.setup();
+  render(<HistoryPage />);
+  const button = await screen.findByRole("button", { name: "Réessayer" });
+  await user.click(button);
+  expect(button).toBeDisabled();
+  await user.click(button);
+  expect(mocked.retryJob).toHaveBeenCalledTimes(1);
+  const before = mocked.listRuns.mock.calls.length;
+  resolve();
+  await waitFor(() => expect(mocked.listRuns.mock.calls.length).toBeGreaterThan(before));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Réessayer" })).toBeEnabled());
+});
+
 test("no retry button when canRetry is false", async () => {
   mocked.listRuns.mockResolvedValue([failed]);
   render(<HistoryPage />);
