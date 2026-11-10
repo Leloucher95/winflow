@@ -703,8 +703,9 @@ fn retry_mid_chain_keeps_frozen_when_prefix_changed_or_rule_deleted() {
     );
 }
 
+/// A step was started: the rule is not selected again (a snapshot stays) and the intent is kept.
 #[test]
-fn retry_with_intent_but_no_step_keeps_frozen_rule() {
+fn retry_with_intent_but_no_step_keeps_a_snapshot_and_the_intent() {
     let store = Store::open_in_memory().unwrap();
     let saved = store.save_rule(&rule_with("R", vec![rename("A")])).unwrap();
     let id = running(&store, "a.txt");
@@ -717,6 +718,33 @@ fn retry_with_intent_but_no_step_keeps_frozen_rule() {
     let job = store.get_job(id).unwrap().unwrap();
     assert!(job.rule_snapshot.is_some());
     assert!(job.step_intent.is_some());
+}
+
+/// With `step_index = 0` the compared prefix is empty: the edited rule becomes the snapshot, while the frozen
+/// intent (its action included) still drives the reconciliation of step 0.
+#[test]
+fn retry_with_intent_but_no_step_takes_the_edited_rule() {
+    let store = Store::open_in_memory().unwrap();
+    let saved = store.save_rule(&rule_with("R", vec![mv("X")])).unwrap();
+    let id = running(&store, "a.txt");
+    store.freeze_rule(id, "w", &saved, t0()).unwrap();
+    let pending = StepIntent {
+        action: mv("X"),
+        ..intent(0)
+    };
+    store.record_intent(id, "w", &pending, t0()).unwrap();
+    store
+        .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+        .unwrap();
+    let mut edited = saved.clone();
+    edited.actions = vec![mv("Y")];
+    store.save_rule(&edited).unwrap();
+
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.rule_snapshot.unwrap().actions, vec![mv("Y")]);
+    assert_eq!(job.step_index, 0);
+    assert_eq!(job.step_intent, Some(pending));
 }
 
 #[test]
