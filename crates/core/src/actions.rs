@@ -405,8 +405,8 @@ fn place_moving(
     let result = place(dir, stem, ext, env, intent, |d| {
         fs::create_dir_all(dir)?;
         match fs::hard_link(current, d) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(_) => {
                 work.fill(current)?;
                 work.place_at(d)
@@ -418,20 +418,20 @@ fn place_moving(
     Ok(dst)
 }
 
-/// Puts a file at the first free `dir/stem[ (n)].ext` using `op`, which must fail with `AlreadyExists`
-/// instead of replacing a file. Another process taking the name between the check and the write only
-/// moves us to the next number: an existing file is never overwritten (spec §6.2). Each candidate is
-/// reported to `on_target`, then journaled as `intent` with that target, before `op` runs.
+/// Puts a file at the first free `dir/stem[ (n)].ext` using `op`, which returns `Ok(false)` when the name
+/// is taken instead of replacing a file. Another process taking the name between the check and the write
+/// only moves us to the next number: an existing file is never overwritten (spec §6.2). Every error of
+/// `op` (an `AlreadyExists` from creating the folder or the work file included) stops at once. Each
+/// candidate is reported to `on_target`, then journaled as `intent` with that target, before `op` runs.
 fn place(
     dir: &Path,
     stem: &str,
     ext: Option<&str>,
     env: &StepEnv,
     intent: &StepIntent,
-    mut op: impl FnMut(&Path) -> io::Result<()>,
+    mut op: impl FnMut(&Path) -> io::Result<bool>,
 ) -> Result<PathBuf, ActionError> {
     const ATTEMPTS: usize = 1000;
-    let mut last = io::Error::new(io::ErrorKind::AlreadyExists, "aucun nom libre");
     for _ in 0..ATTEMPTS {
         let dst = unique_destination(dir, stem, ext);
         (env.on_target)(&dst);
@@ -441,13 +441,20 @@ fn place(
                 ..intent.clone()
             })
             .map_err(ActionError::Journal)?;
-        match op(&dst) {
-            Ok(()) => return Ok(dst),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
-            Err(e) => return Err(e.into()),
+        if op(&dst)? {
+            return Ok(dst);
         }
     }
-    Err(last.into())
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "aucun nom libre").into())
+}
+
+/// The result of the operation that creates the final name: `Ok(false)` when the name was taken.
+fn taken_is_false(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The step's `.partial` work file (spec §6.2): bytes are copied there, then placed under the final name.
@@ -482,12 +489,12 @@ impl WorkFile {
     }
 
     /// Places the work file at `dst` without replacing anything: hard link, or an exclusive copy where
-    /// links are unavailable.
-    fn place_at(&self, dst: &Path) -> io::Result<()> {
+    /// links are unavailable. `Ok(false)` when `dst` is taken.
+    fn place_at(&self, dst: &Path) -> io::Result<bool> {
         match fs::hard_link(&self.path, dst) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-            Err(_) => copy_no_clobber(&self.path, dst),
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(_) => taken_is_false(copy_no_clobber(&self.path, dst)),
         }
     }
 

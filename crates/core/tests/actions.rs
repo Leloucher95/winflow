@@ -769,6 +769,26 @@ fn failed_copy_removes_partial() {
 }
 
 #[test]
+fn move_to_destination_that_is_a_file_fails_fast() {
+    let moving = |destination| Action::Move { destination };
+    let copying = |destination| Action::Copy { destination };
+    for make in [moving, copying] {
+        let f = Fixture::new();
+        fs::write(f.path("dest"), "not a folder").unwrap();
+        let action = make(f.path("dest"));
+        let journal = RecordingJournal::default();
+        let err = f.step(&action, &f.path("scan.pdf"), &journal).unwrap_err();
+
+        // Only the final link or exclusive create may mean "name taken": anything else fails at once.
+        assert!(matches!(err, ActionError::Io(_)), "{action:?} → {err:?}");
+        assert_eq!(journal.calls().len(), 1, "{action:?}");
+        assert_eq!(fs::read_to_string(f.path("scan.pdf")).unwrap(), "x");
+        assert_eq!(fs::read_to_string(f.path("dest")).unwrap(), "not a folder");
+        assert_eq!(partials(f.dir.path()), Vec::<PathBuf>::new(), "{action:?}");
+    }
+}
+
+#[test]
 fn leftover_partial_is_replaced() {
     let f = Fixture::new();
     fs::create_dir(f.path("drive")).unwrap();
