@@ -67,13 +67,7 @@ pub fn trigger_covers(trigger: &Trigger, path: &Path) -> bool {
 
 /// Paths are case-insensitive on Windows.
 fn normalize(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        path.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect()
-    } else {
-        path.to_path_buf()
-    }
+    PathBuf::from(crate::paths::path_key(path))
 }
 
 /// Runs actions in sequence; each one receives the path produced by the previous one. Stops at the first error.

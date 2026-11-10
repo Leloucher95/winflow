@@ -346,3 +346,51 @@ fn convert_leaves_a_pdf_as_is() {
     assert!(f.path("scan.pdf").exists());
     assert_eq!(f.converter.calls(), 0);
 }
+
+fn io_failure(kind: std::io::ErrorKind, os_code: Option<i32>) -> ActionError {
+    ActionError::Io(IoFailure {
+        kind,
+        os_code,
+        message: "test".into(),
+    })
+}
+
+#[test]
+fn transient_errors_follow_spec_table() {
+    use std::io::ErrorKind as K;
+    for code in [32, 33, 21, 53, 64, 112, 39] {
+        assert!(
+            io_failure(K::Other, Some(code)).is_transient(),
+            "os code {code}"
+        );
+    }
+    for kind in [
+        K::PermissionDenied,
+        K::StorageFull,
+        K::ResourceBusy,
+        K::TimedOut,
+        K::Interrupted,
+    ] {
+        assert!(io_failure(kind, None).is_transient(), "{kind:?}");
+    }
+    assert!(ActionError::Convert(ConvertError::Timeout).is_transient());
+    assert!(ActionError::Convert(ConvertError::Failed("x".into())).is_transient());
+    assert!(ActionError::Journal("x".into()).is_transient());
+
+    assert!(!ActionError::Template(winflow_core::template::TemplateError::Unclosed).is_transient());
+    assert!(!ActionError::Convert(ConvertError::Unsupported("png".into())).is_transient());
+    assert!(!ActionError::Convert(ConvertError::NoConverter).is_transient());
+    assert!(!ActionError::SourceMissing(PathBuf::from("a")).is_transient());
+    assert!(!io_failure(K::AlreadyExists, None).is_transient());
+    assert!(!io_failure(K::NotFound, None).is_transient());
+}
+
+#[test]
+fn io_failure_keeps_kind_and_os_code() {
+    let err = ActionError::from(std::io::Error::from_raw_os_error(32));
+    match &err {
+        ActionError::Io(f) => assert_eq!(f.os_code, Some(32)),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(err.to_string().starts_with("Erreur de fichier : "));
+}

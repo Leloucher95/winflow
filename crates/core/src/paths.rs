@@ -33,6 +33,31 @@ pub fn sanitize_file_stem(raw: &str) -> String {
     stem
 }
 
+/// Comparison key for a path: paths are case-insensitive on Windows.
+pub fn path_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Identity of a file's content for idempotence (spec §6.6.3): `len:mtime_ms:created_ms`, with `-` when the
+/// creation time is unavailable. Creation time matters: an Explorer copy keeps the modification time.
+pub fn fingerprint(meta: &std::fs::Metadata) -> String {
+    fn millis(t: std::io::Result<std::time::SystemTime>) -> Option<i128> {
+        let t = t.ok()?;
+        Some(match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_millis() as i128,
+            Err(e) => -(e.duration().as_millis() as i128),
+        })
+    }
+    let mtime = millis(meta.modified()).unwrap_or(0);
+    let created = millis(meta.created()).map_or_else(|| "-".to_string(), |c| c.to_string());
+    format!("{}:{mtime}:{created}", meta.len())
+}
+
 /// `dir/stem.ext`, or `dir/stem (1).ext`, `dir/stem (2).ext`… for the first name not taken.
 /// Winflow never overwrites an existing file.
 pub fn unique_destination(dir: &Path, stem: &str, ext: Option<&str>) -> PathBuf {

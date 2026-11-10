@@ -29,12 +29,50 @@ pub struct StepOutcome {
     pub produced: Vec<PathBuf>,
 }
 
+/// An I/O error with what is needed to classify it (spec §6.6.6): kind and OS code, plus the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IoFailure {
+    pub kind: io::ErrorKind,
+    pub os_code: Option<i32>,
+    pub message: String,
+}
+
+/// Windows codes worth retrying: sharing violation (32), lock violation (33), drive not ready (21),
+/// network path not found (53), network name deleted (64), disk full (112), handle disk full (39).
+const TRANSIENT_OS_CODES: [i32; 7] = [32, 33, 21, 53, 64, 112, 39];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionError {
     SourceMissing(PathBuf),
-    Io(String),
+    Io(IoFailure),
     Template(TemplateError),
     Convert(ConvertError),
+    /// The durable step journal could not be written.
+    Journal(String),
+}
+
+impl ActionError {
+    /// Whether retrying later can succeed (spec §6.6.6 table).
+    pub fn is_transient(&self) -> bool {
+        match self {
+            ActionError::Io(f) => {
+                f.os_code.is_some_and(|c| TRANSIENT_OS_CODES.contains(&c))
+                    || matches!(
+                        f.kind,
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::StorageFull
+                            | io::ErrorKind::ResourceBusy
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    )
+            }
+            ActionError::Convert(ConvertError::Timeout | ConvertError::Failed(_)) => true,
+            ActionError::Journal(_) => true,
+            ActionError::Convert(ConvertError::Unsupported(_) | ConvertError::NoConverter)
+            | ActionError::Template(_)
+            | ActionError::SourceMissing(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for ActionError {
@@ -43,9 +81,12 @@ impl fmt::Display for ActionError {
             ActionError::SourceMissing(p) => {
                 write!(f, "Le fichier n'existe plus : {}", p.display())
             }
-            ActionError::Io(detail) => write!(f, "Erreur de fichier : {detail}"),
+            ActionError::Io(failure) => write!(f, "Erreur de fichier : {}", failure.message),
             ActionError::Template(e) => write!(f, "Gabarit invalide : {e}"),
             ActionError::Convert(e) => write!(f, "{e}"),
+            ActionError::Journal(detail) => {
+                write!(f, "Écriture du journal impossible : {detail}")
+            }
         }
     }
 }
@@ -54,7 +95,11 @@ impl std::error::Error for ActionError {}
 
 impl From<io::Error> for ActionError {
     fn from(e: io::Error) -> Self {
-        ActionError::Io(e.to_string())
+        ActionError::Io(IoFailure {
+            kind: e.kind(),
+            os_code: e.raw_os_error(),
+            message: e.to_string(),
+        })
     }
 }
 
