@@ -1,13 +1,18 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as api from "../../api";
+import type { JobRow } from "../../bindings/JobRow";
 import type { RunRow } from "../../bindings/RunRow";
 import { HistoryPage } from "./HistoryPage";
 
-vi.mock("../../api", () => ({ listRuns: vi.fn() }));
+vi.mock("../../api", () => ({ listRuns: vi.fn(), listJobs: vi.fn(), retryJob: vi.fn() }));
 
 const mocked = vi.mocked(api);
+
+beforeEach(() => {
+  mocked.listJobs.mockResolvedValue([]);
+});
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -66,4 +71,62 @@ test("l'historique se rafraîchit toutes les 2 s", async () => {
     await vi.advanceTimersByTimeAsync(2000);
   });
   expect(mocked.listRuns).toHaveBeenCalledTimes(2);
+});
+
+const running: JobRow = {
+  id: 7,
+  sourcePath: "C:\\in\\scan.pdf",
+  currentPath: "C:\\in\\scan.pdf",
+  ruleName: "Factures",
+  state: "running",
+  attempts: 0,
+  maxAttempts: 5,
+  nextAttemptAt: "2026-11-09T13:30:00.000Z",
+  lastError: null,
+  stepIndex: 1,
+  stepCount: 3,
+  frozen: true,
+};
+
+test("shows queue section when jobs are pending", async () => {
+  mocked.listRuns.mockResolvedValue([]);
+  mocked.listJobs.mockResolvedValue([running]);
+  render(<HistoryPage />);
+  expect(await screen.findByText("En file d'attente")).toBeInTheDocument();
+  expect(screen.getByText("scan.pdf")).toBeInTheDocument();
+  expect(screen.getByText("En cours (étape 2/3)")).toBeInTheDocument();
+  expect(screen.queryByText("Aucune exécution pour l'instant.")).not.toBeInTheDocument();
+});
+
+test("hides queue section when empty", async () => {
+  mocked.listRuns.mockResolvedValue([failed]);
+  render(<HistoryPage />);
+  await screen.findByText("Échec");
+  expect(screen.queryByText("En file d'attente")).not.toBeInTheDocument();
+});
+
+test("retry button calls retryJob and refreshes", async () => {
+  mocked.listRuns.mockResolvedValue([{ ...failed, jobId: 4, canRetry: true }]);
+  mocked.retryJob.mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<HistoryPage />);
+  await user.click(await screen.findByRole("button", { name: "Réessayer" }));
+  expect(mocked.retryJob).toHaveBeenCalledWith(4);
+  await waitFor(() => expect(mocked.listRuns).toHaveBeenCalledTimes(2));
+});
+
+test("retry error is shown", async () => {
+  mocked.listRuns.mockResolvedValue([{ ...failed, jobId: 4, canRetry: true }]);
+  mocked.retryJob.mockRejectedValue("Ce fichier est déjà en file d'attente.");
+  const user = userEvent.setup();
+  render(<HistoryPage />);
+  await user.click(await screen.findByRole("button", { name: "Réessayer" }));
+  expect(await screen.findByText("Ce fichier est déjà en file d'attente.")).toBeInTheDocument();
+});
+
+test("no retry button when canRetry is false", async () => {
+  mocked.listRuns.mockResolvedValue([failed]);
+  render(<HistoryPage />);
+  await screen.findByText("Échec");
+  expect(screen.queryByRole("button", { name: "Réessayer" })).not.toBeInTheDocument();
 });

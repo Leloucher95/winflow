@@ -53,6 +53,8 @@ pub fn run() {
             commands::delete_rule,
             commands::set_rule_enabled,
             commands::list_runs,
+            commands::list_jobs,
+            commands::retry_job,
             commands::agent_status,
             commands::start_agent,
             commands::notify_agent_stopped,

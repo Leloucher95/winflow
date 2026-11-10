@@ -2,7 +2,7 @@
 //! Saving never depends on the agent: the database is the source of truth, `Reload` is best effort.
 
 use crate::agent_process::{agent_exe_path, spawn_detached};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use std::path::Path;
 use std::sync::Mutex;
 use tauri::State;
@@ -11,7 +11,7 @@ use winflow_core::simulate::Simulation;
 use winflow_core::template::{render, TemplateContext};
 use winflow_core::Rule;
 use winflow_ipc::{AgentStatus, Request, Response};
-use winflow_store::{RunRow, Store, StoreError};
+use winflow_store::{JobRow, RunRow, Store, StoreError};
 
 pub struct AppState {
     pub store: Mutex<Store>,
@@ -20,6 +20,15 @@ pub struct AppState {
 fn store_error(e: StoreError) -> String {
     // `Invalid` displays its messages joined by "\n".
     e.to_string()
+}
+
+pub fn list_jobs_impl(store: &Store) -> Result<Vec<JobRow>, String> {
+    store.list_active_jobs().map_err(store_error)
+}
+
+/// « Réessayer » on a failed or dead job (spec §6.6.8); the error is the French message from the store.
+pub fn retry_job_impl(store: &Store, job_id: i64, now: DateTime<Utc>) -> Result<(), String> {
+    store.retry_job(job_id, now).map_err(store_error)
 }
 
 pub fn save_rule_impl(store: &Store, rule: Rule) -> Result<Rule, String> {
@@ -122,6 +131,16 @@ pub fn set_rule_enabled(state: State<'_, AppState>, id: i64, enabled: bool) -> R
 #[tauri::command]
 pub fn list_runs(state: State<'_, AppState>, limit: u32) -> Result<Vec<RunRow>, String> {
     with_store(&state, |s| s.list_runs(limit).map_err(store_error))
+}
+
+#[tauri::command]
+pub fn list_jobs(state: State<'_, AppState>) -> Result<Vec<JobRow>, String> {
+    with_store(&state, list_jobs_impl)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn retry_job(state: State<'_, AppState>, job_id: i64) -> Result<(), String> {
+    with_store(&state, |s| retry_job_impl(s, job_id, Utc::now()))
 }
 
 #[tauri::command]
@@ -243,5 +262,48 @@ mod tests {
             simulate_rule_impl(rule("Factures"), &missing, Local::now()).unwrap_err(),
             "Fichier introuvable."
         );
+    }
+
+    #[test]
+    fn retry_job_reports_already_queued() {
+        use winflow_core::engine::{RunReport, RunStatus};
+        use winflow_store::{Enqueued, JobEnd};
+
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let path = Path::new("a.txt");
+        let Enqueued::New(dead) = store.enqueue_job(path, "f", now).unwrap() else {
+            panic!("expected a new job");
+        };
+        store.claim_job(dead, "w", now).unwrap().unwrap();
+        let at = Local::now();
+        let report = RunReport {
+            rule_id: None,
+            rule_name: "R".into(),
+            source: path.to_path_buf(),
+            final_path: None,
+            status: RunStatus::Failed,
+            error: Some("e".into()),
+            steps: vec![],
+            produced: vec![],
+            started_at: at,
+            finished_at: at,
+        };
+        store
+            .finish_job(dead, "w", JobEnd::Dead(&report), now)
+            .unwrap();
+        assert!(matches!(
+            store.enqueue_job(path, "other", now).unwrap(),
+            Enqueued::New(_)
+        ));
+        assert_eq!(
+            retry_job_impl(&store, dead, now).unwrap_err(),
+            "Ce fichier est déjà en file d'attente."
+        );
+        assert_eq!(
+            retry_job_impl(&store, 9999, now).unwrap_err(),
+            "Ce travail ne peut pas être relancé."
+        );
+        assert_eq!(list_jobs_impl(&store).unwrap().len(), 1);
     }
 }
