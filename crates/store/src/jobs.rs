@@ -11,7 +11,7 @@ use std::str::FromStr;
 use ts_rs::TS;
 use winflow_core::engine::{RunReport, StepRecord};
 use winflow_core::paths::path_key;
-use winflow_core::{Rule, StepIntent};
+use winflow_core::{Action, Rule, StepIntent};
 
 /// Attempts (claims) allowed before a job is `dead` (spec §6.6.4).
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -140,6 +140,29 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
     })
 }
 
+/// Whether a finished job left its source (`key`) where it was (spec §6.6.3): none of its completed steps on the
+/// source took it away — a rename, a move, or a « Convertir en PDF » that deletes it. A step that ends on its own
+/// input (rename to the same name, conversion of a PDF) did not take it away.
+fn left_in_place(key: &str, steps: &[StepRecord], rule: Option<&Rule>) -> bool {
+    !steps.iter().enumerate().any(|(i, step)| {
+        if step.error.is_some() || path_key(&step.input) != key {
+            return false;
+        }
+        if step.output.as_deref().map(path_key).as_deref() == Some(key) {
+            return false;
+        }
+        match step.action.as_str() {
+            "rename" | "move" => true,
+            // Without its frozen action the conversion is assumed to have deleted the source.
+            "convertToPdf" => !matches!(
+                rule.and_then(|r| r.actions.get(i)),
+                Some(Action::ConvertToPdf { keep_source: true })
+            ),
+            _ => false,
+        }
+    })
+}
+
 fn immediate(conn: &rusqlite::Connection) -> rusqlite::Result<Transaction<'_>> {
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
@@ -192,14 +215,23 @@ impl Store {
         // back (same volume move, Recycle Bin restore: every date kept) is new again.
         let processed = {
             let mut stmt = tx.prepare(
-                "SELECT current_path FROM jobs WHERE path_key = ?1 AND fingerprint = ?2
+                "SELECT steps, rule_snapshot FROM jobs WHERE path_key = ?1 AND fingerprint = ?2
                  AND state IN ('done','ignored','failed','dead')",
             )?;
-            let left: Vec<String> = stmt
-                .query_map(params![key, fingerprint], |r| r.get(0))?
+            let finished: Vec<(String, Option<String>)> = stmt
+                .query_map(params![key, fingerprint], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
-            left.iter()
-                .any(|current| path_key(Path::new(current)) == key)
+            let mut processed = false;
+            for (steps, snapshot) in finished {
+                let steps: Vec<StepRecord> = serde_json::from_str(&steps)?;
+                // A version this build cannot read: no frozen action, as for a missing one.
+                let rule: Option<Rule> = snapshot.and_then(|s| serde_json::from_str(&s).ok());
+                if left_in_place(&key, &steps, rule.as_ref()) {
+                    processed = true;
+                    break;
+                }
+            }
+            processed
         };
         if processed {
             return Ok(Enqueued::AlreadyProcessed);

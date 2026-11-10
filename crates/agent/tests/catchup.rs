@@ -242,6 +242,62 @@ async fn catchup_skips_engine_outputs_and_known_fingerprints() {
     assert_eq!(fx.active(), vec![fresh, moved_back]);
 }
 
+/// « Convertir en PDF » keeping the source (the UI default) leaves the source in place with its fingerprint: the
+/// catch-up absorbs it instead of converting it again into `a (1).pdf` (spec §6.6.3, §6.6.7).
+#[tokio::test(flavor = "multi_thread")]
+async fn catchup_absorbs_source_kept_by_convert() {
+    let fx = Fx::new();
+    let rule = fx.rule(
+        "PDF",
+        vec![],
+        vec![Action::ConvertToPdf { keep_source: true }],
+    );
+    let fake = Arc::new(FakeConverter::default());
+    let dispatcher = |fake: &Arc<FakeConverter>| {
+        let d = Dispatcher::new(
+            fx.store.clone(),
+            Some(fake.clone()),
+            fx.notifier.clone(),
+            StabilityOpts {
+                poll: Duration::from_millis(50),
+                stable_polls: 2,
+                timeout: Duration::from_secs(2),
+                max_wait: Duration::from_secs(30),
+            },
+            QueueOpts::default(),
+        );
+        d.set_rules(vec![rule.clone()]);
+        d
+    };
+    let before = Utc::now() - TimeDelta::hours(1);
+
+    let first = dispatcher(&fake);
+    let source = fx.write("in/a.docx");
+    assert!(first.handle_path(source.clone()).await.is_some());
+    assert_eq!(fake.calls(), 1);
+    assert!(source.exists());
+    assert!(fx.p("in/a.pdf").exists());
+
+    let restarted = dispatcher(&fake);
+    let result = catch_up(
+        &restarted,
+        &fx.folders(),
+        Some(before),
+        Utc::now(),
+        &QueueOpts::default(),
+    );
+    assert_eq!(result, CatchUp::Enqueued(0));
+    assert!(fx.active().is_empty());
+    assert!(restarted.drain().await.is_empty());
+    assert_eq!(fake.calls(), 1);
+    let mut names: Vec<String> = std::fs::read_dir(fx.p("in"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["a.docx".to_string(), "a.pdf".to_string()]);
+}
+
 /// A crash after the link `I → T` but before `step_done` (spec §6.6.5): `T` has the dates of `I`, so it falls in
 /// the catch-up window. It is the engine's own output, not a new file; the resumed job finishes it once.
 #[tokio::test(flavor = "multi_thread")]

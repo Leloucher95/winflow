@@ -205,6 +205,101 @@ fn file_left_in_place_by_its_job_is_already_processed() {
     );
 }
 
+/// A done job whose frozen rule is `[ConvertToPdf { keep_source }]` on `source`: `current_path` is the PDF.
+fn converted(store: &Store, source: &str, pdf: &str, keep_source: bool) {
+    let id = running(store, source);
+    let rule = rule_with("PDF", vec![Action::ConvertToPdf { keep_source }]);
+    store.freeze_rule(id, "w", &rule, t0()).unwrap();
+    let step = StepRecord {
+        action: "convertToPdf".into(),
+        input: source.into(),
+        output: Some(pdf.into()),
+        error: None,
+    };
+    store
+        .record_step(id, "w", &step, &[PathBuf::from(pdf)], Path::new(pdf), t0())
+        .unwrap();
+    store
+        .finish_job(
+            id,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            t0(),
+        )
+        .unwrap();
+}
+
+/// « Convertir en PDF » keeping the source hands the PDF on but leaves the source where it was: already
+/// processed, even though `current_path` is the PDF (spec §6.6.3, §6.6.7).
+#[test]
+fn kept_source_after_convert_is_already_processed() {
+    let store = Store::open_in_memory().unwrap();
+    converted(&store, "a.docx", "a.pdf", true);
+    assert_eq!(
+        store.enqueue_job(Path::new("a.docx"), "f", t0()).unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+}
+
+/// The conversion deleted the source: a file with the same fingerprint at that path was put back.
+#[test]
+fn source_deleted_by_convert_is_a_new_job() {
+    let store = Store::open_in_memory().unwrap();
+    converted(&store, "a.docx", "a.pdf", false);
+    new_id(store.enqueue_job(Path::new("a.docx"), "f", t0()).unwrap());
+}
+
+/// A step that ends where it started (rename to the same name, « Convertir en PDF » of a PDF) left the file in
+/// place, even with `keep_source == false`.
+#[test]
+fn step_ending_on_its_own_input_left_the_file_in_place() {
+    let store = Store::open_in_memory().unwrap();
+    converted(&store, "a.pdf", "a.pdf", false);
+    assert_eq!(
+        store.enqueue_job(Path::new("a.pdf"), "f", t0()).unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+}
+
+/// Only the steps on the source count: a later move of the PDF does not move the kept source.
+#[test]
+fn kept_source_then_pdf_moved_is_already_processed() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.docx");
+    let rule = rule_with(
+        "PDF",
+        vec![Action::ConvertToPdf { keep_source: true }, mv("out")],
+    );
+    store.freeze_rule(id, "w", &rule, t0()).unwrap();
+    let steps = [
+        ("convertToPdf", "a.docx", "a.pdf"),
+        ("move", "a.pdf", "out/a.pdf"),
+    ];
+    for (action, input, output) in steps {
+        let step = StepRecord {
+            action: action.into(),
+            input: input.into(),
+            output: Some(output.into()),
+            error: None,
+        };
+        store
+            .record_step(id, "w", &step, &[], Path::new(output), t0())
+            .unwrap();
+    }
+    store
+        .finish_job(
+            id,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            t0(),
+        )
+        .unwrap();
+    assert_eq!(
+        store.enqueue_job(Path::new("a.docx"), "f", t0()).unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+}
+
 #[test]
 fn same_path_new_creation_time_is_a_new_job() {
     let dir = tempfile::tempdir().unwrap();
