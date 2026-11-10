@@ -572,8 +572,9 @@ impl Store {
             }
         };
         tx.execute(
+            // `first_started_at` is cleared: the new run is dated by its own first claim.
             "UPDATE jobs SET state = 'queued', attempts = 0, next_attempt_at = ?2, last_error = NULL,
-                    owner = NULL, rule_snapshot = ?3, updated_at = ?2
+                    owner = NULL, rule_snapshot = ?3, first_started_at = NULL, updated_at = ?2
              WHERE id = ?1",
             params![
                 id,

@@ -482,6 +482,34 @@ fn can_retry_only_on_latest_run_of_job() {
     assert!(rows.iter().find(|r| r.can_retry).unwrap().error.as_deref() == Some("e2"));
 }
 
+/// The run of a « Réessayer » is dated by its own first claim, so it sorts as a new run (spec §6.6.8).
+#[test]
+fn retried_run_starts_at_its_own_claim() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store
+        .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+        .unwrap();
+    let later = t0() + Duration::hours(3);
+    store.retry_job(id, later).unwrap();
+    assert_eq!(store.get_job(id).unwrap().unwrap().first_started_at, None);
+    let claimed = store.claim_job(id, "w", later).unwrap().unwrap();
+    assert_eq!(claimed.first_started_at, Some(later));
+    let run = store
+        .finish_job(
+            id,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            later,
+        )
+        .unwrap()
+        .unwrap();
+    let rows = store.list_runs(10).unwrap();
+    let retried = rows.iter().find(|r| r.id == run).unwrap();
+    assert_eq!(retried.started_at, "2026-03-05T13:00:00.000Z");
+    assert_eq!(rows[0].id, run, "the new run is the most recent");
+}
+
 #[test]
 fn purge_only_old_terminal_jobs() {
     let store = Store::open_in_memory().unwrap();
