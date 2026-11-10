@@ -216,6 +216,51 @@ async fn poison_job_goes_dead_after_max_attempts() {
     assert!(fx.p("in/a.docx").exists());
 }
 
+/// Spec §6.6.4: a file that kills the agent on every attempt reaches `dead` instead of looping. Each crash
+/// leaves the job `running` with its attempt counted; the claim after the last allowed attempt ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_looping_job_goes_dead_without_running() {
+    let fx = Fx::new();
+    let rule = fx.rule(vec![Action::ConvertToPdf { keep_source: false }]);
+    let fake = Arc::new(FakeConverter::default());
+    let d = fx.dispatcher(fake.clone(), vec![rule]);
+    let id = d.enqueue_path(&fx.write("in/a.docx")).unwrap();
+    for _ in 0..5 {
+        let store = fx.store.lock().unwrap();
+        assert_eq!(
+            store
+                .claim_due_jobs("ancienne", Utc::now(), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.requeue_orphans(Utc::now()).unwrap(), 1);
+    }
+
+    let results = d.drain().await;
+    let [JobResult::Dead(report)] = results.as_slice() else {
+        panic!("{results:?}");
+    };
+    assert_eq!(
+        report.error.as_deref(),
+        Some("L'agent s'est arrêté pendant le traitement de ce fichier (abandonné après 5 tentatives)")
+    );
+    assert_eq!(fake.calls(), 0);
+    assert!(fx.p("in/a.docx").exists());
+    let runs = fx.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "failed");
+    assert!(runs[0]
+        .error
+        .as_deref()
+        .unwrap()
+        .ends_with("(abandonné après 5 tentatives)"));
+    assert_eq!(fx.failure_notifications().len(), 1);
+    let job = fx.store.lock().unwrap().get_job(id).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Dead);
+    assert_eq!(job.attempts, 6);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn definitive_failure_is_not_retried() {
     let fx = Fx::new();

@@ -24,6 +24,7 @@ use winflow_store::{Enqueued, Job, JobEnd, Store, StoreError};
 pub const FAILURE_TITLE: &str = "Winflow — échec";
 const STILL_WRITING: &str = "Le fichier est resté en cours d'écriture";
 const ENGINE_PANIC: &str = "Erreur interne du moteur";
+const AGENT_STOPPED: &str = "L'agent s'est arrêté pendant le traitement de ce fichier";
 
 /// How a claimed job ended (spec §6.6.2).
 #[derive(Debug, Clone, PartialEq)]
@@ -273,6 +274,9 @@ impl Dispatcher {
     }
 
     async fn run_claimed(self: &Arc<Self>, job: &Job) -> Result<JobResult, Lost> {
+        if job.attempts > self.queue.max_attempts {
+            return self.abandon(job);
+        }
         let (rule, _permit) = match &job.rule_snapshot {
             // A resumed chain: no stability wait, the frozen rule goes on where it stopped.
             Some(rule) => match self.runs.acquire().await {
@@ -285,6 +289,28 @@ impl Dispatcher {
             },
         };
         self.run_chain(job, rule).await
+    }
+
+    /// Every allowed attempt was claimed and none reached an outcome: the agent died each time (spec §6.6.4).
+    /// The job goes `dead` without running again, so a file that kills the agent cannot loop forever.
+    fn abandon(&self, job: &Job) -> Result<JobResult, Lost> {
+        let rule = job.rule_snapshot.clone().or_else(|| {
+            self.rules()
+                .into_iter()
+                .find(|r| trigger_covers(&r.trigger, &job.current_path))
+        });
+        let Some(rule) = rule else {
+            tracing::info!(
+                file = %job.current_path.display(),
+                "ignoré : aucune règle active ne surveille ce dossier"
+            );
+            return self.ignore(job);
+        };
+        let error = job
+            .last_error
+            .clone()
+            .unwrap_or_else(|| AGENT_STOPPED.to_string());
+        self.conclude(job, &rule, Some(Failure::transient(error)), None)
     }
 
     /// A fresh job: stability (spec §6.1-6), loop guard, run slot, then the first matching rule with the rules
