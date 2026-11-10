@@ -1,13 +1,18 @@
+use chrono::Utc;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use winflow_agent::app::{run, AgentConfig};
+use winflow_agent::queue::QueueOpts;
 use winflow_agent::StabilityOpts;
+use winflow_core::paths::fingerprint;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
 use winflow_core::{Action, MatchMode, Rule, Trigger};
 use winflow_ipc::{request_on, Request, Response};
-use winflow_store::Store;
+use winflow_store::{JobState, Store};
 
 fn config(data_dir: &Path) -> AgentConfig {
     AgentConfig {
@@ -19,6 +24,20 @@ fn config(data_dir: &Path) -> AgentConfig {
             timeout: Duration::from_secs(2),
             max_wait: Duration::from_secs(30),
         },
+        queue: QueueOpts {
+            poll: Duration::from_millis(50),
+            heartbeat: Duration::from_millis(200),
+            retry_base: Duration::from_millis(50),
+            ..QueueOpts::default()
+        },
+    }
+}
+
+/// The same agent data, on a socket of its own: a restart.
+fn restarted(cfg: &AgentConfig) -> AgentConfig {
+    AgentConfig {
+        socket_name: format!("winflow-test-{}", uuid::Uuid::new_v4()),
+        ..cfg.clone()
     }
 }
 
@@ -153,4 +172,159 @@ async fn shutdown_is_clean() {
     token.cancel();
     let result = tokio::time::timeout(Duration::from_secs(2), agent).await;
     assert!(matches!(result, Ok(Ok(Ok(())))), "{result:?}");
+}
+
+fn db(data_dir: &Path) -> Store {
+    Store::open(&data_dir.join("winflow.db")).unwrap()
+}
+
+/// Waits (at most 5 s) for `done` to hold.
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Cancels the agent and waits (at most 5 s) for `run` to return.
+async fn stop(token: CancellationToken, agent: tokio::task::JoinHandle<anyhow::Result<()>>) {
+    token.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), agent).await;
+    assert!(matches!(result, Ok(Ok(Ok(())))), "{result:?}");
+}
+
+/// A move rule from `in` to `out` in a fresh data dir.
+fn sorting_setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let (inp, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir_all(&inp).unwrap();
+    db(d.path())
+        .save_rule(&move_rule(inp.clone(), out.clone()))
+        .unwrap();
+    (d, inp, out)
+}
+
+fn success_runs(data_dir: &Path) -> usize {
+    db(data_dir)
+        .list_runs(100)
+        .unwrap()
+        .iter()
+        .filter(|r| r.status == "success")
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_created_while_agent_down_are_processed_at_startup() {
+    let (d, inp, out) = sorting_setup();
+    let cfg = config(d.path());
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_for_pong(&cfg.socket_name).await;
+    stop(token, agent).await;
+
+    std::fs::write(inp.join("a.txt"), "a").unwrap();
+    std::fs::write(inp.join("b.txt"), "b").unwrap();
+
+    let cfg = restarted(&cfg);
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_until("both files moved and recorded", || {
+        out.join("a.txt").exists() && out.join("b.txt").exists() && success_runs(d.path()) == 2
+    })
+    .await;
+    stop(token, agent).await;
+    assert_eq!(success_runs(d.path()), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orphan_running_job_is_resumed_at_startup() {
+    let (d, inp, out) = sorting_setup();
+    let file = inp.join("orphan.txt");
+    std::fs::write(&file, "x").unwrap();
+    let id = {
+        let store = db(d.path());
+        let print = fingerprint(&std::fs::metadata(&file).unwrap());
+        store.enqueue_job(&file, &print, Utc::now()).unwrap();
+        let claimed = store.claim_due_jobs("ancienne", Utc::now(), 10).unwrap();
+        assert_eq!(claimed.len(), 1);
+        claimed[0].id
+    };
+
+    let cfg = config(d.path());
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_until("orphan processed", || {
+        out.join("orphan.txt").exists()
+            && db(d.path()).get_job(id).unwrap().unwrap().state == JobState::Done
+    })
+    .await;
+    stop(token, agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graceful_shutdown_releases_waiting_jobs_without_consuming_attempt() {
+    let (d, inp, out) = sorting_setup();
+    let cfg = config(d.path());
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_for_pong(&cfg.socket_name).await;
+
+    // A file that keeps growing: never stable.
+    let file = inp.join("grow.bin");
+    std::fs::write(&file, "x").unwrap();
+    let writing = Arc::new(AtomicBool::new(true));
+    let writer = {
+        let (file, writing) = (file.clone(), writing.clone());
+        std::thread::spawn(move || {
+            while writing.load(Ordering::SeqCst) {
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&file) {
+                    let _ = f.write_all(b"x");
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        })
+    };
+    let mut id = None;
+    wait_until("job claimed, waiting for stability", || {
+        let jobs = db(d.path()).list_active_jobs().unwrap();
+        id = jobs.first().map(|j| j.id);
+        jobs.first().is_some_and(|j| j.state == "running")
+    })
+    .await;
+    let id = id.unwrap();
+
+    stop(token, agent).await;
+    let job = db(d.path()).get_job(id).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Queued);
+    assert_eq!(job.attempts, 0);
+    assert_eq!(job.owner, None);
+
+    writing.store(false, Ordering::SeqCst);
+    writer.join().unwrap();
+    let cfg = restarted(&cfg);
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_until("released job processed after restart", || {
+        out.join("grow.bin").exists()
+            && db(d.path()).get_job(id).unwrap().unwrap().state == JobState::Done
+    })
+    .await;
+    stop(token, agent).await;
+    assert!(!file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heartbeat_writes_last_alive() {
+    let d = tempfile::tempdir().unwrap();
+    let cfg = config(d.path());
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_for_pong(&cfg.socket_name).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let alive = db(d.path())
+        .last_alive()
+        .unwrap()
+        .expect("no last_alive_at");
+    let age = Utc::now() - alive;
+    assert!(
+        age >= chrono::TimeDelta::zero() && age < chrono::TimeDelta::seconds(1),
+        "last_alive_at is {age} old"
+    );
+    stop(token, agent).await;
 }

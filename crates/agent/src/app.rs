@@ -1,12 +1,16 @@
-//! Agent runtime (spec §8): single instance, watcher + dispatcher, IPC control, clean shutdown.
+//! Agent runtime (spec §8): single instance, startup recovery and catch-up (spec §6.6.4, §6.6.7), watcher +
+//! queue scheduler, heartbeat, IPC control, clean shutdown.
 
+use crate::catchup::catch_up;
 use crate::dispatcher::Dispatcher;
 use crate::queue::QueueOpts;
 use crate::stability::StabilityOpts;
 use crate::watcher::{start_watching, watched_folders, WatchHandle};
 use anyhow::Context;
+use chrono::{DateTime, TimeDelta, Utc};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use winflow_core::convert::PdfConverter;
@@ -14,11 +18,15 @@ use winflow_core::notifier::Notifier;
 use winflow_ipc::{request_on, serve_on, AgentStatus, Request, Response};
 use winflow_store::Store;
 
+/// Finished jobs are purged at startup, then this often (spec §6.6.3).
+const PURGE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub data_dir: PathBuf,
     pub socket_name: String,
     pub stability: StabilityOpts,
+    pub queue: QueueOpts,
 }
 
 struct Agent {
@@ -94,32 +102,62 @@ pub async fn run(
     let store = Arc::new(Mutex::new(Store::open(
         &config.data_dir.join("winflow.db"),
     )?));
-    // The queue settings join `AgentConfig` with the scheduler loop; until then events run inline
-    // (`handle_path`: enqueue, claim, run).
+    let queue = config.queue.clone();
+
+    // Startup order of spec §6.6.4. The previous heartbeat is read before anything writes a new one.
+    let last_alive = lock(&store).last_alive().unwrap_or_else(|e| {
+        tracing::error!("lecture du dernier battement : {e}");
+        None
+    });
+    match lock(&store).requeue_orphans(Utc::now()) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(jobs = n, "travaux interrompus remis en file"),
+        Err(e) => tracing::error!("reprise des travaux interrompus : {e}"),
+    }
+    purge(&store, &queue);
+
     let dispatcher = Dispatcher::new(
         store.clone(),
         converter,
         notifier,
         config.stability.clone(),
-        QueueOpts::default(),
+        queue.clone(),
     );
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
-
     let agent = Arc::new(Agent {
-        store,
+        store: store.clone(),
         dispatcher: dispatcher.clone(),
         events,
         watching: Mutex::new((vec![], None)),
-        started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
+    // The watcher starts before the catch-up, so that no file falls in between; duplicates are absorbed.
     agent.reload()?;
+    let pump = {
+        let dispatcher = dispatcher.clone();
+        tokio::spawn(async move {
+            while let Some(path) = rx.recv().await {
+                dispatcher.enqueue_path(&path);
+            }
+        })
+    };
 
-    let pump = tokio::spawn(async move {
-        while let Some(path) = rx.recv().await {
-            let dispatcher = dispatcher.clone();
-            tokio::spawn(async move { dispatcher.handle_path(path).await });
-        }
-    });
+    let caught_up = {
+        let (dispatcher, queue) = (dispatcher.clone(), queue.clone());
+        tokio::task::spawn_blocking(move || {
+            let folders = watched_folders(&dispatcher.rules());
+            catch_up(&dispatcher, &folders, last_alive, Utc::now(), &queue)
+        })
+        .await
+    };
+    if let Err(e) = caught_up {
+        tracing::error!("rattrapage interrompu : {e}");
+    }
+
+    // Stops the workers and the heartbeat even if the IPC server ends on its own.
+    let stop = shutdown.child_token();
+    let scheduler = dispatcher.spawn_scheduler(stop.clone());
+    let heartbeat = spawn_heartbeat(store.clone(), queue, stop.clone());
 
     let handler_agent = agent.clone();
     let handler = move |request: Request| {
@@ -129,8 +167,59 @@ pub async fn run(
     tracing::info!(socket = %config.socket_name, "agent démarré");
     let served = serve_on(&config.socket_name, handler, shutdown.clone()).await;
 
+    // Clean shutdown (spec §6.6.4): no more events nor claims, waiting jobs given back, a last heartbeat.
+    stop.cancel();
     pump.abort();
     lock(&agent.watching).1 = None;
+    if let Err(e) = scheduler.await {
+        tracing::error!("file d'attente : {e}");
+    }
+    if let Err(e) = heartbeat.await {
+        tracing::error!("battement : {e}");
+    }
+    beat(&store);
     tracing::info!("agent arrêté");
     served.map_err(|e| anyhow::anyhow!(e.to_string()))
+}
+
+/// Deletes the jobs finished more than `retention` ago (spec §6.6.3).
+fn purge(store: &Mutex<Store>, queue: &QueueOpts) {
+    let retention = TimeDelta::from_std(queue.retention).unwrap_or(TimeDelta::MAX);
+    let before = Utc::now()
+        .checked_sub_signed(retention)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    match lock(store).purge_jobs(before) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(jobs = n, "travaux terminés purgés"),
+        Err(e) => tracing::error!("purge des travaux terminés : {e}"),
+    }
+}
+
+fn beat(store: &Mutex<Store>) {
+    if let Err(e) = lock(store).set_last_alive(Utc::now()) {
+        tracing::error!("battement : {e}");
+    }
+}
+
+/// Writes `last_alive_at` at once, then every `heartbeat`; purges finished jobs once a day.
+fn spawn_heartbeat(
+    store: Arc<Mutex<Store>>,
+    queue: QueueOpts,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // The startup purge already ran.
+        let mut last_purge = Instant::now();
+        loop {
+            beat(&store);
+            if last_purge.elapsed() >= PURGE_EVERY {
+                purge(&store, &queue);
+                last_purge = Instant::now();
+            }
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep(queue.heartbeat) => {}
+            }
+        }
+    })
 }

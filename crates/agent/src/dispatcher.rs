@@ -1,15 +1,19 @@
 //! Event pipeline on the durable queue (spec §6.1, §6.6.4 to §6.6.6): filter → loop guard → enqueue; a claimed
 //! job then goes through stability → loop guard → run slot → first matching rule (frozen in the job) → journaled
-//! chain → outcome (done, retry, failed or dead).
+//! chain → outcome (done, retry, failed or dead). The scheduler loop claims due jobs (spec §6.6.4) and gives the
+//! waiting ones back on shutdown.
 
 use crate::filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};
 use crate::queue::{instance_id, retry_delay, QueueOpts};
 use crate::stability::{wait_until_stable, StabilityError, StabilityOpts};
 use chrono::{DateTime, Local, Utc};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use winflow_core::actions::{ActionContext, ActionError};
 use winflow_core::conditions::{matches, FileFacts};
 use winflow_core::convert::PdfConverter;
@@ -58,6 +62,17 @@ pub struct Dispatcher {
     recent: Mutex<RecentWrites>,
     runs: Semaphore,
     wake: Notify,
+    /// Claimed jobs that have not started their chain yet: waiting for stability or a run slot (spec §6.6.4).
+    waiting: Mutex<Waiting>,
+    /// Cancelled on shutdown, once the waiting jobs were given back: their waits end at once.
+    stopping: CancellationToken,
+}
+
+#[derive(Default)]
+struct Waiting {
+    ids: HashSet<i64>,
+    /// Shutdown: no job enters the set any more.
+    closed: bool,
 }
 
 /// A poisoned lock only means another task panicked; the data is still usable.
@@ -96,9 +111,20 @@ impl Failure {
 }
 
 /// The rule selected for a fresh job, or the job's outcome when none runs.
-enum Selection<'a> {
-    Run(Rule, SemaphorePermit<'a>),
+enum Selection {
+    Run(Rule),
     Over(JobResult),
+}
+
+/// How a claimed job's wait for its turn ended.
+enum Waited<'a> {
+    /// Stable (fresh job), not produced by the engine, and holding a run slot.
+    Slot(SemaphorePermit<'a>),
+    Gone,
+    StillWriting,
+    OwnOutput,
+    /// The dispatcher is shutting down.
+    Stopped,
 }
 
 impl Dispatcher {
@@ -120,6 +146,8 @@ impl Dispatcher {
             rules: Mutex::new(vec![]),
             recent: Mutex::new(RecentWrites::new(RECENT_WRITES_TTL)),
             wake: Notify::new(),
+            waiting: Mutex::new(Waiting::default()),
+            stopping: CancellationToken::new(),
         })
     }
 
@@ -142,6 +170,91 @@ impl Dispatcher {
     /// Tells the queue reader that a job may be due now.
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    /// Keys of the files the engine produced or moved to (catch-up leaves them alone, spec §6.6.7).
+    pub(crate) fn engine_outputs(&self) -> Result<HashSet<String>, StoreError> {
+        lock(&self.store).engine_outputs()
+    }
+
+    pub(crate) fn notify(&self, title: &str, body: &str) {
+        self.notifier.notify(title, body);
+    }
+
+    /// The queue reader (spec §6.6.4): every `poll`, on `wake` and whenever a job ends, claims due jobs while
+    /// fewer than `max_in_flight` are in hand, and runs each one in its own task. Once `shutdown` is cancelled it
+    /// claims nothing more and gives back every job still waiting for stability or a run slot, without counting
+    /// the attempt; the task ends after that. Chains already running go on (or resume at the next start).
+    pub fn spawn_scheduler(self: &Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut in_flight: JoinSet<JobResult> = JoinSet::new();
+            loop {
+                let free = this.queue.max_in_flight.saturating_sub(in_flight.len());
+                if free > 0 {
+                    let claimed = lock(&this.store).claim_due_jobs(&this.owner, Utc::now(), free);
+                    match claimed {
+                        Ok(jobs) => {
+                            for job in jobs {
+                                // Tracked before its task starts: a shutdown right now still gives it back.
+                                if !this.begin_wait(job.id) {
+                                    let _ = this.release(&job);
+                                    continue;
+                                }
+                                let runner = Arc::clone(&this);
+                                in_flight.spawn(async move { runner.run_tracked(job).await });
+                            }
+                        }
+                        Err(e) => tracing::error!("file d'attente : {e}"),
+                    }
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = this.wake.notified() => {}
+                    _ = tokio::time::sleep(this.queue.poll) => {}
+                    Some(ended) = in_flight.join_next(), if !in_flight.is_empty() => log_join(ended),
+                }
+                while let Some(ended) = in_flight.try_join_next() {
+                    log_join(ended);
+                }
+            }
+            let released = this.release_waiting();
+            tracing::info!(released, "file d'attente arrêtée");
+            in_flight.detach_all();
+        })
+    }
+
+    /// Adds a claimed job to the waiting set; `false` once the dispatcher is shutting down.
+    fn begin_wait(&self, id: i64) -> bool {
+        let mut waiting = lock(&self.waiting);
+        if waiting.closed {
+            return false;
+        }
+        waiting.ids.insert(id);
+        true
+    }
+
+    /// Takes the job out of the waiting set: `false` when the shutdown already gave it back.
+    fn end_wait(&self, id: i64) -> bool {
+        lock(&self.waiting).ids.remove(&id)
+    }
+
+    /// Shutdown (spec §6.6.4): every job still waiting goes back to `queued` with `attempts − 1`.
+    fn release_waiting(&self) -> usize {
+        let ids: Vec<i64> = {
+            let mut waiting = lock(&self.waiting);
+            waiting.closed = true;
+            waiting.ids.drain().collect()
+        };
+        let mut released = 0;
+        for id in ids {
+            match lock(&self.store).release_job(id, &self.owner) {
+                Ok(()) => released += 1,
+                Err(e) => tracing::warn!(job = id, "arrêt : travail non rendu ({e})"),
+            }
+        }
+        self.stopping.cancel();
+        released
     }
 
     /// Spec §6.1-2 to 4: filter, loop guard, covering rule, then the file becomes a job. Returns the new job's
@@ -260,7 +373,21 @@ impl Dispatcher {
 
     /// Runs a job this instance claimed (spec §6.6.4), up to its outcome (spec §6.6.6).
     pub async fn run_job(self: &Arc<Self>, job: Job) -> JobResult {
-        match self.run_claimed(&job).await {
+        if !self.begin_wait(job.id) {
+            // Shutting down: the job goes back to the queue at once.
+            return self.settle(&job, self.release(&job));
+        }
+        self.run_tracked(job).await
+    }
+
+    /// `run_job` for a job already in the waiting set.
+    async fn run_tracked(self: &Arc<Self>, job: Job) -> JobResult {
+        let result = self.run_claimed(&job).await;
+        self.settle(&job, result)
+    }
+
+    fn settle(&self, job: &Job, result: Result<JobResult, Lost>) -> JobResult {
+        match result {
             Ok(result) => result,
             Err(Lost) => {
                 tracing::warn!(
@@ -275,20 +402,81 @@ impl Dispatcher {
 
     async fn run_claimed(self: &Arc<Self>, job: &Job) -> Result<JobResult, Lost> {
         if job.attempts > self.queue.max_attempts {
+            if !self.end_wait(job.id) {
+                return Ok(JobResult::Released);
+            }
             return self.abandon(job);
         }
-        let (rule, _permit) = match &job.rule_snapshot {
+        let waited = self.wait_turn(job).await;
+        if !self.end_wait(job.id) {
+            // Given back by the shutdown while it waited: nothing more is written.
+            return Ok(JobResult::Released);
+        }
+        let path = job.current_path.as_path();
+        let file = path.display();
+        let _permit = match waited {
+            Waited::Slot(permit) => permit,
+            Waited::Gone => {
+                tracing::info!(%file, "ignoré : le fichier a disparu pendant l'attente");
+                return self.ignore(job);
+            }
+            Waited::StillWriting => {
+                // No rule is selected yet: the outcome goes to the first rule covering the file.
+                let covering = self
+                    .rules()
+                    .into_iter()
+                    .find(|r| trigger_covers(&r.trigger, path));
+                let Some(rule) = covering else {
+                    tracing::info!(%file, "ignoré : aucune règle active ne surveille ce dossier");
+                    return self.ignore(job);
+                };
+                return self.conclude(job, &rule, Some(Failure::transient(STILL_WRITING)), None);
+            }
+            Waited::OwnOutput => {
+                tracing::debug!(%file, "ignoré : produit par Winflow");
+                return self.ignore(job);
+            }
+            Waited::Stopped => return self.release(job),
+        };
+        let rule = match &job.rule_snapshot {
             // A resumed chain: no stability wait, the frozen rule goes on where it stopped.
-            Some(rule) => match self.runs.acquire().await {
-                Ok(permit) => (rule.clone(), permit),
-                Err(_) => return self.release(job),
-            },
-            None => match self.select(job).await? {
-                Selection::Run(rule, permit) => (rule, permit),
+            Some(rule) => rule.clone(),
+            None => match self.select(job)? {
+                Selection::Run(rule) => rule,
                 Selection::Over(result) => return Ok(result),
             },
         };
         self.run_chain(job, rule).await
+    }
+
+    /// A claimed job's turn: for a fresh job, stability (spec §6.1-6) and the loop guard; then a run slot. Ends
+    /// early on shutdown.
+    async fn wait_turn(&self, job: &Job) -> Waited<'_> {
+        let path = job.current_path.as_path();
+        let turn = async {
+            if job.rule_snapshot.is_none() {
+                tracing::info!(file = %path.display(), "nouveau fichier : attente de la fin d'écriture");
+                match wait_until_stable(path, &self.stability).await {
+                    Err(StabilityError::Gone) => return Waited::Gone,
+                    Err(StabilityError::Timeout) => return Waited::StillWriting,
+                    Ok(()) => {}
+                }
+                // The engine may have produced this path while we were waiting (e.g. a rename followed by a
+                // slow step).
+                if lock(&self.recent).contains(path) {
+                    return Waited::OwnOutput;
+                }
+            }
+            match self.runs.acquire().await {
+                Ok(permit) => Waited::Slot(permit),
+                Err(_) => Waited::Stopped,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => Waited::Stopped,
+            waited = turn => waited,
+        }
     }
 
     /// Every allowed attempt was claimed and none reached an outcome: the agent died each time (spec §6.6.4).
@@ -313,42 +501,11 @@ impl Dispatcher {
         self.conclude(job, &rule, Some(Failure::transient(error)), None)
     }
 
-    /// A fresh job: stability (spec §6.1-6), loop guard, run slot, then the first matching rule with the rules
-    /// of the moment (spec §6.1-7), frozen in the job.
-    async fn select(self: &Arc<Self>, job: &Job) -> Result<Selection<'_>, Lost> {
+    /// A fresh job holding a run slot: the first matching rule with the rules of the moment (spec §6.1-7),
+    /// frozen in the job.
+    fn select(&self, job: &Job) -> Result<Selection, Lost> {
         let path = job.current_path.as_path();
         let file = path.display();
-        tracing::info!(%file, "nouveau fichier : attente de la fin d'écriture");
-        match wait_until_stable(path, &self.stability).await {
-            Err(StabilityError::Gone) => {
-                tracing::info!(%file, "ignoré : le fichier a disparu pendant l'attente");
-                return self.ignore(job).map(Selection::Over);
-            }
-            Err(StabilityError::Timeout) => {
-                // No rule is selected yet: the outcome goes to the first rule covering the file.
-                let covering = self
-                    .rules()
-                    .into_iter()
-                    .find(|r| trigger_covers(&r.trigger, path));
-                let Some(rule) = covering else {
-                    tracing::info!(%file, "ignoré : aucune règle active ne surveille ce dossier");
-                    return self.ignore(job).map(Selection::Over);
-                };
-                return self
-                    .conclude(job, &rule, Some(Failure::transient(STILL_WRITING)), None)
-                    .map(Selection::Over);
-            }
-            Ok(()) => {}
-        }
-        // The engine may have produced this path while we were waiting (e.g. a rename followed by a slow step).
-        if lock(&self.recent).contains(path) {
-            tracing::debug!(%file, "ignoré : produit par Winflow");
-            return self.ignore(job).map(Selection::Over);
-        }
-        let Ok(permit) = self.runs.acquire().await else {
-            return self.release(job).map(Selection::Over);
-        };
-
         let facts = match FileFacts::from_path(path) {
             Ok(facts) => facts,
             Err(e) => {
@@ -366,7 +523,7 @@ impl Dispatcher {
 
         let frozen = lock(&self.store).freeze_rule(job.id, &self.owner, &rule, Utc::now());
         match frozen {
-            Ok(()) => Ok(Selection::Run(rule, permit)),
+            Ok(()) => Ok(Selection::Run(rule)),
             Err(StoreError::LostJob(_)) => Err(Lost),
             Err(e) => {
                 let error = ActionError::Journal(e.to_string()).to_string();
@@ -575,11 +732,17 @@ impl Dispatcher {
         Ok(JobResult::Ignored)
     }
 
-    /// Gives the job back without counting the attempt (no run slot: the dispatcher is shutting down).
+    /// Gives the job back without counting the attempt (the dispatcher is shutting down).
     fn release(&self, job: &Job) -> Result<JobResult, Lost> {
         let released = lock(&self.store).release_job(job.id, &self.owner);
         lost_or_log(released, "file d'attente")?;
         Ok(JobResult::Released)
+    }
+}
+
+fn log_join(ended: Result<JobResult, tokio::task::JoinError>) {
+    if let Err(e) = ended {
+        tracing::error!("travail interrompu : {e}");
     }
 }
 

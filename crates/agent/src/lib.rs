@@ -1,6 +1,7 @@
 //! Winflow background agent: watches folders, filters events, waits for writes to finish and runs rules.
 
 pub mod app;
+pub mod catchup;
 pub mod dispatcher;
 pub mod filter;
 pub mod queue;

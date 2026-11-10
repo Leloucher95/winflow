@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use winflow_agent::app::{run, AgentConfig};
-use winflow_agent::StabilityOpts;
+use winflow_agent::{QueueOpts, StabilityOpts};
 use winflow_core::convert::PdfConverter;
 use winflow_platform::{detect_converter, ToastNotifier};
 
@@ -57,6 +57,7 @@ fn main() -> anyhow::Result<()> {
             data_dir,
             socket_name: winflow_ipc::SOCKET_NAME.to_string(),
             stability: StabilityOpts::default(),
+            queue: QueueOpts::default(),
         };
         let result = run(config, converter, Arc::new(notifier), shutdown).await;
         if let Err(e) = &result {
