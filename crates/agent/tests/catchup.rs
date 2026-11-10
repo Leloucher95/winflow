@@ -421,7 +421,7 @@ fn catchup_stops_on_shutdown() {
         &shutdown,
     );
 
-    assert_eq!(result, CatchUp::Enqueued(0));
+    assert_eq!(result, CatchUp::Stopped(0));
     assert!(fx.active().is_empty());
     assert!(fx.notifier.calls().is_empty());
 }

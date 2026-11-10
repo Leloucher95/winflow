@@ -1,7 +1,7 @@
 //! Agent runtime (spec §8): single instance, startup recovery and catch-up (spec §6.6.4, §6.6.7), watcher +
 //! queue scheduler, heartbeat, IPC control, clean shutdown.
 
-use crate::catchup::catch_up;
+use crate::catchup::{catch_up, CatchUp};
 use crate::dispatcher::Dispatcher;
 use crate::queue::QueueOpts;
 use crate::stability::StabilityOpts;
@@ -105,13 +105,16 @@ pub async fn run(
     )?));
     let queue = config.queue.clone();
 
-    // Startup order of spec §6.6.4. The previous heartbeat is read before the first one is written.
+    // Startup order of spec §6.6.4. The previous heartbeat is read first; it is kept until the catch-up has
+    // finished, so that a catch-up cut short (crash, shutdown) is done again from the same point.
     let last_alive = lock(&store).last_alive().unwrap_or_else(|e| {
         tracing::error!("lecture du dernier battement : {e}");
         None
     });
-    // Written before this agent answers `Ping`: whoever finds it running finds its heartbeat too.
-    beat(&store);
+    // First start: written before this agent answers `Ping`, so whoever finds it running finds a checkpoint.
+    if last_alive.is_none() {
+        beat(&store);
+    }
 
     let dispatcher = Dispatcher::new(
         store.clone(),
@@ -178,29 +181,45 @@ pub async fn run(
         })
         .await
     };
-    if let Err(e) = caught_up {
-        tracing::error!("rattrapage interrompu : {e}");
-    }
+    // Too old, skipped or done: `last_alive_at` may advance. Cut short by shutdown: it keeps its old value.
+    let caught_up = match caught_up {
+        Ok(CatchUp::Stopped(_)) => false,
+        Ok(_) => true,
+        Err(e) => {
+            // A panic is not a shutdown: keep the heartbeat, as without a catch-up.
+            tracing::error!("rattrapage interrompu : {e}");
+            true
+        }
+    };
 
     let scheduler = dispatcher.spawn_scheduler(stop.clone());
-    let heartbeat = spawn_heartbeat(store.clone(), queue, stop.clone());
+    let heartbeat = caught_up.then(|| spawn_heartbeat(store.clone(), queue, stop.clone()));
     tracing::info!("agent démarré");
     let served = match serving.await {
         Ok(served) => served.map_err(|e| anyhow::anyhow!(e.to_string())),
         Err(e) => Err(anyhow::anyhow!("serveur IPC : {e}")),
     };
 
-    // Clean shutdown (spec §6.6.4): no more events nor claims, waiting jobs given back, a last heartbeat.
+    // Clean shutdown (spec §6.6.4): no more events nor claims, waiting jobs given back, a last heartbeat
+    // unless the catch-up was cut short.
     stop.cancel();
     pump.abort();
     lock(&agent.watching).1 = None;
     if let Err(e) = scheduler.await {
         tracing::error!("file d'attente : {e}");
     }
-    if let Err(e) = heartbeat.await {
-        tracing::error!("battement : {e}");
+    if let Some(heartbeat) = heartbeat {
+        if let Err(e) = heartbeat.await {
+            tracing::error!("battement : {e}");
+        }
     }
-    beat(&store);
+    if caught_up {
+        beat(&store);
+    } else {
+        tracing::info!(
+            "rattrapage interrompu : dernier battement conservé pour le prochain démarrage"
+        );
+    }
     tracing::info!("agent arrêté");
     served
 }

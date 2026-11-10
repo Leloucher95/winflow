@@ -22,6 +22,8 @@ pub enum CatchUp {
     Enqueued(usize),
     /// Downtime beyond the cap: nothing enqueued; the number of files left untouched.
     TooOld(usize),
+    /// Cut short by shutdown: the number of files enqueued before it. `last_alive_at` must be kept.
+    Stopped(usize),
 }
 
 /// Files of `folders` (recursively when flagged, like the watcher) that pass the filter (spec §6.1-2) and
@@ -144,7 +146,7 @@ pub fn catch_up(
 
     if stopped() {
         tracing::info!(%last_alive, "rattrapage interrompu par l'arrêt");
-        return CatchUp::Enqueued(0);
+        return CatchUp::Stopped(0);
     }
 
     let gap = now - last_alive;
@@ -171,7 +173,7 @@ pub fn catch_up(
     for path in &candidates {
         if stopped() {
             tracing::info!(%last_alive, files = count, "rattrapage interrompu par l'arrêt");
-            return CatchUp::Enqueued(count);
+            return CatchUp::Stopped(count);
         }
         if d.enqueue_path(path).is_some() {
             count += 1;

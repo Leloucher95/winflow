@@ -240,14 +240,61 @@ async fn files_created_while_agent_down_are_processed_at_startup() {
     std::fs::write(inp.join("a.txt"), "a").unwrap();
     std::fs::write(inp.join("b.txt"), "b").unwrap();
 
+    let before = db(d.path()).last_alive().unwrap().expect("no heartbeat");
+
     let cfg = restarted(&cfg);
     let (token, agent) = spawn_agent(cfg.clone());
     wait_until("both files moved and recorded", || {
         out.join("a.txt").exists() && out.join("b.txt").exists() && success_runs(d.path()) == 2
     })
     .await;
+    // The catch-up completed: the heartbeat goes on from there.
+    wait_until("last_alive_at advanced", || {
+        db(d.path()).last_alive().unwrap().unwrap() > before
+    })
+    .await;
     stop(token, agent).await;
     assert_eq!(success_runs(d.path()), 2);
+}
+
+/// Stopped during its catch-up, the agent keeps the old `last_alive_at`: the next start catches up the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_during_catch_up_keeps_last_alive() {
+    let (d, inp, out) = sorting_setup();
+    let previous = Utc::now() - chrono::TimeDelta::minutes(5);
+    db(d.path()).set_last_alive(previous).unwrap();
+    let millis = |t: chrono::DateTime<Utc>| t.timestamp_millis();
+    std::fs::write(inp.join("a.txt"), "a").unwrap();
+    std::fs::write(inp.join("b.txt"), "b").unwrap();
+
+    let mut cfg = config(d.path());
+    cfg.queue.catchup_pause = Duration::from_secs(60);
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_for_pong(&cfg.socket_name).await;
+    let alive = db(d.path()).last_alive().unwrap().unwrap();
+    assert_eq!(
+        millis(alive),
+        millis(previous),
+        "advanced during the catch-up"
+    );
+    stop(token, agent).await;
+    let alive = db(d.path()).last_alive().unwrap().unwrap();
+    assert_eq!(millis(alive), millis(previous), "advanced at exit");
+
+    let cfg = AgentConfig {
+        queue: QueueOpts {
+            catchup_pause: Duration::ZERO,
+            ..cfg.queue.clone()
+        },
+        ..restarted(&cfg)
+    };
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_until("both files moved and recorded", || {
+        out.join("a.txt").exists() && out.join("b.txt").exists() && success_runs(d.path()) == 2
+    })
+    .await;
+    stop(token, agent).await;
+    assert!(db(d.path()).last_alive().unwrap().unwrap() > previous);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -339,9 +386,9 @@ async fn second_agent_during_catch_up_exits_without_touching_jobs() {
     cfg.queue.catchup_pause = Duration::from_secs(60);
     let (token, first) = spawn_agent(cfg.clone());
     wait_for_pong(&cfg.socket_name).await;
-    // The first heartbeat is written before the agent answers.
+    // The old checkpoint is kept until the catch-up has finished.
     let alive = db(d.path()).last_alive().unwrap().unwrap();
-    assert!(alive > previous, "no heartbeat before serving: {alive}");
+    assert_eq!(alive.timestamp_millis(), previous.timestamp_millis());
     assert_eq!(
         request_on(&cfg.socket_name, &Request::Reload)
             .await
