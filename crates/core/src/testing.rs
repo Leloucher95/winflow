@@ -47,12 +47,54 @@ impl PdfConverter for FakeConverter {
 
     fn convert(&self, input: &Path, out_dir: &Path) -> Result<PathBuf, ConvertError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let stem = input.file_stem().unwrap_or_default();
-        let mut name = stem.to_os_string();
-        name.push(".pdf");
-        let out = out_dir.join(name);
-        std::fs::write(&out, "%PDF-fake").map_err(|e| ConvertError::Failed(e.to_string()))?;
-        Ok(out)
+        write_fake_pdf(input, out_dir)
+    }
+}
+
+fn write_fake_pdf(input: &Path, out_dir: &Path) -> Result<PathBuf, ConvertError> {
+    let stem = input.file_stem().unwrap_or_default();
+    let mut name = stem.to_os_string();
+    name.push(".pdf");
+    let out = out_dir.join(name);
+    std::fs::write(&out, "%PDF-fake").map_err(|e| ConvertError::Failed(e.to_string()))?;
+    Ok(out)
+}
+
+/// Returns `error` for the first `failures` conversions, then behaves like [`FakeConverter`].
+#[derive(Debug)]
+pub struct FlakyConverter {
+    failures: AtomicUsize,
+    error: ConvertError,
+}
+
+impl FlakyConverter {
+    pub fn new(failures: usize, error: ConvertError) -> FlakyConverter {
+        FlakyConverter {
+            failures: AtomicUsize::new(failures),
+            error,
+        }
+    }
+}
+
+impl PdfConverter for FlakyConverter {
+    fn name(&self) -> &'static str {
+        "Flaky"
+    }
+
+    fn convert(&self, input: &Path, out_dir: &Path) -> Result<PathBuf, ConvertError> {
+        let mut left = self.failures.load(Ordering::SeqCst);
+        while left > 0 {
+            match self.failures.compare_exchange_weak(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Err(self.error.clone()),
+                Err(actual) => left = actual,
+            }
+        }
+        write_fake_pdf(input, out_dir)
     }
 }
 

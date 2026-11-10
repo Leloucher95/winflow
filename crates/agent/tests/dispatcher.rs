@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use winflow_agent::dispatcher::*;
+use winflow_agent::queue::QueueOpts;
 use winflow_agent::StabilityOpts;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
 use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
@@ -56,6 +57,7 @@ impl Fx {
                 timeout: Duration::from_secs(2),
                 max_wait: Duration::from_secs(30),
             },
+            queue_opts(),
         );
         d.set_rules(rules);
         d
@@ -69,6 +71,14 @@ impl Fx {
         let p = self.p(rel);
         std::fs::write(&p, "x").unwrap();
         p
+    }
+}
+
+fn queue_opts() -> QueueOpts {
+    QueueOpts {
+        retry_base: Duration::from_millis(50),
+        retry_factor: 2,
+        ..QueueOpts::default()
     }
 }
 
@@ -177,8 +187,10 @@ async fn vanished_file_is_dropped_silently() {
     assert_eq!(fx.runs(), 0);
 }
 
+/// Spec §6.1-6: an expired stability wait is a transient error, so the job is scheduled again instead of
+/// being recorded as a failed run.
 #[tokio::test(flavor = "multi_thread")]
-async fn still_writing_is_recorded_against_the_covering_rule() {
+async fn still_writing_schedules_a_retry() {
     use std::io::Write;
     let fx = Fx::new();
     let d = Dispatcher::new(
@@ -192,6 +204,7 @@ async fn still_writing_is_recorded_against_the_covering_rule() {
             // Still growing when the cap is reached.
             max_wait: Duration::from_millis(300),
         },
+        queue_opts(),
     );
     d.set_rules(vec![fx.rule(
         "Gros fichiers",
@@ -214,15 +227,35 @@ async fn still_writing_is_recorded_against_the_covering_rule() {
             }
         })
     };
-    let report = d.handle_path(file.clone()).await.unwrap();
+    assert!(d.handle_path(file.clone()).await.is_none());
     writer.join().unwrap();
-    assert_eq!(report.rule_name, "Gros fichiers");
+    let jobs = fx.store.lock().unwrap().list_active_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, "queued");
+    assert_eq!(jobs[0].attempts, 1);
     assert_eq!(
-        report.error.as_deref(),
+        jobs[0].last_error.as_deref(),
         Some("Le fichier est resté en cours d'écriture")
     );
-    assert_eq!(fx.runs(), 1);
+    assert_eq!(fx.runs(), 0);
+    assert!(fx.notifier.calls().is_empty());
     assert!(file.exists());
+}
+
+/// A second event for a file that already has an active job is absorbed by the queue (spec §6.6.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_event_is_absorbed_by_the_queue() {
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.rule("R", vec![], vec![mv(&fx.p("out"))])]);
+    let file = fx.write("in/a.txt");
+    let (first, second) = tokio::join!(d.handle_path(file.clone()), d.handle_path(file.clone()));
+    assert_eq!(
+        [first.is_some(), second.is_some()],
+        [true, false],
+        "exactly one event runs"
+    );
+    assert_eq!(fx.runs(), 1);
+    assert!(fx.p("out/a.txt").exists());
 }
 
 /// A converter that takes a while, like Word.
@@ -270,6 +303,7 @@ async fn renamed_output_is_ignored_while_the_run_is_still_going() {
             timeout: Duration::from_secs(2),
             max_wait: Duration::from_secs(30),
         },
+        queue_opts(),
     );
     d.set_rules(vec![r]);
     let first = {

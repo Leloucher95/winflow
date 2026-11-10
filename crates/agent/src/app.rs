@@ -1,6 +1,7 @@
 //! Agent runtime (spec §8): single instance, watcher + dispatcher, IPC control, clean shutdown.
 
 use crate::dispatcher::Dispatcher;
+use crate::queue::QueueOpts;
 use crate::stability::StabilityOpts;
 use crate::watcher::{start_watching, watched_folders, WatchHandle};
 use anyhow::Context;
@@ -93,7 +94,15 @@ pub async fn run(
     let store = Arc::new(Mutex::new(Store::open(
         &config.data_dir.join("winflow.db"),
     )?));
-    let dispatcher = Dispatcher::new(store.clone(), converter, notifier, config.stability.clone());
+    // The queue settings join `AgentConfig` with the scheduler loop; until then events run inline
+    // (`handle_path`: enqueue, claim, run).
+    let dispatcher = Dispatcher::new(
+        store.clone(),
+        converter,
+        notifier,
+        config.stability.clone(),
+        QueueOpts::default(),
+    );
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
 
     let agent = Arc::new(Agent {
