@@ -13,4 +13,8 @@ startedAt: string, finishedAt: string,
 /**
  * The job that produced this run; `None` for runs older than the job queue or purged jobs.
  */
-jobId: number | null, };
+jobId: number | null, 
+/**
+ * The job still exists, is `failed` or `dead`, and this is its most recent run (spec §6.6.8).
+ */
+canRetry: boolean, };

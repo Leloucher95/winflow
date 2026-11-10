@@ -1,6 +1,9 @@
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use winflow_core::engine::{RunReport, RunStatus, StepRecord};
+use winflow_core::paths::path_key;
+use winflow_core::{Action, IntentPhase, MatchMode, Rule, StepIntent, Trigger};
 use winflow_store::*;
 
 fn t0() -> DateTime<Utc> {
@@ -190,4 +193,467 @@ fn last_alive_roundtrip() {
         store.last_alive().unwrap(),
         Some(t0() + Duration::seconds(30))
     );
+}
+
+fn rule_with(name: &str, actions: Vec<Action>) -> Rule {
+    Rule {
+        id: None,
+        name: name.into(),
+        enabled: true,
+        trigger: Trigger::FileAppeared {
+            folder: std::env::temp_dir().join("in"),
+            recursive: false,
+        },
+        match_mode: MatchMode::All,
+        conditions: vec![],
+        actions,
+    }
+}
+
+fn rename(t: &str) -> Action {
+    Action::Rename { template: t.into() }
+}
+
+fn mv(d: &str) -> Action {
+    Action::Move {
+        destination: std::env::temp_dir().join(d),
+    }
+}
+
+fn intent(index: usize) -> StepIntent {
+    StepIntent {
+        index,
+        action: rename("x"),
+        input: PathBuf::from("a.txt"),
+        target: PathBuf::from("b.txt"),
+        partial: None,
+        phase: IntentPhase::Planned,
+    }
+}
+
+fn record(out: &str) -> StepRecord {
+    StepRecord {
+        action: "rename".into(),
+        input: "a.txt".into(),
+        output: Some(out.into()),
+        error: None,
+    }
+}
+
+fn report(status: RunStatus, error: Option<&str>) -> RunReport {
+    let t = Local.with_ymd_and_hms(2026, 3, 5, 10, 5, 0).unwrap();
+    RunReport {
+        rule_id: None,
+        rule_name: "R".into(),
+        source: PathBuf::from("a.txt"),
+        final_path: None,
+        status,
+        error: error.map(Into::into),
+        steps: vec![record("b.txt")],
+        produced: vec![],
+        started_at: t,
+        finished_at: t,
+    }
+}
+
+/// A job on `name` claimed by owner "w" at `t0()`.
+fn running(store: &Store, name: &str) -> i64 {
+    let id = new_id(store.enqueue_job(Path::new(name), "f", t0()).unwrap());
+    store.claim_job(id, "w", t0()).unwrap().unwrap();
+    id
+}
+
+fn failed_report() -> RunReport {
+    report(RunStatus::Failed, Some("e"))
+}
+
+#[test]
+fn record_step_advances_atomically() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store.record_intent(id, "w", &intent(0), t0()).unwrap();
+    assert!(store.get_job(id).unwrap().unwrap().step_intent.is_some());
+    store
+        .record_step(
+            id,
+            "w",
+            &record("b.txt"),
+            &[PathBuf::from("t.tmp")],
+            Path::new("b.txt"),
+            t0(),
+        )
+        .unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.step_index, 1);
+    assert_eq!(job.current_path, PathBuf::from("b.txt"));
+    assert_eq!(job.step_intent, None);
+    assert_eq!(job.steps.len(), 1);
+    assert_eq!(job.produced, vec![PathBuf::from("t.tmp")]);
+}
+
+#[test]
+fn worker_writes_require_ownership() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    let lost =
+        |r: Result<(), StoreError>| assert!(matches!(r, Err(StoreError::LostJob(n)) if n == id));
+    lost(store.record_step(id, "other", &record("b"), &[], Path::new("b"), t0()));
+    lost(store.record_intent(id, "other", &intent(0), t0()));
+    lost(store.freeze_rule(id, "other", &rule_with("R", vec![rename("x")]), t0()));
+    lost(store.schedule_retry(id, "other", "e", t0(), t0()));
+    assert!(matches!(
+        store.finish_job(id, "other", JobEnd::Ignored, t0()),
+        Err(StoreError::LostJob(_))
+    ));
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.step_index, 0);
+    assert_eq!(job.state, JobState::Running);
+}
+
+#[test]
+fn freeze_rule_sets_snapshot_and_id() {
+    let store = Store::open_in_memory().unwrap();
+    let saved = store.save_rule(&rule_with("R", vec![rename("x")])).unwrap();
+    let id = running(&store, "a.txt");
+    store.freeze_rule(id, "w", &saved, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.rule_id, saved.id);
+    assert_eq!(job.rule_snapshot, Some(saved));
+}
+
+#[test]
+fn retry_keeps_intent() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store.record_intent(id, "w", &intent(0), t0()).unwrap();
+    let at = t0() + Duration::seconds(30);
+    store
+        .schedule_retry(id, "w", "verrouillé", at, t0())
+        .unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Queued);
+    assert!(job.step_intent.is_some());
+    assert_eq!(job.last_error.as_deref(), Some("verrouillé"));
+    assert_eq!(job.next_attempt_at, at);
+    assert_eq!(job.owner, None);
+}
+
+#[test]
+fn finish_writes_run_with_job_id() {
+    let store = Store::open_in_memory().unwrap();
+    let a = running(&store, "a.txt");
+    store.record_intent(a, "w", &intent(0), t0()).unwrap();
+    let run = store
+        .finish_job(
+            a,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            t0(),
+        )
+        .unwrap()
+        .unwrap();
+    let rows = store.list_runs(10).unwrap();
+    assert_eq!(rows[0].id, run);
+    assert_eq!(rows[0].job_id, Some(a));
+    assert!(!rows[0].can_retry);
+    let job = store.get_job(a).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Done);
+    assert_eq!(job.step_intent, None);
+    assert_eq!(job.owner, None);
+    // started_at is the first claim, not the report's.
+    assert_eq!(rows[0].started_at, "2026-03-05T10:00:00.000Z");
+
+    let b = running(&store, "b.txt");
+    store.record_intent(b, "w", &intent(0), t0()).unwrap();
+    store
+        .finish_job(
+            b,
+            "w",
+            JobEnd::Dead(&report(RunStatus::Failed, Some("trop d'essais"))),
+            t0(),
+        )
+        .unwrap();
+    let rows = store.list_runs(10).unwrap();
+    let dead = rows.iter().find(|r| r.job_id == Some(b)).unwrap();
+    assert!(dead.can_retry);
+    assert_eq!(dead.error.as_deref(), Some("trop d'essais"));
+    let job = store.get_job(b).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Dead);
+    assert!(job.step_intent.is_some());
+}
+
+#[test]
+fn ignored_writes_no_run() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    assert_eq!(
+        store.finish_job(id, "w", JobEnd::Ignored, t0()).unwrap(),
+        None
+    );
+    assert!(store.list_runs(10).unwrap().is_empty());
+    assert_eq!(store.get_job(id).unwrap().unwrap().state, JobState::Ignored);
+}
+
+#[test]
+fn can_retry_only_on_latest_run_of_job() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store
+        .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+        .unwrap();
+    store.retry_job(id, t0()).unwrap();
+    store.claim_job(id, "w", t0()).unwrap().unwrap();
+    store
+        .finish_job(
+            id,
+            "w",
+            JobEnd::Failed(&report(RunStatus::Failed, Some("e2"))),
+            t0(),
+        )
+        .unwrap();
+    let rows = store.list_runs(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.iter().filter(|r| r.can_retry).count(), 1);
+    assert!(rows.iter().find(|r| r.can_retry).unwrap().error.as_deref() == Some("e2"));
+}
+
+#[test]
+fn purge_only_old_terminal_jobs() {
+    let store = Store::open_in_memory().unwrap();
+    let now = t0() + Duration::days(40);
+    let old_done = running(&store, "old.txt");
+    store
+        .finish_job(
+            old_done,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            now - Duration::days(31),
+        )
+        .unwrap();
+    let recent = running(&store, "recent.txt");
+    store
+        .finish_job(
+            recent,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            now - Duration::days(1),
+        )
+        .unwrap();
+    let queued = new_id(
+        store
+            .enqueue_job(Path::new("q.txt"), "f", now - Duration::days(35))
+            .unwrap(),
+    );
+    assert_eq!(store.purge_jobs(now - Duration::days(30)).unwrap(), 1);
+    assert!(store.get_job(old_done).unwrap().is_none());
+    assert!(store.get_job(recent).unwrap().is_some());
+    assert!(store.get_job(queued).unwrap().is_some());
+    let rows = store.list_runs(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    let purged: Vec<_> = rows.iter().filter(|r| r.job_id.is_none()).collect();
+    assert_eq!(purged.len(), 1);
+    assert_eq!(purged[0].steps.len(), 1);
+    assert!(!purged[0].can_retry);
+}
+
+fn dead_job(store: &Store, name: &str) -> i64 {
+    let id = running(store, name);
+    store
+        .finish_job(id, "w", JobEnd::Dead(&failed_report()), t0())
+        .unwrap();
+    id
+}
+
+#[test]
+fn retry_refused_when_file_already_queued() {
+    let store = Store::open_in_memory().unwrap();
+    let dead = dead_job(&store, "a.txt");
+    new_id(
+        store
+            .enqueue_job(Path::new("a.txt"), "other", t0())
+            .unwrap(),
+    );
+    assert!(matches!(
+        store.retry_job(dead, t0()),
+        Err(StoreError::AlreadyQueued)
+    ));
+    let job = store.get_job(dead).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Dead);
+    assert_eq!(job.attempts, 1);
+    assert_eq!(
+        StoreError::AlreadyQueued.to_string(),
+        "Ce fichier est déjà en file d'attente."
+    );
+    assert_eq!(
+        StoreError::NotRetryable(1).to_string(),
+        "Ce travail ne peut pas être relancé."
+    );
+}
+
+#[test]
+fn retry_without_progress_reselects_rule() {
+    let store = Store::open_in_memory().unwrap();
+    let saved = store.save_rule(&rule_with("R", vec![rename("x")])).unwrap();
+    let id = running(&store, "a.txt");
+    store.freeze_rule(id, "w", &saved, t0()).unwrap();
+    store
+        .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+        .unwrap();
+    let now = t0() + Duration::hours(2);
+    store.retry_job(id, now).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.rule_snapshot, None);
+    assert_eq!(job.attempts, 0);
+    assert_eq!(job.state, JobState::Queued);
+    assert_eq!(job.next_attempt_at, now);
+    assert_eq!(job.last_error, None);
+    assert_eq!(job.owner, None);
+    assert_eq!(store.claim_job(id, "w2", now).unwrap().unwrap().attempts, 1);
+}
+
+/// Freezes `[Rename A, Move X]`, completes step 0, then fails the job.
+fn failed_mid_chain(store: &Store, file: &str) -> (i64, i64) {
+    let saved = store
+        .save_rule(&rule_with("R", vec![rename("A"), mv("X")]))
+        .unwrap();
+    let id = running(store, file);
+    store.freeze_rule(id, "w", &saved, t0()).unwrap();
+    store
+        .record_step(id, "w", &record("A.txt"), &[], Path::new("A.txt"), t0())
+        .unwrap();
+    store
+        .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+        .unwrap();
+    (id, saved.id.unwrap())
+}
+
+#[test]
+fn retry_mid_chain_uses_current_rule_when_prefix_unchanged() {
+    let store = Store::open_in_memory().unwrap();
+    let (id, rid) = failed_mid_chain(&store, "a.txt");
+    let mut edited = store.get_rule(rid).unwrap().unwrap();
+    edited.actions = vec![rename("A"), mv("Y")];
+    store.save_rule(&edited).unwrap();
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(
+        job.rule_snapshot.unwrap().actions,
+        vec![rename("A"), mv("Y")]
+    );
+    assert_eq!(job.step_index, 1);
+    assert_eq!(job.current_path, PathBuf::from("A.txt"));
+    assert_eq!(job.attempts, 0);
+}
+
+#[test]
+fn retry_mid_chain_keeps_frozen_when_prefix_changed_or_rule_deleted() {
+    let store = Store::open_in_memory().unwrap();
+    let (id, rid) = failed_mid_chain(&store, "a.txt");
+    let mut edited = store.get_rule(rid).unwrap().unwrap();
+    edited.actions = vec![rename("B"), mv("Y")];
+    store.save_rule(&edited).unwrap();
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(
+        job.rule_snapshot.unwrap().actions,
+        vec![rename("A"), mv("X")]
+    );
+
+    let (id2, rid2) = failed_mid_chain(&store, "b.txt");
+    store.delete_rule(rid2).unwrap();
+    store.retry_job(id2, t0()).unwrap();
+    let job = store.get_job(id2).unwrap().unwrap();
+    assert_eq!(
+        job.rule_snapshot.unwrap().actions,
+        vec![rename("A"), mv("X")]
+    );
+}
+
+#[test]
+fn retry_with_intent_but_no_step_keeps_frozen_rule() {
+    let store = Store::open_in_memory().unwrap();
+    let saved = store.save_rule(&rule_with("R", vec![rename("A")])).unwrap();
+    let id = running(&store, "a.txt");
+    store.freeze_rule(id, "w", &saved, t0()).unwrap();
+    store.record_intent(id, "w", &intent(0), t0()).unwrap();
+    store
+        .finish_job(id, "w", JobEnd::Dead(&failed_report()), t0())
+        .unwrap();
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert!(job.rule_snapshot.is_some());
+    assert!(job.step_intent.is_some());
+}
+
+#[test]
+fn retry_refused_for_done_job() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store
+        .finish_job(
+            id,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            t0(),
+        )
+        .unwrap();
+    assert!(matches!(
+        store.retry_job(id, t0()),
+        Err(StoreError::NotRetryable(n)) if n == id
+    ));
+    assert!(matches!(
+        store.retry_job(999, t0()),
+        Err(StoreError::NotRetryable(999))
+    ));
+}
+
+#[test]
+fn engine_outputs_lists_produced_and_current() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    running(&store, "untouched.txt");
+    store
+        .record_step(
+            id,
+            "w",
+            &record("b.txt"),
+            &[PathBuf::from("T.tmp")],
+            Path::new("b.txt"),
+            t0(),
+        )
+        .unwrap();
+    let outputs = store.engine_outputs().unwrap();
+    assert!(outputs.contains(&path_key(Path::new("T.tmp"))));
+    assert!(outputs.contains(&path_key(Path::new("b.txt"))));
+    assert!(!outputs.contains(&path_key(Path::new("untouched.txt"))));
+}
+
+#[test]
+fn list_active_jobs_shows_frozen_progress() {
+    let store = Store::open_in_memory().unwrap();
+    let saved = store
+        .save_rule(&rule_with("Factures", vec![rename("A"), mv("X"), mv("Y")]))
+        .unwrap();
+    let id = running(&store, "a.txt");
+    store.freeze_rule(id, "w", &saved, t0()).unwrap();
+    store
+        .record_step(id, "w", &record("A.txt"), &[], Path::new("A.txt"), t0())
+        .unwrap();
+    let plain = new_id(store.enqueue_job(Path::new("z.txt"), "f", t0()).unwrap());
+    let done = running(&store, "d.txt");
+    store.finish_job(done, "w", JobEnd::Ignored, t0()).unwrap();
+    let rows = store.list_active_jobs().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert!(rows[0].frozen);
+    assert_eq!(rows[0].step_count, Some(3));
+    assert_eq!(rows[0].step_index, 1);
+    assert_eq!(rows[0].rule_name.as_deref(), Some("Factures"));
+    assert_eq!(rows[0].state, "running");
+    assert_eq!(rows[0].max_attempts, MAX_ATTEMPTS);
+    assert_eq!(rows[0].current_path, "A.txt");
+    assert_eq!(rows[1].id, plain);
+    assert!(!rows[1].frozen);
+    assert_eq!(rows[1].step_count, None);
+    assert_eq!(rows[1].rule_name, None);
 }

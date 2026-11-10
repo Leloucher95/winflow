@@ -21,6 +21,7 @@ const failed: RunRow = {
   sourcePath: "C:\\in\\a.png",
   finalPath: null,
   jobId: null,
+  canRetry: false,
   status: "failed",
   error: "Aucun convertisseur trouvé : installez Word ou LibreOffice",
   steps: [

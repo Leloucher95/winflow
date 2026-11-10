@@ -1,11 +1,15 @@
 //! Durable job queue: every accepted file becomes a job before any processing (spec §6.6).
 
+use crate::runs::insert_run_in;
 use crate::{Store, StoreError};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use winflow_core::engine::StepRecord;
+use ts_rs::TS;
+use winflow_core::engine::{RunReport, StepRecord};
 use winflow_core::paths::path_key;
 use winflow_core::{Rule, StepIntent};
 
@@ -294,5 +298,294 @@ impl Store {
             [ts(at)],
         )?;
         Ok(())
+    }
+}
+
+/// How a worker ends a job (spec §6.6.8): the report becomes the job's `run`.
+#[derive(Debug, Clone, Copy)]
+pub enum JobEnd<'a> {
+    Done(&'a RunReport),
+    /// No rule matched, or the file went away: no `run`.
+    Ignored,
+    Failed(&'a RunReport),
+    Dead(&'a RunReport),
+}
+
+/// A job as the UI shows it in « En file d'attente ».
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct JobRow {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub source_path: String,
+    pub current_path: String,
+    pub rule_name: Option<String>,
+    pub state: String,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    /// RFC 3339, UTC.
+    pub next_attempt_at: String,
+    pub last_error: Option<String>,
+    pub step_index: u32,
+    pub step_count: Option<u32>,
+    /// The rule version is frozen (the job started a chain).
+    pub frozen: bool,
+}
+
+impl From<&Job> for JobRow {
+    fn from(j: &Job) -> Self {
+        JobRow {
+            id: j.id,
+            source_path: j.source_path.to_string_lossy().into_owned(),
+            current_path: j.current_path.to_string_lossy().into_owned(),
+            rule_name: j.rule_snapshot.as_ref().map(|r| r.name.clone()),
+            state: j.state.as_str().to_owned(),
+            attempts: j.attempts,
+            max_attempts: MAX_ATTEMPTS,
+            next_attempt_at: ts(j.next_attempt_at),
+            last_error: j.last_error.clone(),
+            step_index: j.step_index as u32,
+            step_count: j.rule_snapshot.as_ref().map(|r| r.actions.len() as u32),
+            frozen: j.rule_snapshot.is_some(),
+        }
+    }
+}
+
+fn lost_if_untouched(changed: usize, id: i64) -> Result<(), StoreError> {
+    if changed == 0 {
+        Err(StoreError::LostJob(id))
+    } else {
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Worker write: only the owner of a `running` job may touch it.
+    pub fn freeze_rule(
+        &self,
+        id: i64,
+        owner: &str,
+        rule: &Rule,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs SET rule_snapshot = ?3, rule_id = ?4, updated_at = ?5
+             WHERE id = ?1 AND owner = ?2 AND state = 'running'",
+            params![id, owner, serde_json::to_string(rule)?, rule.id, ts(now)],
+        )?;
+        lost_if_untouched(changed, id)
+    }
+
+    /// Written before the step touches the disk (spec §6.6.5).
+    pub fn record_intent(
+        &self,
+        id: i64,
+        owner: &str,
+        intent: &StepIntent,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs SET step_intent = ?3, updated_at = ?4
+             WHERE id = ?1 AND owner = ?2 AND state = 'running'",
+            params![id, owner, serde_json::to_string(intent)?, ts(now)],
+        )?;
+        lost_if_untouched(changed, id)
+    }
+
+    /// A finished step: one transaction moves the chain forward and clears the intent.
+    pub fn record_step(
+        &self,
+        id: i64,
+        owner: &str,
+        record: &StepRecord,
+        produced: &[PathBuf],
+        next: &Path,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let tx = immediate(&self.conn)?;
+        let (steps, prev_produced): (String, String) = tx
+            .query_row(
+                "SELECT steps, produced FROM jobs WHERE id = ?1 AND owner = ?2 AND state = 'running'",
+                params![id, owner],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::LostJob(id))?;
+        let mut steps: Vec<StepRecord> = serde_json::from_str(&steps)?;
+        steps.push(record.clone());
+        let mut all: Vec<PathBuf> = serde_json::from_str(&prev_produced)?;
+        all.extend_from_slice(produced);
+        let changed = tx.execute(
+            "UPDATE jobs SET steps = ?3, produced = ?4, current_path = ?5,
+                    step_index = step_index + 1, step_intent = NULL, updated_at = ?6
+             WHERE id = ?1 AND owner = ?2 AND state = 'running'",
+            params![
+                id,
+                owner,
+                serde_json::to_string(&steps)?,
+                serde_json::to_string(&all)?,
+                next.to_string_lossy(),
+                ts(now)
+            ],
+        )?;
+        lost_if_untouched(changed, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Back to `queued` for a later attempt; the intent is kept for reconciliation.
+    pub fn schedule_retry(
+        &self,
+        id: i64,
+        owner: &str,
+        error: &str,
+        at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs SET state = 'queued', next_attempt_at = ?3, last_error = ?4, owner = NULL, updated_at = ?5
+             WHERE id = ?1 AND owner = ?2 AND state = 'running'",
+            params![id, owner, ts(at), error, ts(now)],
+        )?;
+        lost_if_untouched(changed, id)
+    }
+
+    /// Final outcome: the state change and the history `run` commit together.
+    /// Returns the run id (`None` for `Ignored`).
+    pub fn finish_job(
+        &self,
+        id: i64,
+        owner: &str,
+        end: JobEnd<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>, StoreError> {
+        let (state, report) = match end {
+            JobEnd::Done(r) => (JobState::Done, Some(r)),
+            JobEnd::Ignored => (JobState::Ignored, None),
+            JobEnd::Failed(r) => (JobState::Failed, Some(r)),
+            JobEnd::Dead(r) => (JobState::Dead, Some(r)),
+        };
+        // A failed job keeps its intent: « Réessayer » reconciles it.
+        let clear_intent = matches!(state, JobState::Done | JobState::Ignored);
+        let tx = immediate(&self.conn)?;
+        let changed = tx.execute(
+            "UPDATE jobs SET state = ?3, owner = NULL, updated_at = ?4,
+                    step_intent = CASE WHEN ?5 THEN NULL ELSE step_intent END,
+                    last_error = COALESCE(?6, last_error)
+             WHERE id = ?1 AND owner = ?2 AND state = 'running'",
+            params![
+                id,
+                owner,
+                state.as_str(),
+                ts(now),
+                clear_intent,
+                report.and_then(|r| r.error.as_deref())
+            ],
+        )?;
+        lost_if_untouched(changed, id)?;
+        let run = match report {
+            Some(report) => {
+                let started: Option<String> = tx.query_row(
+                    "SELECT first_started_at FROM jobs WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                let started = started.map(|s| parse_ts(0, &s)).transpose()?;
+                Some(insert_run_in(&tx, report, Some(id), started)?)
+            }
+            None => None,
+        };
+        tx.commit()?;
+        Ok(run)
+    }
+
+    /// Deletes terminal jobs last updated before `finished_before`; their runs stay (`job_id` becomes NULL).
+    pub fn purge_jobs(&self, finished_before: DateTime<Utc>) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM jobs WHERE state IN ('done','ignored','failed','dead') AND updated_at < ?1",
+            [ts(finished_before)],
+        )?)
+    }
+
+    /// Keys of every file the engine itself produced or moved to, so catch-up does not re-enqueue them.
+    pub fn engine_outputs(&self) -> Result<HashSet<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT current_path, produced FROM jobs WHERE step_index > 0")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut keys = HashSet::new();
+        for (current, produced) in rows {
+            keys.insert(path_key(Path::new(&current)));
+            let produced: Vec<PathBuf> = serde_json::from_str(&produced)?;
+            keys.extend(produced.iter().map(|p| path_key(p)));
+        }
+        Ok(keys)
+    }
+
+    /// « Réessayer » (spec §6.6.8), in one transaction.
+    pub fn retry_job(&self, id: i64, now: DateTime<Utc>) -> Result<(), StoreError> {
+        let tx = immediate(&self.conn)?;
+        let job = match read_job(&tx, id)? {
+            Some(j) if matches!(j.state, JobState::Failed | JobState::Dead) => j,
+            _ => return Err(StoreError::NotRetryable(id)),
+        };
+        let active: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE path_key = ?1 AND state IN ('queued','running'))",
+            [&job.path_key],
+            |r| r.get(0),
+        )?;
+        if active {
+            return Err(StoreError::AlreadyQueued);
+        }
+        let snapshot = if job.step_index == 0 && job.step_intent.is_none() {
+            // Nothing started: the rule is selected again with today's rules.
+            None
+        } else {
+            let current = match job.rule_id {
+                Some(rule_id) => match self.get_rule(rule_id) {
+                    Ok(rule) => rule,
+                    Err(StoreError::Sqlite(e)) => return Err(StoreError::Sqlite(e)),
+                    // A rule this build cannot read is as good as gone: keep the frozen version.
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            let n = job.step_index;
+            match (current, job.rule_snapshot) {
+                (Some(current), Some(frozen))
+                    if current.actions.get(..n).is_some()
+                        && current.actions.get(..n) == frozen.actions.get(..n) =>
+                {
+                    Some(current)
+                }
+                (_, frozen) => frozen,
+            }
+        };
+        tx.execute(
+            "UPDATE jobs SET state = 'queued', attempts = 0, next_attempt_at = ?2, last_error = NULL,
+                    owner = NULL, rule_snapshot = ?3, updated_at = ?2
+             WHERE id = ?1",
+            params![
+                id,
+                ts(now),
+                snapshot.map(|r| serde_json::to_string(&r)).transpose()?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `queued` and `running` jobs, oldest first.
+    pub fn list_active_jobs(&self) -> Result<Vec<JobRow>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE state IN ('queued','running') ORDER BY created_at, id"
+        ))?;
+        let jobs = stmt
+            .query_map([], job_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(jobs.iter().map(JobRow::from).collect())
     }
 }

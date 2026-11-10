@@ -6,7 +6,7 @@ mod migrations;
 mod rules;
 mod runs;
 
-pub use jobs::{Enqueued, Job, JobState, MAX_ATTEMPTS};
+pub use jobs::{Enqueued, Job, JobEnd, JobRow, JobState, MAX_ATTEMPTS};
 pub use runs::{RunRow, MAX_RUNS};
 
 use rusqlite::Connection;
@@ -35,6 +35,10 @@ pub enum StoreError {
     UnsupportedSchema(u32),
     /// A worker write touched no row: the job is not `running`, or another owner holds it.
     LostJob(i64),
+    /// « Réessayer » refused: an active job already exists for this file.
+    AlreadyQueued,
+    /// « Réessayer » refused: the job is absent, or neither `failed` nor `dead`.
+    NotRetryable(i64),
 }
 
 impl fmt::Display for StoreError {
@@ -49,6 +53,8 @@ impl fmt::Display for StoreError {
                 f,
                 "Cette règle a été créée par une version plus récente de Winflow (format {v})."
             ),
+            StoreError::AlreadyQueued => write!(f, "Ce fichier est déjà en file d'attente."),
+            StoreError::NotRetryable(_) => write!(f, "Ce travail ne peut pas être relancé."),
             StoreError::LostJob(id) => write!(
                 f,
                 "Travail introuvable ou repris par une autre instance (n° {id})."
