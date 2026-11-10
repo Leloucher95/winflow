@@ -184,7 +184,8 @@ impl Dispatcher {
     /// The queue reader (spec §6.6.4): every `poll`, on `wake` and whenever a job ends, claims due jobs while
     /// fewer than `max_in_flight` are in hand, and runs each one in its own task. Once `shutdown` is cancelled it
     /// claims nothing more and gives back every job still waiting for stability or a run slot, without counting
-    /// the attempt; the task ends after that. Chains already running go on (or resume at the next start).
+    /// the attempt; then it waits for the chains already running, `queue.shutdown_wait` at most, and ends. A chain
+    /// still running after that resumes at the next start.
     pub fn spawn_scheduler(self: &Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
         let this = Arc::clone(self);
         tokio::spawn(async move {
@@ -225,8 +226,27 @@ impl Dispatcher {
                 }
             }
             let released = this.release_waiting();
-            tracing::info!(released, "file d'attente arrêtée");
-            in_flight.detach_all();
+            tracing::info!(
+                released,
+                running = in_flight.len(),
+                "file d'attente arrêtée"
+            );
+            // The released jobs' tasks end at once; a running chain is waited for, so that no step (a plain copy
+            // on FAT32/exFAT) is cut in the middle (spec §6.6.4).
+            let finished = tokio::time::timeout(this.queue.shutdown_wait, async {
+                while let Some(ended) = in_flight.join_next().await {
+                    log_join(ended);
+                }
+            })
+            .await;
+            if finished.is_err() {
+                tracing::warn!(
+                    running = in_flight.len(),
+                    wait = ?this.queue.shutdown_wait,
+                    "arrêt : chaîne encore en cours, reprise au prochain démarrage"
+                );
+                in_flight.detach_all();
+            }
         })
     }
 

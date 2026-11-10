@@ -27,6 +27,8 @@ pub struct QueueOpts {
     pub catchup_max_gap: Duration,
     /// Finished jobs are purged after this long.
     pub retention: Duration,
+    /// Graceful shutdown waits this long at most for the running chains (the converter's 120 s plus a margin).
+    pub shutdown_wait: Duration,
     /// Test hook: the startup catch-up first waits this long (zero outside tests), so that a test can meet an
     /// agent in the middle of its catch-up. Shutdown ends the wait.
     #[doc(hidden)]
@@ -46,6 +48,7 @@ impl Default for QueueOpts {
             catchup_margin: Duration::from_secs(60),
             catchup_max_gap: 7 * DAY,
             retention: 30 * DAY,
+            shutdown_wait: Duration::from_secs(150),
             catchup_pause: Duration::ZERO,
         }
     }

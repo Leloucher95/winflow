@@ -2,12 +2,13 @@ use chrono::Utc;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use winflow_agent::app::{run, AgentConfig};
 use winflow_agent::queue::QueueOpts;
 use winflow_agent::StabilityOpts;
+use winflow_core::convert::{ConvertError, PdfConverter};
 use winflow_core::paths::fingerprint;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
 use winflow_core::{Action, MatchMode, Rule, Trigger};
@@ -436,6 +437,107 @@ async fn second_agent_during_catch_up_exits_without_touching_jobs() {
     let active = db(d.path()).list_active_jobs().unwrap();
     assert_eq!(active.len(), 1, "{active:?}");
     assert!(late.exists());
+}
+
+/// Signals that the conversion started, then waits for the test to let it go (at most 30 s, so a failing test
+/// never hangs). Once released, behaves like `FakeConverter`.
+struct BlockingConverter {
+    started: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl PdfConverter for BlockingConverter {
+    fn name(&self) -> &'static str {
+        "Blocking"
+    }
+
+    fn convert(&self, input: &Path, out_dir: &Path) -> Result<PathBuf, ConvertError> {
+        let _ = self.started.lock().unwrap().send(());
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
+        FakeConverter::default().convert(input, out_dir)
+    }
+}
+
+/// Graceful shutdown waits for a running chain (spec §6.6.4): on FAT32/exFAT the final placement is a plain
+/// copy, and killing it would leave a truncated file under its real name. Meanwhile the agent still answers
+/// `Ping`, so a second agent started then quits at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn graceful_shutdown_waits_for_running_chain() {
+    let d = tempfile::tempdir().unwrap();
+    let inp = d.path().join("in");
+    std::fs::create_dir_all(&inp).unwrap();
+    let rule = Rule {
+        actions: vec![Action::ConvertToPdf { keep_source: false }],
+        ..move_rule(inp.clone(), d.path().join("out"))
+    };
+    db(d.path()).save_rule(&rule).unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let cfg = config(d.path());
+    let token = CancellationToken::new();
+    let agent = tokio::spawn(run(
+        cfg.clone(),
+        Some(Arc::new(BlockingConverter {
+            started: Mutex::new(started_tx),
+            release: Mutex::new(release_rx),
+        })),
+        Arc::new(RecordingNotifier::default()),
+        token.clone(),
+    ));
+    wait_until_watching(&cfg.socket_name).await;
+
+    let source = inp.join("a.docx");
+    std::fs::write(&source, "x").unwrap();
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("the chain started converting");
+
+    token.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!agent.is_finished(), "run returned with a chain running");
+    assert_eq!(
+        request_on(&cfg.socket_name, &Request::Ping).await.unwrap(),
+        Response::Pong
+    );
+    let second = run(
+        cfg.clone(),
+        None,
+        Arc::new(RecordingNotifier::default()),
+        CancellationToken::new(),
+    );
+    tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("second instance kept running")
+        .unwrap();
+    assert!(!agent.is_finished());
+
+    let released_at = Utc::now();
+    release_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), agent).await;
+    assert!(matches!(result, Ok(Ok(Ok(())))), "{result:?}");
+    let pdf = inp.join("a.pdf");
+    assert_eq!(std::fs::read_to_string(&pdf).unwrap(), "%PDF-fake");
+    assert!(!source.exists());
+    let store = db(d.path());
+    assert!(store.list_active_jobs().unwrap().is_empty());
+    assert_eq!(success_runs(d.path()), 1);
+    let runs = store.list_runs(10).unwrap();
+    let job = store.get_job(runs[0].job_id.unwrap()).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Done);
+    // The watcher stopped at the shutdown request: the last heartbeat is not later, so the next catch-up covers
+    // the files that arrived during the wait.
+    let alive = store.last_alive().unwrap().unwrap();
+    assert!(alive < released_at, "{alive} >= {released_at}");
+    // Down for good: no more `Ping`.
+    assert!(!matches!(
+        request_on(&cfg.socket_name, &Request::Ping).await,
+        Ok(Response::Pong)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]

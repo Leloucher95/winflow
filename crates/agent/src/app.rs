@@ -134,15 +134,17 @@ pub async fn run(
 
     // Served from now on, before any job is touched: a second agent started meanwhile (the UI starts one when
     // `Ping` goes unanswered) quits at once instead of requeuing this one's jobs. `Reload` works at any time;
-    // the rules are loaded below anyway. `stop` also ends the workers and the heartbeat.
+    // the rules are loaded below anyway. `stop` (the shutdown request) ends the catch-up, the watcher, the
+    // claims and the heartbeat; `stop_serving` ends the IPC server, only once the running chains are over.
     let stop = shutdown.child_token();
+    let stop_serving = CancellationToken::new();
     let server = listen_on(&config.socket_name)?;
     let handler_agent = agent.clone();
     let handler = move |request: Request| {
         let agent = handler_agent.clone();
         async move { agent.handle(request) }
     };
-    let serving = tokio::spawn(serve(server, handler, stop.clone()));
+    let mut serving = tokio::spawn(serve(server, handler, stop_serving.clone()));
     tracing::info!(socket = %config.socket_name, "agent à l'écoute");
 
     match lock(&store).requeue_orphans(Utc::now()) {
@@ -155,6 +157,7 @@ pub async fn run(
     // The watcher starts before the catch-up, so that no file falls in between; duplicates are absorbed.
     if let Err(e) = agent.reload() {
         stop.cancel();
+        stop_serving.cancel();
         let _ = serving.await;
         return Err(e);
     }
@@ -195,13 +198,17 @@ pub async fn run(
     let scheduler = dispatcher.spawn_scheduler(stop.clone());
     let heartbeat = caught_up.then(|| spawn_heartbeat(store.clone(), queue, stop.clone()));
     tracing::info!("agent démarré");
-    let served = match serving.await {
-        Ok(served) => served.map_err(|e| anyhow::anyhow!(e.to_string())),
-        Err(e) => Err(anyhow::anyhow!("serveur IPC : {e}")),
+    // Until the shutdown request, or until the IPC server fails.
+    let ended_early = tokio::select! {
+        _ = stop.cancelled() => None,
+        served = &mut serving => Some(served),
     };
 
-    // Clean shutdown (spec §6.6.4): no more events nor claims, waiting jobs given back, a last heartbeat
-    // unless the catch-up was cut short.
+    // Clean shutdown (spec §6.6.4): no more events nor claims, waiting jobs given back; the running chains are
+    // waited for (bounded) while `Ping` and `Status` are still answered; then the IPC server stops, and a last
+    // heartbeat is written unless the catch-up was cut short. That heartbeat is the moment the watcher stopped:
+    // the next catch-up covers the files that arrived during the wait.
+    let stopped_watching = Utc::now();
     stop.cancel();
     pump.abort();
     lock(&agent.watching).1 = None;
@@ -213,8 +220,17 @@ pub async fn run(
             tracing::error!("battement : {e}");
         }
     }
+    stop_serving.cancel();
+    let served = match ended_early {
+        Some(served) => served,
+        None => serving.await,
+    };
+    let served = match served {
+        Ok(served) => served.map_err(|e| anyhow::anyhow!(e.to_string())),
+        Err(e) => Err(anyhow::anyhow!("serveur IPC : {e}")),
+    };
     if caught_up {
-        beat(&store);
+        beat_at(&store, stopped_watching);
     } else {
         tracing::info!(
             "rattrapage interrompu : dernier battement conservé pour le prochain démarrage"
@@ -238,7 +254,11 @@ fn purge(store: &Mutex<Store>, queue: &QueueOpts) {
 }
 
 fn beat(store: &Mutex<Store>) {
-    if let Err(e) = lock(store).set_last_alive(Utc::now()) {
+    beat_at(store, Utc::now());
+}
+
+fn beat_at(store: &Mutex<Store>, at: DateTime<Utc>) {
+    if let Err(e) = lock(store).set_last_alive(at) {
         tracing::error!("battement : {e}");
     }
 }

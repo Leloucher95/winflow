@@ -72,8 +72,9 @@ fn main() -> anyhow::Result<()> {
         }
         result
     });
-    // `run` answers no more `Ping`: do not linger waiting for a chain still in `spawn_blocking`. Killing it
-    // mid-step is safe; the step is reconciled and resumed at the next start (spec §6.6.4, §6.6.5).
+    // Last-resort safety net: `run` already waited for the running chains (150 s at most) and answers no more
+    // `Ping`. A chain still in `spawn_blocking` after that is killed mid-step; the step is reconciled and resumed
+    // at the next start (spec §6.6.4, §6.6.5).
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
     result
 }
