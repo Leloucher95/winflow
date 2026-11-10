@@ -1,6 +1,8 @@
 //! Test doubles shared with the other crates' tests. Always compiled, never used in production paths.
 
 use crate::convert::{ConvertError, PdfConverter};
+use crate::engine::StepRecord;
+use crate::journal::{Journal, StepIntent};
 use crate::notifier::Notifier;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,5 +53,56 @@ impl PdfConverter for FakeConverter {
         let out = out_dir.join(name);
         std::fs::write(&out, "%PDF-fake").map_err(|e| ConvertError::Failed(e.to_string()))?;
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JournalCall {
+    Intent(StepIntent),
+    Placed(StepIntent),
+    StepDone { index: usize, next: PathBuf },
+}
+
+/// Records every journal call, in order, and accepts them all.
+#[derive(Debug, Default)]
+pub struct RecordingJournal {
+    calls: Mutex<Vec<JournalCall>>,
+}
+
+impl RecordingJournal {
+    pub fn calls(&self) -> Vec<JournalCall> {
+        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    fn push(&self, call: JournalCall) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push(call);
+        }
+    }
+}
+
+impl Journal for RecordingJournal {
+    fn intent(&self, i: &StepIntent) -> Result<(), String> {
+        self.push(JournalCall::Intent(i.clone()));
+        Ok(())
+    }
+
+    fn placed(&self, i: &StepIntent) -> Result<(), String> {
+        self.push(JournalCall::Placed(i.clone()));
+        Ok(())
+    }
+
+    fn step_done(
+        &self,
+        index: usize,
+        _: &StepRecord,
+        _: &[PathBuf],
+        next: &Path,
+    ) -> Result<(), String> {
+        self.push(JournalCall::StepDone {
+            index,
+            next: next.to_path_buf(),
+        });
+        Ok(())
     }
 }

@@ -3,6 +3,7 @@
 //! move or a successful conversion with `keep_source == false`.
 
 use crate::convert::{ConvertError, PdfConverter, CONVERTIBLE_EXTENSIONS};
+use crate::journal::{partial_path, unique_token, IntentPhase, Journal, NoJournal, StepIntent};
 use crate::model::Action;
 use crate::notifier::Notifier;
 use crate::paths::{sanitize_file_stem, unique_destination};
@@ -225,6 +226,39 @@ pub fn apply_with(
     ctx: &ActionContext,
     on_target: &dyn Fn(&Path),
 ) -> Result<StepOutcome, ActionError> {
+    let token = unique_token();
+    apply_step(
+        action,
+        current,
+        ctx,
+        &StepEnv {
+            index: 0,
+            token: &token,
+            journal: &NoJournal,
+            on_target,
+        },
+    )
+}
+
+/// Where a step runs: its index in the chain, the job token naming its work file, and the journal that
+/// records its intents (spec §6.6.5).
+pub struct StepEnv<'a> {
+    pub index: usize,
+    pub token: &'a str,
+    pub journal: &'a dyn Journal,
+    /// Called with every candidate name, before it is journaled and created (see [`apply_with`]).
+    pub on_target: &'a dyn Fn(&Path),
+}
+
+/// Runs one action as step `env.index` of a chain. Before any candidate name (or the work file) is created,
+/// the intent is journaled; a journal error stops the step with no further disk change. Byte copies go
+/// through a `.partial` work file, so no truncated file ever carries a real name (spec §6.2).
+pub fn apply_step(
+    action: &Action,
+    current: &Path,
+    ctx: &ActionContext,
+    env: &StepEnv,
+) -> Result<StepOutcome, ActionError> {
     if !current.is_file() {
         return Err(ActionError::SourceMissing(current.to_path_buf()));
     }
@@ -239,6 +273,16 @@ pub fn apply_with(
         },
         produced: vec![dst],
     };
+    // Every step that creates a file records its work file, even when a hard link makes it unneeded:
+    // whether the link works (same volume, NTFS) is only known once it has been tried.
+    let intent_in = |dir: &Path| StepIntent {
+        index: env.index,
+        action: action.clone(),
+        input: current.to_path_buf(),
+        target: PathBuf::new(),
+        partial: Some(partial_path(dir, env.token, env.index)),
+        phase: IntentPhase::Planned,
+    };
 
     match action {
         Action::Rename { .. } => {
@@ -249,31 +293,45 @@ pub fn apply_with(
                 });
             }
             let stem = file_stem_of(&plan.target);
-            let dst = place(parts.dir, &stem, parts.ext.as_deref(), on_target, |d| {
-                move_file(current, d)
-            })?;
+            let intent = intent_in(parts.dir);
+            let dst = place_moving(
+                current,
+                parts.dir,
+                &stem,
+                parts.ext.as_deref(),
+                env,
+                &intent,
+            )?;
             Ok(placed(dst, false))
         }
         Action::Move { destination } => {
-            fs::create_dir_all(destination)?;
-            let dst = place(
+            let intent = intent_in(destination);
+            let dst = place_moving(
+                current,
                 destination,
                 &parts.stem,
                 parts.ext.as_deref(),
-                on_target,
-                |d| move_file(current, d),
+                env,
+                &intent,
             )?;
             Ok(placed(dst, false))
         }
         Action::Copy { destination } => {
-            fs::create_dir_all(destination)?;
-            let dst = place(
+            let intent = intent_in(destination);
+            let mut work = WorkFile::new(destination, env);
+            let result = place(
                 destination,
                 &parts.stem,
                 parts.ext.as_deref(),
-                on_target,
-                |d| copy_no_clobber(current, d),
-            )?;
+                env,
+                &intent,
+                |d| {
+                    fs::create_dir_all(destination)?;
+                    work.fill(current)?;
+                    work.place_at(d)
+                },
+            );
+            let dst = work.settle(result)?;
             Ok(placed(dst, true))
         }
         Action::ConvertToPdf { keep_source } => {
@@ -285,12 +343,32 @@ pub fn apply_with(
             }
             let converter = ctx.converter.ok_or(ConvertError::NoConverter)?;
             // Never convert inside the watched folder: the converter's output would trigger rules.
-            let work = tempfile::tempdir()?;
-            let pdf = converter.convert(current, work.path())?;
+            let temp = tempfile::tempdir()?;
+            let pdf = converter.convert(current, temp.path())?;
             // The name is chosen only now: another run may have taken it during the conversion.
-            let dst = place(parts.dir, &parts.stem, Some("pdf"), on_target, |d| {
-                move_file(&pdf, d)
-            })?;
+            let intent = intent_in(parts.dir);
+            let mut work = WorkFile::new(parts.dir, env);
+            let result = place(parts.dir, &parts.stem, Some("pdf"), env, &intent, |d| {
+                work.fill(&pdf)?;
+                work.place_at(d)
+            });
+            let dst = match result {
+                Ok(dst) => dst,
+                Err(e) => {
+                    work.discard();
+                    return Err(e);
+                }
+            };
+            // On failure the placed PDF and the work file stay: reconciliation treats a planned intent
+            // whose work file and target are identical as placed (spec §6.6.5).
+            env.journal
+                .placed(&StepIntent {
+                    target: dst.clone(),
+                    phase: IntentPhase::Placed,
+                    ..intent
+                })
+                .map_err(ActionError::Journal)?;
+            work.remove()?;
             if !keep_source {
                 fs::remove_file(current)?;
             }
@@ -313,28 +391,132 @@ pub fn apply_with(
     }
 }
 
+/// `Rename` and `Move`: hard link `current → dst` then unlink `current`. Where links are unavailable (other
+/// volume, FAT/exFAT…), the bytes go through the work file; the source is deleted only once placed.
+fn place_moving(
+    current: &Path,
+    dir: &Path,
+    stem: &str,
+    ext: Option<&str>,
+    env: &StepEnv,
+    intent: &StepIntent,
+) -> Result<PathBuf, ActionError> {
+    let mut work = WorkFile::new(dir, env);
+    let result = place(dir, stem, ext, env, intent, |d| {
+        fs::create_dir_all(dir)?;
+        match fs::hard_link(current, d) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) => {
+                work.fill(current)?;
+                work.place_at(d)
+            }
+        }
+    });
+    let dst = work.settle(result)?;
+    fs::remove_file(current)?;
+    Ok(dst)
+}
+
 /// Puts a file at the first free `dir/stem[ (n)].ext` using `op`, which must fail with `AlreadyExists`
 /// instead of replacing a file. Another process taking the name between the check and the write only
-/// moves us to the next number: an existing file is never overwritten (spec §6.2).
+/// moves us to the next number: an existing file is never overwritten (spec §6.2). Each candidate is
+/// reported to `on_target`, then journaled as `intent` with that target, before `op` runs.
 fn place(
     dir: &Path,
     stem: &str,
     ext: Option<&str>,
-    on_target: &dyn Fn(&Path),
-    op: impl Fn(&Path) -> io::Result<()>,
-) -> io::Result<PathBuf> {
+    env: &StepEnv,
+    intent: &StepIntent,
+    mut op: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<PathBuf, ActionError> {
     const ATTEMPTS: usize = 1000;
     let mut last = io::Error::new(io::ErrorKind::AlreadyExists, "aucun nom libre");
     for _ in 0..ATTEMPTS {
         let dst = unique_destination(dir, stem, ext);
-        on_target(&dst);
+        (env.on_target)(&dst);
+        env.journal
+            .intent(&StepIntent {
+                target: dst.clone(),
+                ..intent.clone()
+            })
+            .map_err(ActionError::Journal)?;
         match op(&dst) {
             Ok(()) => return Ok(dst),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
-    Err(last)
+    Err(last.into())
+}
+
+/// The step's `.partial` work file (spec §6.2): bytes are copied there, then placed under the final name.
+struct WorkFile {
+    path: PathBuf,
+    /// Whether this step created the file (and so must remove it).
+    created: bool,
+}
+
+impl WorkFile {
+    /// The work file of `env`'s step in `dir`, the target's folder (the path its intents record).
+    fn new(dir: &Path, env: &StepEnv) -> WorkFile {
+        WorkFile {
+            path: partial_path(dir, env.token, env.index),
+            created: false,
+        }
+    }
+
+    /// Copies `src` into the work file, once; a leftover from an interrupted run is removed first.
+    fn fill(&mut self, src: &Path) -> io::Result<()> {
+        if self.created {
+            return Ok(());
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        copy_no_clobber(src, &self.path)?;
+        self.created = true;
+        Ok(())
+    }
+
+    /// Places the work file at `dst` without replacing anything: hard link, or an exclusive copy where
+    /// links are unavailable.
+    fn place_at(&self, dst: &Path) -> io::Result<()> {
+        match fs::hard_link(&self.path, dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) => copy_no_clobber(&self.path, dst),
+        }
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if self.created {
+            fs::remove_file(&self.path)?;
+            self.created = false;
+        }
+        Ok(())
+    }
+
+    /// Best-effort removal on an error path (the original error is the one worth reporting).
+    fn discard(&mut self) {
+        let _ = self.remove();
+    }
+
+    /// After placing: removes the work file, whatever the outcome.
+    fn settle(&mut self, result: Result<PathBuf, ActionError>) -> Result<PathBuf, ActionError> {
+        match result {
+            Ok(dst) => {
+                self.remove()?;
+                Ok(dst)
+            }
+            Err(e) => {
+                self.discard();
+                Err(e)
+            }
+        }
+    }
 }
 
 fn file_stem_of(path: &Path) -> String {

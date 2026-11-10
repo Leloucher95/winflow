@@ -5,6 +5,7 @@ pub mod actions;
 pub mod conditions;
 pub mod convert;
 pub mod engine;
+pub mod journal;
 pub mod model;
 pub mod notifier;
 pub mod paths;
@@ -13,4 +14,5 @@ pub mod template;
 pub mod testing;
 pub mod validate;
 
+pub use journal::{partial_path, unique_token, IntentPhase, Journal, NoJournal, StepIntent};
 pub use model::{Action, Condition, MatchMode, Rule, Trigger};
