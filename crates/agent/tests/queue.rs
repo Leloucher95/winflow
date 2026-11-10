@@ -475,3 +475,63 @@ async fn rule_edited_mid_chain_finishes_with_frozen_rule() {
     assert!(fx.files_in("other").is_empty());
     assert!(!renamed.exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduler_cancelled_before_start_claims_nothing() {
+    let fx = Fx::new();
+    let rule = fx.rule(vec![Action::Move {
+        destination: fx.p("out"),
+    }]);
+    let file = fx.write("in/a.txt");
+    // A resumed job, due now: its rule is frozen, so it gets a run slot without any stability wait.
+    let id = {
+        let store = fx.store.lock().unwrap();
+        let print = winflow_core::paths::fingerprint(&std::fs::metadata(&file).unwrap());
+        let id = match store.enqueue_job(&file, &print, Utc::now()).unwrap() {
+            winflow_store::Enqueued::New(id) => id,
+            other => panic!("{other:?}"),
+        };
+        store
+            .claim_job(id, "ancienne", Utc::now())
+            .unwrap()
+            .unwrap();
+        store
+            .freeze_rule(id, "ancienne", &rule, Utc::now())
+            .unwrap();
+        assert_eq!(store.requeue_orphans(Utc::now()).unwrap(), 1);
+        id
+    };
+    // A fresh job, never claimed: a claim would leave `first_started_at`, even once given back.
+    let fresh = fx.write("in/b.txt");
+    let fresh_id = {
+        let store = fx.store.lock().unwrap();
+        let print = winflow_core::paths::fingerprint(&std::fs::metadata(&fresh).unwrap());
+        match store.enqueue_job(&fresh, &print, Utc::now()).unwrap() {
+            winflow_store::Enqueued::New(id) => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let d = fx.dispatcher(Arc::new(FakeConverter::default()), vec![rule]);
+    // A stored wake permit, as left by any enqueue during startup.
+    d.wake();
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), d.spawn_scheduler(shutdown))
+        .await
+        .expect("scheduler did not stop")
+        .unwrap();
+    // Gives a chain started by mistake the time to show.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let job = fx.store.lock().unwrap().get_job(id).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Queued);
+    assert_eq!(job.attempts, 1);
+    assert!(file.exists());
+    let never = fx.store.lock().unwrap().get_job(fresh_id).unwrap().unwrap();
+    assert_eq!(never.state, JobState::Queued);
+    assert_eq!(never.attempts, 0);
+    assert_eq!(never.first_started_at, None, "claimed after shutdown");
+    assert!(fresh.exists());
+    assert!(fx.runs().is_empty());
+}

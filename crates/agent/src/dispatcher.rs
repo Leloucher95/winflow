@@ -190,6 +190,10 @@ impl Dispatcher {
         tokio::spawn(async move {
             let mut in_flight: JoinSet<JobResult> = JoinSet::new();
             loop {
+                // No claim once shutdown is asked, even if it came before the first pass.
+                if shutdown.is_cancelled() {
+                    break;
+                }
                 let free = this.queue.max_in_flight.saturating_sub(in_flight.len());
                 if free > 0 {
                     let claimed = lock(&this.store).claim_due_jobs(&this.owner, Utc::now(), free);
@@ -208,7 +212,9 @@ impl Dispatcher {
                         Err(e) => tracing::error!("file d'attente : {e}"),
                     }
                 }
+                // Shutdown wins over a stored wake, a finished job or the poll tick.
                 tokio::select! {
+                    biased;
                     _ = shutdown.cancelled() => break,
                     _ = this.wake.notified() => {}
                     _ = tokio::time::sleep(this.queue.poll) => {}
