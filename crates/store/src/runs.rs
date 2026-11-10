@@ -27,6 +27,9 @@ pub struct RunRow {
     /// RFC 3339, UTC.
     pub started_at: String,
     pub finished_at: String,
+    /// The job that produced this run; `None` for runs older than the job queue or purged jobs.
+    #[ts(type = "number | null")]
+    pub job_id: Option<i64>,
 }
 
 /// UTC with a fixed width, so that text order is chronological order.
@@ -70,7 +73,7 @@ impl Store {
     /// Newest first.
     pub fn list_runs(&self, limit: u32) -> Result<Vec<RunRow>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, rule_id, rule_name, source_path, final_path, status, error, steps, started_at, finished_at
+            "SELECT id, rule_id, rule_name, source_path, final_path, status, error, steps, started_at, finished_at, job_id
              FROM runs ORDER BY started_at DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -87,6 +90,7 @@ impl Store {
                         steps: vec![],
                         started_at: r.get(8)?,
                         finished_at: r.get(9)?,
+                        job_id: r.get(10)?,
                     },
                     r.get::<_, String>(7)?,
                 ))

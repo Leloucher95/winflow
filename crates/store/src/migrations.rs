@@ -25,6 +25,33 @@ const MIGRATIONS: &[&str] = &[
        finished_at TEXT    NOT NULL
      );
      CREATE INDEX runs_started_at ON runs(started_at DESC);",
+    // 2 — durable job queue (spec §5.3, §6.6)
+    "CREATE TABLE jobs (
+       id               INTEGER PRIMARY KEY,
+       source_path      TEXT    NOT NULL,
+       path_key         TEXT    NOT NULL,
+       fingerprint      TEXT    NOT NULL,
+       state            TEXT    NOT NULL CHECK (state IN ('queued','running','done','ignored','failed','dead')),
+       attempts         INTEGER NOT NULL DEFAULT 0,
+       next_attempt_at  TEXT    NOT NULL,
+       owner            TEXT,
+       rule_id          INTEGER REFERENCES rules(id) ON DELETE SET NULL,
+       rule_snapshot    TEXT,
+       current_path     TEXT    NOT NULL,
+       step_index       INTEGER NOT NULL DEFAULT 0,
+       step_intent      TEXT,
+       steps            TEXT    NOT NULL DEFAULT '[]',
+       produced         TEXT    NOT NULL DEFAULT '[]',
+       last_error       TEXT,
+       first_started_at TEXT,
+       created_at       TEXT    NOT NULL,
+       updated_at       TEXT    NOT NULL
+     );
+     CREATE UNIQUE INDEX jobs_one_active_per_file ON jobs(path_key) WHERE state IN ('queued','running');
+     CREATE INDEX jobs_due ON jobs(state, next_attempt_at);
+     CREATE INDEX jobs_by_fingerprint ON jobs(path_key, fingerprint);
+     CREATE TABLE agent_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+     ALTER TABLE runs ADD COLUMN job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL;",
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

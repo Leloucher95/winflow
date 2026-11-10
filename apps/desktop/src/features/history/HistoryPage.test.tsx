@@ -20,6 +20,7 @@ const failed: RunRow = {
   ruleName: "Factures",
   sourcePath: "C:\\in\\a.png",
   finalPath: null,
+  jobId: null,
   status: "failed",
   error: "Aucun convertisseur trouvé : installez Word ou LibreOffice",
   steps: [

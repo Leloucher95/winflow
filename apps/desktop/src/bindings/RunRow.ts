@@ -9,4 +9,8 @@ status: string, error: string | null, steps: Array<StepRecord>,
 /**
  * RFC 3339, UTC.
  */
-startedAt: string, finishedAt: string, };
+startedAt: string, finishedAt: string, 
+/**
+ * The job that produced this run; `None` for runs older than the job queue or purged jobs.
+ */
+jobId: number | null, };

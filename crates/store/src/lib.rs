@@ -1,10 +1,12 @@
 //! SQLite store: rules and run history (spec §5.3). The database is the source of truth shared
 //! by the UI and the agent; each process opens its own connection (WAL mode).
 
+mod jobs;
 mod migrations;
 mod rules;
 mod runs;
 
+pub use jobs::{Enqueued, Job, JobState, MAX_ATTEMPTS};
 pub use runs::{RunRow, MAX_RUNS};
 
 use rusqlite::Connection;
@@ -31,6 +33,8 @@ pub enum StoreError {
     SkippedRun,
     /// A rule written by a newer Winflow; never read with the wrong format.
     UnsupportedSchema(u32),
+    /// A worker write touched no row: the job is not `running`, or another owner holds it.
+    LostJob(i64),
 }
 
 impl fmt::Display for StoreError {
@@ -44,6 +48,10 @@ impl fmt::Display for StoreError {
             StoreError::UnsupportedSchema(v) => write!(
                 f,
                 "Cette règle a été créée par une version plus récente de Winflow (format {v})."
+            ),
+            StoreError::LostJob(id) => write!(
+                f,
+                "Travail introuvable ou repris par une autre instance (n° {id})."
             ),
         }
     }
@@ -75,6 +83,7 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Store, StoreError> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrations::migrate(&conn)?;
