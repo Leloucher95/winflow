@@ -790,6 +790,23 @@ fn engine_outputs_lists_produced_and_current() {
     assert!(!outputs.contains(&path_key(Path::new("untouched.txt"))));
 }
 
+/// A crash after the link to `T` but before `step_done`: `T` is the engine's, even at step 0.
+#[test]
+fn engine_outputs_lists_pending_intent_target_and_work_file() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    let pending = StepIntent {
+        partial: Some(PathBuf::from(".winflow-1-0.partial")),
+        ..intent(0)
+    };
+    store.record_intent(id, "w", &pending, t0()).unwrap();
+    let outputs = store.engine_outputs().unwrap();
+    assert!(outputs.contains(&path_key(Path::new("b.txt"))));
+    assert!(outputs.contains(&path_key(Path::new(".winflow-1-0.partial"))));
+    // The input of step 0 is the file itself, not an output.
+    assert!(!outputs.contains(&path_key(Path::new("a.txt"))));
+}
+
 #[test]
 fn list_active_jobs_shows_frozen_progress() {
     let store = Store::open_in_memory().unwrap();

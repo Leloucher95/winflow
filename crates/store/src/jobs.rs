@@ -515,19 +515,37 @@ impl Store {
         )?)
     }
 
-    /// Keys of every file the engine itself produced or moved to, so catch-up does not re-enqueue them.
+    /// Keys of every file the engine itself produced or moved to, so catch-up does not re-enqueue them: the
+    /// outputs of finished steps, and the target and work file of a started step (a crash after the link to
+    /// the target but before `step_done` leaves a target with the input's dates).
     pub fn engine_outputs(&self) -> Result<HashSet<String>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT current_path, produced FROM jobs WHERE step_index > 0")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT step_index, current_path, produced, step_intent FROM jobs
+             WHERE step_index > 0 OR step_intent IS NOT NULL",
+        )?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut keys = HashSet::new();
-        for (current, produced) in rows {
-            keys.insert(path_key(Path::new(&current)));
+        for (step_index, current, produced, intent) in rows {
+            // At step 0 the current path is still the file itself.
+            if step_index > 0 {
+                keys.insert(path_key(Path::new(&current)));
+            }
             let produced: Vec<PathBuf> = serde_json::from_str(&produced)?;
             keys.extend(produced.iter().map(|p| path_key(p)));
+            if let Some(intent) = intent {
+                let intent: StepIntent = serde_json::from_str(&intent)?;
+                keys.insert(path_key(&intent.target));
+                keys.extend(intent.partial.as_deref().map(path_key));
+            }
         }
         Ok(keys)
     }

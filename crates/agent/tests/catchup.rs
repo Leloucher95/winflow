@@ -3,12 +3,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use winflow_agent::catchup::{catch_up, scan_since, CatchUp, CATCHUP_TITLE};
-use winflow_agent::dispatcher::Dispatcher;
+use winflow_agent::dispatcher::{Dispatcher, JobResult};
 use winflow_agent::queue::QueueOpts;
 use winflow_agent::StabilityOpts;
+use winflow_core::paths::fingerprint;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
-use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
-use winflow_store::Store;
+use winflow_core::{
+    partial_path, Action, Condition, IntentPhase, MatchMode, Rule, StepIntent, Trigger,
+};
+use winflow_store::{Enqueued, JobState, Store};
 
 struct Fx {
     dir: tempfile::TempDir,
@@ -225,6 +228,77 @@ async fn catchup_skips_engine_outputs_and_known_fingerprints() {
     // not where its job left it: new again (spec §6.6.3).
     assert_eq!(result, CatchUp::Enqueued(2));
     assert_eq!(fx.active(), vec![fresh, moved_back]);
+}
+
+/// A crash after the link `I → T` but before `step_done` (spec §6.6.5): `T` has the dates of `I`, so it falls in
+/// the catch-up window. It is the engine's own output, not a new file; the resumed job finishes it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn catchup_skips_pending_intent_target_then_resume_renames_once() {
+    let fx = Fx::new();
+    let rename = fx.rule(
+        "Renomme",
+        vec![],
+        vec![Action::Rename {
+            template: "{name}-r".into(),
+        }],
+    );
+    let before = Utc::now() - TimeDelta::hours(1);
+    let input = fx.write("in/a.txt");
+    let target = fx.p("in/a-r.txt");
+    let id = {
+        let store = fx.store.lock().unwrap();
+        let print = fingerprint(&std::fs::metadata(&input).unwrap());
+        let Enqueued::New(id) = store.enqueue_job(&input, &print, Utc::now()).unwrap() else {
+            panic!("not enqueued");
+        };
+        store
+            .claim_job(id, "ancienne", Utc::now())
+            .unwrap()
+            .unwrap();
+        store
+            .freeze_rule(id, "ancienne", &rename, Utc::now())
+            .unwrap();
+        let intent = StepIntent {
+            index: 0,
+            action: rename.actions[0].clone(),
+            input: input.clone(),
+            target: target.clone(),
+            partial: Some(partial_path(&fx.p("in"), &id.to_string(), 0)),
+            phase: IntentPhase::Planned,
+        };
+        store
+            .record_intent(id, "ancienne", &intent, Utc::now())
+            .unwrap();
+        std::fs::hard_link(&input, &target).unwrap();
+        assert_eq!(store.requeue_orphans(Utc::now()).unwrap(), 1);
+        id
+    };
+
+    let restarted = fx.dispatcher(vec![rename]);
+    let result = catch_up(
+        &restarted,
+        &fx.folders(),
+        Some(before),
+        Utc::now(),
+        &QueueOpts::default(),
+    );
+    assert_eq!(result, CatchUp::Enqueued(0));
+    assert_eq!(fx.active(), vec![input]);
+
+    let results = restarted.drain().await;
+    assert!(
+        matches!(results.as_slice(), [JobResult::Done(_)]),
+        "{results:?}"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(fx.p("in"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["a-r.txt".to_string()]);
+    let store = fx.store.lock().unwrap();
+    assert_eq!(store.get_job(id).unwrap().unwrap().state, JobState::Done);
+    assert_eq!(store.list_runs(10).unwrap().len(), 1);
 }
 
 #[test]

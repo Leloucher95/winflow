@@ -473,10 +473,16 @@ impl Dispatcher {
                     return Waited::OwnOutput;
                 }
             }
-            match self.runs.acquire().await {
-                Ok(permit) => Waited::Slot(permit),
-                Err(_) => Waited::Stopped,
+            let permit = match self.runs.acquire().await {
+                Ok(permit) => permit,
+                Err(_) => return Waited::Stopped,
+            };
+            // Again once the slot is held, right before selection: while every slot was busy, a resumed chain
+            // may have finished a step whose output is this very file (e.g. its target after a crash).
+            if job.rule_snapshot.is_none() && lock(&self.recent).contains(path) {
+                return Waited::OwnOutput;
             }
+            Waited::Slot(permit)
         };
         tokio::select! {
             biased;
