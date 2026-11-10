@@ -187,9 +187,10 @@ CREATE INDEX jobs_due ON jobs(state, next_attempt_at);
 CREATE INDEX jobs_by_fingerprint ON jobs(path_key, fingerprint);
 CREATE TABLE agent_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- last_alive_at
 ALTER TABLE runs ADD COLUMN job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL;
+CREATE INDEX runs_job_id ON runs(job_id);
 ```
 
-PRAGMA à l'ouverture : `journal_mode=WAL`, `synchronous=FULL` (une transaction validée survit à une coupure de courant), `busy_timeout=5000`, `foreign_keys=ON`. Migrations versionnées par `PRAGMA user_version`. L'historique est élagué aux **1000** dernières exécutions ; les jobs terminés sont purgés après **30 jours** (§6.6.3).
+PRAGMA à l'ouverture : `journal_mode=WAL`, `synchronous=FULL` (une transaction validée survit à une coupure de courant), `busy_timeout=5000`, `foreign_keys=ON`. Migrations versionnées par `PRAGMA user_version` : chacune est appliquée dans une transaction `BEGIN IMMEDIATE` qui relit `user_version`, si bien que l'interface et l'agent qui ouvrent en même temps une ancienne base ne l'appliquent jamais deux fois. L'historique est élagué aux **1000** dernières exécutions ; les jobs terminés sont purgés après **30 jours** (§6.6.3).
 
 Emplacement : `%APPDATA%\Winflow\` (`dirs::data_dir()/Winflow`), surchargeable par la variable d'environnement `WINFLOW_DATA_DIR` (tests, dev).
 

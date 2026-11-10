@@ -17,14 +17,13 @@ fn new_id(e: Enqueued) -> i64 {
     }
 }
 
-#[test]
-fn migrates_a_v1_database() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("winflow.db");
-    {
-        let c = Connection::open(&db).unwrap();
-        c.execute_batch(
-            "CREATE TABLE rules (
+/// A database as Winflow v1 left it (WAL, as every v1 store set it), with one run.
+fn v1_database(db: &Path) {
+    Connection::open(db)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE rules (
                id INTEGER PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL,
                definition TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
              );
@@ -42,19 +41,61 @@ fn migrates_a_v1_database() {
              PRAGMA user_version = 1;",
         )
         .unwrap();
-    }
+}
+
+fn user_version(db: &Path) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn migrates_a_v1_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("winflow.db");
+    v1_database(&db);
     let store = Store::open(&db).unwrap();
     let runs = store.list_runs(10).unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].job_id, None);
-    let v: i64 = Connection::open(&db)
-        .unwrap()
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(v, 2);
+    assert_eq!(user_version(&db), 2);
     store
         .enqueue_job(Path::new("x.pdf"), "1:2:3", t0())
         .unwrap();
+    let indexed: bool = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'runs_job_id')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(indexed, "runs_job_id index missing");
+}
+
+/// The UI and the agent may upgrade the same v1 database at the same moment: migration 2 runs once.
+#[test]
+fn concurrent_opens_migrate_a_v1_database_once() {
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("winflow.db");
+        v1_database(&db);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let openers: Vec<_> = (0..2)
+            .map(|_| {
+                let (db, start) = (db.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    Store::open(&db).map(|_| ())
+                })
+            })
+            .collect();
+        for opener in openers {
+            opener.join().unwrap().unwrap();
+        }
+        assert_eq!(user_version(&db), 2);
+    }
 }
 
 #[test]
