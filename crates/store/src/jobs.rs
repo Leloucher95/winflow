@@ -188,12 +188,19 @@ impl Store {
         if active {
             return Ok(Enqueued::AlreadyActive);
         }
-        let processed: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE path_key = ?1 AND fingerprint = ?2
-                            AND state IN ('done','ignored','failed','dead'))",
-            params![key, fingerprint],
-            |r| r.get(0),
-        )?;
+        // Only a job that left the file at this path processed it: a file the rule moved out and the user put
+        // back (same volume move, Recycle Bin restore: every date kept) is new again.
+        let processed = {
+            let mut stmt = tx.prepare(
+                "SELECT current_path FROM jobs WHERE path_key = ?1 AND fingerprint = ?2
+                 AND state IN ('done','ignored','failed','dead')",
+            )?;
+            let left: Vec<String> = stmt
+                .query_map(params![key, fingerprint], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            left.iter()
+                .any(|current| path_key(Path::new(current)) == key)
+        };
         if processed {
             return Ok(Enqueued::AlreadyProcessed);
         }

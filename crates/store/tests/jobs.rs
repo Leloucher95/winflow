@@ -99,6 +99,71 @@ fn enqueue_absorbs_processed_fingerprint() {
     new_id(store.enqueue_job(p, "9:2:3", t0()).unwrap());
 }
 
+/// A file the rule moved out, then put back at the same path with every date kept (Explorer move on the
+/// same volume, Recycle Bin restore): not « déjà traité ».
+#[test]
+fn file_moved_back_after_its_job_moved_it_is_a_new_job() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store
+        .record_step(
+            id,
+            "w",
+            &record("out/a.txt"),
+            &[],
+            Path::new("out/a.txt"),
+            t0(),
+        )
+        .unwrap();
+    store
+        .finish_job(
+            id,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            t0(),
+        )
+        .unwrap();
+    new_id(store.enqueue_job(Path::new("a.txt"), "f", t0()).unwrap());
+}
+
+/// The job left the file where it was (a Copy-only rule): the same fingerprint is already processed.
+#[test]
+fn file_left_in_place_by_its_job_is_already_processed() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store
+        .record_step(
+            id,
+            "w",
+            &record("a.txt"),
+            &[PathBuf::from("out/a.txt")],
+            Path::new("a.txt"),
+            t0(),
+        )
+        .unwrap();
+    store
+        .finish_job(
+            id,
+            "w",
+            JobEnd::Done(&report(RunStatus::Success, None)),
+            t0(),
+        )
+        .unwrap();
+    assert_eq!(
+        store.enqueue_job(Path::new("a.txt"), "f", t0()).unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+
+    let ignored = running(&store, "b.txt");
+    store
+        .finish_job(ignored, "w", JobEnd::Ignored, t0())
+        .unwrap();
+    assert_eq!(
+        store.enqueue_job(Path::new("b.txt"), "f", t0()).unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+}
+
 #[test]
 fn same_path_new_creation_time_is_a_new_job() {
     let dir = tempfile::tempdir().unwrap();

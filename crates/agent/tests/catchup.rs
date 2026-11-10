@@ -183,20 +183,33 @@ async fn catchup_skips_engine_outputs_and_known_fingerprints() {
             template: "{name}-output".into(),
         }],
     );
+    let copy = fx.rule(
+        "Copie",
+        vec![Condition::NameGlob {
+            pattern: "kept.txt".into(),
+        }],
+        vec![Action::Copy {
+            destination: fx.p("out"),
+        }],
+    );
     let sort = fx.rule("Tri", vec![], vec![mv(&fx.p("out"))]);
-    let rules = vec![rename, sort];
+    let rules = vec![rename, copy, sort];
     let before = Utc::now() - TimeDelta::hours(1);
 
-    // Before the stop: one file renamed in place by the engine, one moved out then put back by the user.
+    // Before the stop: one file renamed in place by the engine, one copied (left where it was), one moved out
+    // then put back by the user.
     let first = fx.dispatcher(rules.clone());
     let produce = fx.write("in/produce.txt");
     assert!(first.handle_path(produce).await.is_some());
     let output = fx.p("in/produce-output.txt");
     assert!(output.exists());
-    let known = fx.write("in/known.txt");
-    assert!(first.handle_path(known.clone()).await.is_some());
+    let kept = fx.write("in/kept.txt");
+    assert!(first.handle_path(kept.clone()).await.is_some());
+    assert!(kept.exists());
+    let moved_back = fx.write("in/known.txt");
+    assert!(first.handle_path(moved_back.clone()).await.is_some());
     // A rename keeps the size and both dates: the fingerprint of the processed file.
-    std::fs::rename(fx.p("out/known.txt"), &known).unwrap();
+    std::fs::rename(fx.p("out/known.txt"), &moved_back).unwrap();
     let fresh = fx.write("in/fresh.txt");
 
     let restarted = fx.dispatcher(rules);
@@ -208,8 +221,10 @@ async fn catchup_skips_engine_outputs_and_known_fingerprints() {
         &QueueOpts::default(),
     );
 
-    assert_eq!(result, CatchUp::Enqueued(1));
-    assert_eq!(fx.active(), vec![fresh]);
+    // The copied file keeps its fingerprint where its job left it: already processed. The file put back is
+    // not where its job left it: new again (spec §6.6.3).
+    assert_eq!(result, CatchUp::Enqueued(2));
+    assert_eq!(fx.active(), vec![fresh, moved_back]);
 }
 
 #[test]

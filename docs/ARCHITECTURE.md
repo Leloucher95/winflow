@@ -287,7 +287,7 @@ Le code reste réparti selon la règle de dépendance du §4 : `core` porte le j
 - **Empreinte** d'un fichier : taille, date de modification et **date de création** (en ms ; `-` si le système ne la fournit pas). La date de création compte parce qu'une copie par l'Explorateur conserve la date de modification : sans elle, déposer à nouveau un fichier déjà traité serait pris pour un doublon.
 - `enqueue(chemin, empreinte)`, dans une transaction :
   1. un job actif (`queued`/`running`) existe pour ce `path_key` → **absorbé** (l'index unique `jobs_one_active_per_file` le garantit aussi) ;
-  2. un job terminé existe pour ce `path_key` avec la même empreinte → **déjà traité**, absorbé ;
+  2. un job terminé existe pour ce `path_key` avec la même empreinte, et ce job a laissé le fichier à cet endroit (copie, aucune règle, échec : `path_key(current_path) = path_key`) → **déjà traité**, absorbé. Un fichier que la règle a déplacé ailleurs puis que l'utilisateur remet en place (déplacement sur le même volume, restauration depuis la Corbeille : toutes les dates sont conservées) est donc traité à nouveau ;
   3. sinon, nouveau job `queued`, `next_attempt_at` = maintenant.
 - **Rétention** : les jobs terminés depuis plus de **30 jours** sont purgés (au démarrage, puis une fois par jour). Cette durée dépasse la fenêtre de rattrapage (7 jours), ce qui suffit à l'idempotence. `runs.job_id` passe alors à `NULL` (plus de « Réessayer » sur ces exécutions).
 
