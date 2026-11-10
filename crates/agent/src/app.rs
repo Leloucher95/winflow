@@ -42,12 +42,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Agent {
-    /// Re-reads the rules from the database and rebuilds the folder watcher.
+    /// Re-reads the rules from the database and rebuilds the folder watcher. Reloads run one at a time, each
+    /// reading the rules under the lock: a `Reload` answered while the startup one runs is never undone by it.
     fn reload(&self) -> anyhow::Result<()> {
+        let mut watching = lock(&self.watching);
         let rules = lock(&self.store).list_rules()?;
         let folders = watched_folders(&rules);
         self.dispatcher.set_rules(rules);
-        let mut watching = lock(&self.watching);
         // Drop the old watcher before creating the new one.
         watching.1 = None;
         let handle = start_watching(&folders, self.events.clone())?;

@@ -29,11 +29,13 @@ impl Agent {
             .spawn()
             .expect("cannot launch winflow-agent");
         let mut agent = Agent { child };
-        agent.wait_for_pong(&socket, data_dir);
+        agent.wait_until_watching(&socket, data_dir);
         agent
     }
 
-    fn wait_for_pong(&mut self, socket: &str, data_dir: &Path) {
+    /// The agent answers `Ping` before it loads the rules: wait until it watches a folder (every test here has
+    /// a rule), so that a file written next is seen.
+    fn wait_until_watching(&mut self, socket: &str, data_dir: &Path) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -43,15 +45,14 @@ impl Agent {
             if let Ok(Some(status)) = self.child.try_wait() {
                 panic!("agent exited early ({status}); see {}", log(data_dir));
             }
-            if matches!(
-                rt.block_on(request_on(socket, &Request::Ping)),
-                Ok(Response::Pong)
-            ) {
-                return;
+            if let Ok(Response::Status(s)) = rt.block_on(request_on(socket, &Request::Status)) {
+                if !s.watched_folders.is_empty() {
+                    return;
+                }
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("agent did not answer; see {}", log(data_dir));
+        panic!("agent did not start watching; see {}", log(data_dir));
     }
 
     /// Kills the process for real and waits for it to be gone.
@@ -175,8 +176,8 @@ fn killed_agent_resumes_job_after_restart() {
 #[test]
 fn files_created_while_binary_down_are_processed() {
     let (d, inp, out) = setup();
-    // `last_alive_at` is written at startup, before the agent answers `Ping`: killed right after the pong, it
-    // still leaves the checkpoint the catch-up needs.
+    // `last_alive_at` is written at startup, before the agent answers anything: killed as soon as it answers,
+    // it still leaves the checkpoint the catch-up needs.
     let first = Agent::start(d.path());
     assert!(
         db(d.path()).last_alive().unwrap().is_some(),

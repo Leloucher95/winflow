@@ -68,6 +68,21 @@ async fn wait_for_pong(name: &str) {
     panic!("agent did not answer");
 }
 
+/// The agent answers `Ping` before it loads the rules: waits until it watches a folder, so that a file written
+/// next is seen.
+async fn wait_until_watching(name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Response::Status(s)) = request_on(name, &Request::Status).await {
+            if !s.watched_folders.is_empty() {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("agent did not start watching");
+}
+
 fn move_rule(from: PathBuf, to: PathBuf) -> Rule {
     Rule {
         id: None,
@@ -117,7 +132,7 @@ async fn status_reports_rules_and_folders() {
 
     let cfg = config(d.path());
     let (token, _agent) = spawn_agent(cfg.clone());
-    wait_for_pong(&cfg.socket_name).await;
+    wait_until_watching(&cfg.socket_name).await;
     match request_on(&cfg.socket_name, &Request::Status)
         .await
         .unwrap()
@@ -264,7 +279,7 @@ async fn graceful_shutdown_releases_waiting_jobs_without_consuming_attempt() {
     let (d, inp, out) = sorting_setup();
     let cfg = config(d.path());
     let (token, agent) = spawn_agent(cfg.clone());
-    wait_for_pong(&cfg.socket_name).await;
+    wait_until_watching(&cfg.socket_name).await;
 
     // A file that keeps growing: never stable.
     let file = inp.join("grow.bin");
@@ -334,8 +349,8 @@ async fn second_agent_during_catch_up_exits_without_touching_jobs() {
         Response::Ok
     );
 
-    // A job the first agent holds.
-    let held = inp.join("held.txt");
+    // A job the first agent holds (on a file outside the watched folder: no watcher event races the test).
+    let held = d.path().join("held.txt");
     std::fs::write(&held, "x").unwrap();
     let id = {
         let store = db(d.path());
