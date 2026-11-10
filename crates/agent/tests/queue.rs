@@ -11,7 +11,7 @@ use winflow_agent::StabilityOpts;
 use winflow_core::convert::{ConvertError, PdfConverter};
 use winflow_core::engine::StepRecord;
 use winflow_core::testing::{FakeConverter, FlakyConverter, RecordingNotifier};
-use winflow_core::{Action, MatchMode, Rule, Trigger};
+use winflow_core::{partial_path, Action, IntentPhase, MatchMode, Rule, StepIntent, Trigger};
 use winflow_store::{JobState, Store};
 
 struct Fx {
@@ -395,6 +395,55 @@ async fn kill_mid_chain_then_restart_resumes() {
     assert_eq!(fx.runs().len(), 1);
     let after = fx.store.lock().unwrap().get_job(id).unwrap().unwrap();
     assert_eq!(after, job);
+}
+
+/// Killed between the link `I → T` of a Move and `step_done`: the resumed job reconciles the started step
+/// (spec §6.6.5) and finishes without moving the file twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_job_with_pending_move_intent_finishes() {
+    let fx = Fx::new();
+    let rule = fx.rule(vec![Action::Move {
+        destination: fx.p("out"),
+    }]);
+    let d = fx.dispatcher(Arc::new(FakeConverter::default()), vec![rule.clone()]);
+    let input = fx.write("in/a.txt");
+    let target = fx.p("out").join("a.txt");
+    let id = d.enqueue_path(&input).unwrap();
+    {
+        let store = fx.store.lock().unwrap();
+        let now = Utc::now();
+        store.claim_job(id, "ancienne", now).unwrap().unwrap();
+        store.freeze_rule(id, "ancienne", &rule, now).unwrap();
+        let intent = StepIntent {
+            index: 0,
+            action: rule.actions[0].clone(),
+            input: input.clone(),
+            target: target.clone(),
+            partial: Some(partial_path(&fx.p("out"), &id.to_string(), 0)),
+            phase: IntentPhase::Planned,
+        };
+        store.record_intent(id, "ancienne", &intent, now).unwrap();
+        std::fs::hard_link(&input, &target).unwrap();
+        assert_eq!(store.requeue_orphans(Utc::now()).unwrap(), 1);
+    }
+
+    let results = d.drain().await;
+    let [JobResult::Done(report)] = results.as_slice() else {
+        panic!("{results:?}");
+    };
+    assert_eq!(report.steps.len(), 1, "{:?}", report.steps);
+    assert_eq!(report.final_path.as_deref(), Some(target.as_path()));
+    assert!(!input.exists());
+    assert!(target.exists());
+    assert!(fx.files_in("in").is_empty());
+    assert_eq!(fx.files_in("out"), vec!["a.txt".to_string()]);
+    let job = fx.store.lock().unwrap().get_job(id).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Done);
+    assert_eq!(job.step_intent, None);
+    let runs = fx.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "success");
+    assert_eq!(runs[0].steps.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
