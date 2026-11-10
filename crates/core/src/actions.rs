@@ -483,6 +483,8 @@ impl WorkFile {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        // Flushed by `copy_no_clobber`: the work file is then linked to a final name and, for a move, the
+        // source deleted; unflushed bytes could be lost by a power cut that keeps the link and the deletion.
         copy_no_clobber(src, &self.path)?;
         self.created = true;
         Ok(())
@@ -494,6 +496,7 @@ impl WorkFile {
         match fs::hard_link(&self.path, dst) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            // No links: an exclusive copy, flushed by `copy_no_clobber` before the source may be deleted.
             Err(_) => taken_is_false(copy_no_clobber(&self.path, dst)),
         }
     }
@@ -543,11 +546,15 @@ pub fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Copies without replacing `dst`, then deletes the source. A failed copy leaves no partial file.
 pub fn copy_then_remove(src: &Path, dst: &Path) -> io::Result<()> {
+    // The copy is flushed before the source is deleted (see `copy_no_clobber`).
     copy_no_clobber(src, dst)?;
     fs::remove_file(src)
 }
 
 /// Copies `src` into a file that must not exist yet (`AlreadyExists` otherwise); keeps the modification time.
+/// The copy is flushed to the disk (`sync_all`) before returning: every caller then links it to a final name
+/// or deletes a source, and after a power cut the file system may keep that link or deletion yet lose bytes
+/// that were never flushed (spec §6.2, §6.6.1). A failed copy or flush leaves no file behind.
 pub fn copy_no_clobber(src: &Path, dst: &Path) -> io::Result<()> {
     let mut from = fs::File::open(src)?;
     let mut to = fs::OpenOptions::new()
@@ -561,6 +568,11 @@ pub fn copy_no_clobber(src: &Path, dst: &Path) -> io::Result<()> {
     }
     if let Ok(modified) = from.metadata().and_then(|m| m.modified()) {
         let _ = to.set_modified(modified);
+    }
+    if let Err(e) = to.sync_all() {
+        drop(to);
+        let _ = fs::remove_file(dst);
+        return Err(e);
     }
     Ok(())
 }
