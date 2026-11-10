@@ -18,8 +18,26 @@ pub enum Reconciled {
     SourceMissing(PathBuf),
 }
 
-fn exists(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok()
+/// Only `NotFound` means absent; any other error (access denied...) goes up as an `ActionError::Io`
+/// instead of being mistaken for a missing file. Some unreachable-share codes (Windows 53, 64) are
+/// reported by std as `NotFound`: those are transient (§6.6.6), so they go up too.
+fn presence<T>(r: io::Result<T>) -> Result<bool, ActionError> {
+    match r {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let not_found = e.kind() == io::ErrorKind::NotFound;
+            let err = ActionError::from(e);
+            if not_found && !err.is_transient() {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn exists(p: &Path) -> Result<bool, ActionError> {
+    presence(fs::symlink_metadata(p))
 }
 
 fn remove_if_exists(p: &Path) -> io::Result<()> {
@@ -79,7 +97,7 @@ fn fill(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 /// Applies the §6.6.5 table to the interrupted step, including its cleanups.
 pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
     let (i, t) = (intent.input.as_path(), intent.target.as_path());
-    let (i_there, t_there) = (exists(i), exists(t));
+    let (i_there, t_there) = (exists(i)?, exists(t)?);
     match &intent.action {
         Action::Rename { .. } | Action::Move { .. } => match (i_there, t_there) {
             (true, false) => {
@@ -121,7 +139,7 @@ pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
                 && match intent.phase {
                     IntentPhase::Placed => true,
                     IntentPhase::Planned => match &intent.partial {
-                        Some(p) if exists(p) => identical(p, t)?,
+                        Some(p) if exists(p)? => identical(p, t)?,
                         _ => false,
                     },
                 };
@@ -140,5 +158,59 @@ pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
         }
         // No intent is ever journaled for Notify; if one shows up, replaying is the safe answer.
         Action::Notify { .. } => Ok(Reconciled::Redo),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_not_found_means_absent() {
+        assert!(presence(Ok(())).unwrap());
+        assert!(!presence::<()>(Err(io::ErrorKind::NotFound.into())).unwrap());
+        for e in [
+            io::Error::from_raw_os_error(53),
+            io::Error::from_raw_os_error(21),
+            io::Error::from_raw_os_error(64),
+            io::ErrorKind::PermissionDenied.into(),
+        ] {
+            let code = e.raw_os_error();
+            match presence::<()>(Err(e)) {
+                Err(ActionError::Io(f)) => assert_eq!(f.os_code, code),
+                other => panic!("expected Io, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn missing_parent_directory_is_absent() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!exists(&d.path().join("no-such-dir").join("f")).unwrap());
+    }
+
+    #[test]
+    fn metadata_error_propagates_and_deletes_nothing() {
+        // A path through a regular file is not NotFound on most platforms (NotADirectory / os error 267).
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("plain");
+        fs::write(&file, "x").unwrap();
+        let input = file.join("child");
+        let partial = d.path().join("p.partial");
+        fs::write(&partial, "x").unwrap();
+        let intent = StepIntent {
+            index: 0,
+            action: Action::Move {
+                destination: d.path().to_path_buf(),
+            },
+            input: input.clone(),
+            target: d.path().join("out"),
+            partial: Some(partial.clone()),
+            phase: IntentPhase::Planned,
+        };
+        if exists(&input).is_err() {
+            assert!(matches!(reconcile(&intent), Err(ActionError::Io(_))));
+            assert!(partial.exists() && file.exists());
+        }
     }
 }
