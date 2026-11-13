@@ -5,6 +5,8 @@ import type { AgentStatus } from "./bindings/AgentStatus";
 import type { Rule } from "./bindings/Rule";
 import type { JobRow } from "./bindings/JobRow";
 import type { RunRow } from "./bindings/RunRow";
+import type { RunNowPreview } from "./bindings/RunNowPreview";
+import type { RunNowResult } from "./bindings/RunNowResult";
 import type { Simulation } from "./bindings/Simulation";
 
 export const listRules = () => invoke<Rule[]>("list_rules");
@@ -40,3 +42,6 @@ export const converterName = () => invoke<string | null>("converter_name");
 
 /** Dry run of a (possibly unsaved) rule on one file: nothing is modified. */
 export const simulateRule = (rule: Rule, file: string) => invoke<Simulation>("simulate_rule", { rule, file });
+
+export const previewRunNow = (ruleId: number) => invoke<RunNowPreview>("preview_run_now", { ruleId });
+export const runNow = (ruleId: number, files: string[]) => invoke<RunNowResult>("run_now", { ruleId, files });

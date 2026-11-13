@@ -15,6 +15,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { actionKind } from "../../lib/kinds";
 import { RuleEditor } from "./RuleEditor";
+import { RunNowDialog } from "./RunNowDialog";
 
 type Mode = { kind: "list" } | { kind: "edit"; rule?: Rule };
 
@@ -23,6 +24,7 @@ export function RulesPage() {
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>({ kind: "list" });
   const [toDelete, setToDelete] = useState<Rule | null>(null);
+  const [toRun, setToRun] = useState<Rule | null>(null);
 
   const refresh = useCallback(() => {
     listRules()
@@ -92,6 +94,11 @@ export function RulesPage() {
                 {rule.trigger.folder} → {rule.actions.map((a) => actionKind(a).summary(a)).join(", ")}
               </div>
             </div>
+            {rule.enabled && rule.id !== null && (
+              <Button variant="outline" onClick={() => setToRun(rule)}>
+                Exécuter maintenant
+              </Button>
+            )}
             <Button variant="outline" onClick={() => setMode({ kind: "edit", rule })}>
               Modifier
             </Button>
@@ -101,6 +108,8 @@ export function RulesPage() {
           </CardContent>
         </Card>
       ))}
+
+      {toRun && <RunNowDialog rule={toRun} onClose={() => setToRun(null)} />}
 
       <AlertDialog open={toDelete !== null} onOpenChange={(open) => !open && setToDelete(null)}>
         <AlertDialogContent>

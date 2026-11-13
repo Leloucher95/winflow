@@ -373,6 +373,7 @@ Le fichier de travail `P` porte un nom déterministe (`.winflow-{job}-{étape}.p
 - **« Réessayer »** sur une exécution échouée dont le job existe encore, est `failed` ou `dead`, et dont c'est la dernière exécution. Commande Tauri `retry_job(job_id)`, dans une transaction : refusée si un job actif existe déjà pour ce fichier (« Ce fichier est déjà en file d'attente. ») ; sinon `queued`, `attempts = 0`, `next_attempt_at` = maintenant, `last_error = NULL`, `first_started_at = NULL` : le nouvel essai est daté de sa propre première prise en charge. Version de la règle :
   - aucune étape terminée ni commencée (`step_index = 0` et `step_intent = NULL`) : `rule_snapshot = NULL`, la sélection est refaite avec les règles du moment (stabilité comprise) ;
   - sinon : si la règle existe encore et que ses `step_index` premières actions sont **identiques** à celles de la version figée, la version actuelle devient la version figée (une correction de la règle s'applique aux étapes restantes) ; sinon la version figée est gardée. La chaîne reprend à `step_index`, sur `current_path`, après réconciliation.
+- **« Exécuter maintenant »** (`run_now`) : aucun IPC vers l'agent. Comme « Réessayer », la commande écrit les jobs en base ; la boucle les voit au plus tard 2 s après, ou au prochain démarrage si l'agent est arrêté.
 - Commandes Tauri : `list_jobs()` → `Vec<JobRow>` (jobs actifs) ; `list_runs` renvoie aussi `jobId` et `canRetry`. Types générés par `ts-rs`.
 
 #### 6.6.9 Paramètres
@@ -435,6 +436,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 - Tauri 2, React 18 + TypeScript + Vite, Tailwind + shadcn/ui, Vitest + Testing Library.
 - Deux onglets sans routeur : **Règles** (la liste, d'où s'ouvre l'**Éditeur**) et **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s). Quand l'interface voit un agent actif s'arrêter, elle affiche aussi une notification Windows « Winflow — agent arrêté » (une seule par arrêt ; rien si l'agent était déjà arrêté à l'ouverture).
 - **Historique** : section « En file d'attente » (jobs en attente, en cours, en nouvel essai) au-dessus des exécutions, et bouton « Réessayer » sur une exécution échouée (§6.6.8).
+- **Règles** : bouton « Exécuter maintenant » sur une règle activée. Une boîte de dialogue montre d'abord l'aperçu (commande `preview_run_now`, simulation de chaque fichier du dossier, rien n'est modifié), puis `run_now` met en file les fichiers confirmés.
 - L'éditeur est un **formulaire en trois sections** (Quand / Si / Alors), pas un graphe : la cible est non technique.
 - Sélection de dossiers via `tauri-plugin-dialog`.
 - L'agent est embarqué comme `externalBin` (sidecar) et lancé en processus **détaché** (`DETACHED_PROCESS | CREATE_NO_WINDOW`) pour survivre à la fermeture de l'UI.
@@ -473,7 +475,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 5. Connecteurs HTTP / webhooks.
 6. Système de plugins (WASM).
 7. **Annuler une exécution** : l'historique garde déjà, pour chaque étape, l'entrée et la sortie ; l'annulation remet les fichiers déplacés ou renommés à leur place (en refusant si le fichier a changé depuis). Inspiré de Mouzi et FolderFresh.
-8. **« Exécuter maintenant »** sur les fichiers déjà présents dans un dossier, précédé de la simulation (§6.5) sur l'ensemble de ces fichiers. Aujourd'hui, une règle ne touche que les fichiers qui arrivent après sa création (ou pendant un arrêt de l'agent, §6.6.7). Réutilise le parcours `scan_since` du rattrapage, sans borne de date.
+8. ✅ Fait : **« Exécuter maintenant »** sur les fichiers déjà présents dans un dossier, précédé de la simulation (§6.5) sur l'ensemble de ces fichiers. Aujourd'hui, une règle ne touche que les fichiers qui arrivent après sa création (ou pendant un arrêt de l'agent, §6.6.7). Réutilise le parcours `scan_since` du rattrapage, sans borne de date.
 9. **Exclusions par dossier** (fichier de motifs à la `.gitignore`) et **pause par dossier**, en complément de l'activation par règle.
 10. **Export / import de workflows** avec paramètres de dossiers, résumé lisible et activation manuelle (voir §15.7, phase 1).
 11. **Extensions et partage de workflows** : partage libre, puis soumission à un site, relecture et signature par l'administrateur (voir §15).
