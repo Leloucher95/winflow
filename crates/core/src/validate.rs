@@ -26,6 +26,12 @@ pub const ERR_FOLDER_NOT_ABSOLUTE: &str = "Le dossier surveillé doit être un c
 pub const ERR_NO_ACTION: &str = "Ajoutez au moins une action.";
 pub const ERR_DESTINATION_NOT_ABSOLUTE: &str = "La destination doit être un chemin absolu.";
 pub const ERR_SEVERAL_PDF_CONVERSIONS: &str = "Une seule conversion PDF par règle.";
+pub const ERR_EXTENSION_REQUIRED: &str = "Indiquez la nouvelle extension.";
+
+/// Characters that cannot appear in an extension typed for « Changer l'extension ».
+fn is_bad_extension_char(c: char) -> bool {
+    "<>:\"/\\|?* .".contains(c) || c.is_control()
+}
 
 impl Rule {
     /// Silent normalization: extensions are trimmed, lowercased and stripped of leading dots.
@@ -37,6 +43,11 @@ impl Rule {
                     .map(|e| e.trim().trim_start_matches('.').to_lowercase())
                     .filter(|e| !e.is_empty())
                     .collect();
+            }
+        }
+        for action in &mut self.actions {
+            if let Action::ChangeExtension { extension } = action {
+                *extension = extension.trim().trim_start_matches('.').to_lowercase();
             }
         }
         self
@@ -73,6 +84,17 @@ impl Rule {
             if let Action::Rename { template } = action {
                 if let Err(detail) = check_rename_template(template) {
                     errors.push(format!("Gabarit invalide : {detail}"));
+                }
+            }
+        }
+
+        for action in &self.actions {
+            if let Action::ChangeExtension { extension } = action {
+                let ext = extension.trim();
+                if ext.trim_start_matches('.').is_empty() {
+                    errors.push(ERR_EXTENSION_REQUIRED.to_string());
+                } else if ext.chars().any(is_bad_extension_char) {
+                    errors.push(format!("Extension invalide : {ext}"));
                 }
             }
         }

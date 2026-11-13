@@ -20,7 +20,7 @@ Projet personnel : l'objectif v1 est un outil que l'auteur utilise **réellement
 |---|---|
 | Déclencheur | `FileAppeared` : un fichier est créé dans un dossier, ou y est déplacé/renommé. Option récursive. |
 | Conditions | Extension, nom contient, nom correspond à un glob, taille min, taille max. Combinaison **toutes** (ET) ou **au moins une** (OU). |
-| Actions | Renommer (gabarit), Déplacer, Copier, Convertir en PDF, Notifier. Exécutées en séquence, chaque action reçoit le chemin produit par la précédente. |
+| Actions | Renommer (gabarit), Changer l'extension, Déplacer, Copier, Convertir en PDF, Notifier. Exécutées en séquence, chaque action reçoit le chemin produit par la précédente. |
 | UI | Liste des règles (activer/désactiver), éditeur Quand/Si/Alors en formulaire, aperçu du renommage, **simulation d'une règle sur un fichier réel** (§6.5), historique des exécutions, état de l'agent. |
 | Agent | Processus utilisateur en arrière-plan, lancé à l'ouverture de session. |
 | Stockage | SQLite local. |
@@ -112,6 +112,7 @@ pub enum Action {
     Move         { destination: PathBuf },
     Copy         { destination: PathBuf },
     ConvertToPdf { keep_source: bool },
+    ChangeExtension { extension: String },          // minuscules, sans point : "cbz"
     Notify       { title: String, body: String },  // gabarits autorisés
 }
 ```
@@ -133,6 +134,9 @@ Messages en français, renvoyés tels quels à l'UI :
 | gabarit Rename non vide et rendu valide | `Gabarit invalide : {détail}` |
 | au plus un `ConvertToPdf` | `Une seule conversion PDF par règle.` |
 | motif `NameGlob` valide | `Motif invalide : {pattern}` |
+| extension cible de `ChangeExtension` non vide | `Indiquez la nouvelle extension.` |
+| extension cible sans `< > : " / \ \| ? *`, espace, point ni caractère de contrôle | `Extension invalide : {valeur}` |
+| extension cible normalisée (espaces et points en tête retirés, minuscules) | (normalisation silencieuse) |
 | extensions sans point, normalisées | (normalisation silencieuse, pas d'erreur) |
 
 ### 5.3 Schéma SQLite
@@ -219,6 +223,7 @@ Concurrence : au plus **4** exécutions simultanées (sémaphore Tokio) et au pl
 | `Move` | Crée la destination si besoin. `fs::rename` ; si le volume diffère, copie puis supprime la source **après** copie réussie. | Le nouveau chemin |
 | `Copy` | Copie dans la destination (créée si besoin). | **Le chemin d'origine** (la copie est une branche latérale) |
 | `ConvertToPdf` | Convertit vers un dossier temporaire puis place `{stem}.pdf` à côté de la source. Supprime la source si `keep_source == false`. | Le PDF |
+| `ChangeExtension` | Dans le même dossier, même nom : `nom.zip` → `nom.cbz` (`unique_destination` en cas de collision). Déplacement comme `Rename`, rien n'est copié ni recompressé. Extension déjà identique (casse ignorée) : aucune opération, note « Extension inchangée ». Fichier sans extension : l'extension est ajoutée. Reprise après plantage : comme `Rename`. | Le nouveau chemin |
 | `Notify` | Toast Windows avec `title`/`body` rendus comme gabarits. | Inchangé |
 
 **Invariant absolu : Winflow n'écrase jamais un fichier existant.** Toute collision est résolue par `unique_destination` : `nom.ext`, puis `nom (1).ext`, `nom (2).ext`… Le fichier est ensuite posé par une opération qui échoue si le nom a été pris entre-temps (lien physique puis suppression, ou copie en création exclusive), et Winflow passe alors au numéro suivant. Le nom du PDF est choisi après la conversion.

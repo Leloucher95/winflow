@@ -92,6 +92,11 @@ pub enum Action {
     ConvertToPdf {
         keep_source: bool,
     },
+    /// Replaces the file's extension in place (`nom.zip` → `nom.cbz`): same folder, same name, nothing
+    /// recompressed. Lowercase, without the dot.
+    ChangeExtension {
+        extension: String,
+    },
     /// Title and body are templates.
     Notify {
         title: String,
@@ -107,6 +112,7 @@ impl Action {
             Action::Move { .. } => "move",
             Action::Copy { .. } => "copy",
             Action::ConvertToPdf { .. } => "convertToPdf",
+            Action::ChangeExtension { .. } => "changeExtension",
             Action::Notify { .. } => "notify",
         }
     }
