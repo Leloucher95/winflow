@@ -13,7 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 
 function baseName(path: string) {
-  return path.split(/[\/]/).pop() ?? path;
+  return path.split(/[\\/]/).pop() ?? path;
 }
 
 export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => void }) {
@@ -60,7 +60,7 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
     <AlertDialog open onOpenChange={(open) => !open && onClose()}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Lancer « {rule.name} » sur les fichiers présents</AlertDialogTitle>
+          <AlertDialogTitle>Exécuter « {rule.name} » maintenant</AlertDialogTitle>
         </AlertDialogHeader>
         <div className="flex flex-col gap-2 text-sm">
           {error && <p className="text-destructive">{error}</p>}
@@ -97,7 +97,7 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
           )}
         </div>
         <AlertDialogFooter>
-          <AlertDialogCancel>Fermer</AlertDialogCancel>
+          <AlertDialogCancel>{canRun ? "Annuler" : "Fermer"}</AlertDialogCancel>
           {canRun && (
             <Button disabled={busy} onClick={confirm}>
               Traiter {preview.matched.length} fichier(s)

@@ -46,6 +46,10 @@ test("aperçu puis confirmation lance runNow avec les fichiers", async () => {
   const user = userEvent.setup();
   render(<RunNowDialog rule={rule} onClose={() => {}} />);
   expect(await screen.findByText("2 fichier(s) du dossier correspondent à la règle :")).toBeInTheDocument();
+  expect(screen.getByText("Exécuter « Comics » maintenant")).toBeInTheDocument();
+  expect(screen.getByText("a.zip → C:\\Classes\\a.cbz")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Annuler" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Fermer" })).toBeNull();
   expect(screen.getByText("1 autre(s) fichier(s) ne correspondent pas aux conditions.")).toBeInTheDocument();
   expect(screen.getByText("Simulation : aucun fichier n'a été modifié.")).toBeInTheDocument();
   expect(mocked.previewRunNow).toHaveBeenCalledWith(7);
@@ -57,6 +61,14 @@ test("aperçu puis confirmation lance runNow avec les fichiers", async () => {
     ),
   ).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Fermer" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Annuler" })).toBeNull();
+});
+
+test("ligne en erreur affichée avec son message", async () => {
+  const bad = { ...sim("c.zip", ""), finalPath: null, error: "Disque plein" } as Simulation;
+  mocked.previewRunNow.mockResolvedValue({ matched: [bad], unmatched: 0 });
+  render(<RunNowDialog rule={rule} onClose={() => {}} />);
+  expect(await screen.findByText("c.zip : Disque plein")).toBeInTheDocument();
 });
 
 test("agent démarré : pas de mention de démarrage", async () => {
@@ -79,8 +91,9 @@ test("aperçu vide : message et seulement Fermer", async () => {
 });
 
 test("aperçu en erreur : message affiché sans bouton Traiter", async () => {
-  mocked.previewRunNow.mockRejectedValue("Trop de fichiers : 600 (maximum 500).");
+  const cap = "Plus de 1000 fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier.";
+  mocked.previewRunNow.mockRejectedValue(cap);
   render(<RunNowDialog rule={rule} onClose={() => {}} />);
-  expect(await screen.findByText("Trop de fichiers : 600 (maximum 500).")).toBeInTheDocument();
+  expect(await screen.findByText(cap)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /Traiter/ })).toBeNull();
 });
