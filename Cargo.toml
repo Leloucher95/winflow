@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/desktop/src-tauri"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+version = "0.1.0"
+publish = false
+license = "Apache-2.0"
+authors = ["AHOYO Juste"]
+repository = "https://github.com/Leloucher95/winflow"

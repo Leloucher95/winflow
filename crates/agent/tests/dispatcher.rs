@@ -1,0 +1,320 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use winflow_agent::dispatcher::*;
+use winflow_agent::queue::QueueOpts;
+use winflow_agent::StabilityOpts;
+use winflow_core::testing::{FakeConverter, RecordingNotifier};
+use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
+use winflow_store::Store;
+
+struct Fx {
+    dir: tempfile::TempDir,
+    store: Arc<Mutex<Store>>,
+    notifier: Arc<RecordingNotifier>,
+}
+
+impl Fx {
+    fn new() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("in")).unwrap();
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        Fx {
+            dir,
+            store: Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            notifier: Arc::new(RecordingNotifier::default()),
+        }
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn rule(&self, name: &str, conditions: Vec<Condition>, actions: Vec<Action>) -> Rule {
+        let r = Rule {
+            id: None,
+            name: name.into(),
+            enabled: true,
+            trigger: Trigger::FileAppeared {
+                folder: self.p("in"),
+                recursive: false,
+            },
+            match_mode: MatchMode::All,
+            conditions,
+            actions,
+        };
+        self.store.lock().unwrap().save_rule(&r).unwrap()
+    }
+
+    fn dispatcher(&self, rules: Vec<Rule>) -> Arc<Dispatcher> {
+        let d = Dispatcher::new(
+            self.store.clone(),
+            Some(Arc::new(FakeConverter::default())),
+            self.notifier.clone(),
+            StabilityOpts {
+                poll: Duration::from_millis(50),
+                stable_polls: 2,
+                timeout: Duration::from_secs(2),
+                max_wait: Duration::from_secs(30),
+            },
+            queue_opts(),
+        );
+        d.set_rules(rules);
+        d
+    }
+
+    fn runs(&self) -> usize {
+        self.store.lock().unwrap().list_runs(100).unwrap().len()
+    }
+
+    fn write(&self, rel: &str) -> PathBuf {
+        let p = self.p(rel);
+        std::fs::write(&p, "x").unwrap();
+        p
+    }
+}
+
+fn queue_opts() -> QueueOpts {
+    QueueOpts {
+        retry_base: Duration::from_millis(50),
+        retry_factor: 2,
+        ..QueueOpts::default()
+    }
+}
+
+fn mv(to: &Path) -> Action {
+    Action::Move {
+        destination: to.to_path_buf(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_matching_rule_wins() {
+    let fx = Fx::new();
+    let r1 = fx.rule("R1", vec![], vec![mv(&fx.p("out"))]);
+    let r2 = fx.rule(
+        "R2",
+        vec![],
+        vec![Action::Copy {
+            destination: fx.p("copy"),
+        }],
+    );
+    // Given in the wrong order on purpose: selection is by increasing id.
+    let d = fx.dispatcher(vec![r2, r1.clone()]);
+    let report = d.handle_path(fx.write("in/a.txt")).await.unwrap();
+    assert_eq!(report.rule_id, r1.id);
+    assert_eq!(fx.runs(), 1);
+    assert!(!fx.p("copy").exists());
+    assert!(fx.p("out/a.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ignores_temp_files() {
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.rule("R", vec![], vec![mv(&fx.p("out"))])]);
+    let tmp = fx.write("in/~$a.docx");
+    assert!(d.handle_path(tmp.clone()).await.is_none());
+    assert!(tmp.exists());
+    assert_eq!(fx.runs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_match_records_nothing() {
+    let fx = Fx::new();
+    let pdf_only = vec![Condition::Extension {
+        any_of: vec!["pdf".into()],
+    }];
+    let d = fx.dispatcher(vec![fx.rule("R", pdf_only, vec![mv(&fx.p("out"))])]);
+    assert!(d.handle_path(fx.write("in/a.txt")).await.is_none());
+    assert_eq!(fx.runs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disabled_rules_are_ignored() {
+    let fx = Fx::new();
+    let mut r = fx.rule("R", vec![], vec![mv(&fx.p("out"))]);
+    r.enabled = false;
+    let d = fx.dispatcher(vec![r]);
+    let file = fx.write("in/a.txt");
+    assert!(d.handle_path(file.clone()).await.is_none());
+    assert!(file.exists());
+    assert_eq!(fx.runs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_output_does_not_retrigger() {
+    let fx = Fx::new();
+    let r = fx.rule(
+        "R",
+        vec![],
+        vec![Action::Rename {
+            template: "{name}_ok".into(),
+        }],
+    );
+    let d = fx.dispatcher(vec![r]);
+    let report = d.handle_path(fx.write("in/a.txt")).await.unwrap();
+    assert_eq!(report.final_path, Some(fx.p("in/a_ok.txt")));
+    assert!(d.handle_path(fx.p("in/a_ok.txt")).await.is_none());
+    assert_eq!(fx.runs(), 1);
+    assert!(fx.p("in/a_ok.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failure_is_recorded_and_notified() {
+    let fx = Fx::new();
+    let r = fx.rule(
+        "Images",
+        vec![],
+        vec![Action::ConvertToPdf { keep_source: true }],
+    );
+    let d = fx.dispatcher(vec![r]);
+    d.handle_path(fx.write("in/a.png")).await.unwrap();
+    let runs = fx.store.lock().unwrap().list_runs(10).unwrap();
+    assert_eq!(runs[0].status, "failed");
+    assert!(runs[0].error.is_some());
+    let calls = fx.notifier.calls();
+    assert_eq!(calls[0].0, "Winflow — échec");
+    assert!(calls[0].1.starts_with("Images"), "{}", calls[0].1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vanished_file_is_dropped_silently() {
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.rule("R", vec![], vec![mv(&fx.p("out"))])]);
+    let file = fx.write("in/a.txt");
+    std::fs::remove_file(&file).unwrap();
+    assert!(d.handle_path(file).await.is_none());
+    assert_eq!(fx.runs(), 0);
+}
+
+/// Spec §6.1-6: an expired stability wait is a transient error, so the job is scheduled again instead of
+/// being recorded as a failed run.
+#[tokio::test(flavor = "multi_thread")]
+async fn still_writing_schedules_a_retry() {
+    use std::io::Write;
+    let fx = Fx::new();
+    let d = Dispatcher::new(
+        fx.store.clone(),
+        None,
+        fx.notifier.clone(),
+        StabilityOpts {
+            poll: Duration::from_millis(50),
+            stable_polls: 2,
+            timeout: Duration::from_secs(2),
+            // Still growing when the cap is reached.
+            max_wait: Duration::from_millis(300),
+        },
+        queue_opts(),
+    );
+    d.set_rules(vec![fx.rule(
+        "Gros fichiers",
+        vec![],
+        vec![mv(&fx.p("out"))],
+    )]);
+    let file = fx.write("in/big.bin");
+    let writer = {
+        let file = file.clone();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(700) {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&file)
+                    .unwrap();
+                f.write_all(&[0; 1024]).unwrap();
+                drop(f);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        })
+    };
+    assert!(d.handle_path(file.clone()).await.is_none());
+    writer.join().unwrap();
+    let jobs = fx.store.lock().unwrap().list_active_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, "queued");
+    assert_eq!(jobs[0].attempts, 1);
+    assert_eq!(
+        jobs[0].last_error.as_deref(),
+        Some("Le fichier est resté en cours d'écriture")
+    );
+    assert_eq!(fx.runs(), 0);
+    assert!(fx.notifier.calls().is_empty());
+    assert!(file.exists());
+}
+
+/// A second event for a file that already has an active job is absorbed by the queue (spec §6.6.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_event_is_absorbed_by_the_queue() {
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.rule("R", vec![], vec![mv(&fx.p("out"))])]);
+    let file = fx.write("in/a.txt");
+    let (first, second) = tokio::join!(d.handle_path(file.clone()), d.handle_path(file.clone()));
+    assert_eq!(
+        [first.is_some(), second.is_some()],
+        [true, false],
+        "exactly one event runs"
+    );
+    assert_eq!(fx.runs(), 1);
+    assert!(fx.p("out/a.txt").exists());
+}
+
+/// A converter that takes a while, like Word.
+struct SlowConverter;
+impl winflow_core::convert::PdfConverter for SlowConverter {
+    fn name(&self) -> &'static str {
+        "Slow"
+    }
+    fn convert(
+        &self,
+        input: &Path,
+        out_dir: &Path,
+    ) -> Result<PathBuf, winflow_core::convert::ConvertError> {
+        std::thread::sleep(Duration::from_millis(800));
+        let mut name = input.file_stem().unwrap().to_os_string();
+        name.push(".pdf");
+        let out = out_dir.join(name);
+        std::fs::write(&out, "%PDF").unwrap();
+        Ok(out)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_output_is_ignored_while_the_run_is_still_going() {
+    let fx = Fx::new();
+    let r = fx.rule(
+        "Scans",
+        vec![Condition::Extension {
+            any_of: vec!["docx".into()],
+        }],
+        vec![
+            Action::Rename {
+                template: "{name}_ok".into(),
+            },
+            Action::ConvertToPdf { keep_source: true },
+        ],
+    );
+    let d = Dispatcher::new(
+        fx.store.clone(),
+        Some(Arc::new(SlowConverter)),
+        fx.notifier.clone(),
+        StabilityOpts {
+            poll: Duration::from_millis(50),
+            stable_polls: 2,
+            timeout: Duration::from_secs(2),
+            max_wait: Duration::from_secs(30),
+        },
+        queue_opts(),
+    );
+    d.set_rules(vec![r]);
+    let first = {
+        let d = d.clone();
+        let path = fx.write("in/a.docx");
+        tokio::spawn(async move { d.handle_path(path).await })
+    };
+    // The watcher reports the renamed file while the slow conversion is still running.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(d.handle_path(fx.p("in/a_ok.docx")).await.is_none());
+    assert!(first.await.unwrap().is_some());
+    assert!(!fx.p("in/a_ok_ok.docx").exists());
+    assert_eq!(fx.runs(), 1);
+}

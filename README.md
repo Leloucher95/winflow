@@ -3,7 +3,7 @@
 **L'automatisation de fichiers pour Windows, en local.**
 *Quand* un fichier apparaît dans un dossier, *si* il remplit vos conditions, *alors* Winflow le renomme, le déplace, le copie, le convertit en PDF et vous prévient. En arrière-plan, sans cloud et sans compte.
 
-> **Statut :** conception terminée, implémentation de la v1 à venir. Projet personnel, utilisé au quotidien par son auteur avant tout.
+> **Statut :** v1 implémentée (moteur, agent, interface, simulation, installateur NSIS) ; recette Windows en cours ([docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)). Projet personnel, utilisé au quotidien par son auteur avant tout.
 
 ## Exemple
 
@@ -62,12 +62,33 @@ Rust (Tokio, notify, rusqlite, interprocess, ts-rs) · Tauri 2 · React 18 + Typ
 - WebView2 (déjà présent sur Windows 11)
 - Optionnel : Microsoft Word ou LibreOffice, pour l'action « Convertir en PDF »
 
-## Démarrer l'implémentation
+## Développement
 
-1. Ouvrir une session Claude Code à la racine du dépôt.
-2. Coller le contenu de [docs/PROMPT.md](docs/PROMPT.md).
-3. Valider le résumé et les risques proposés, puis laisser l'agent dérouler les tâches.
+```powershell
+cd apps/desktop
+pnpm install
+pnpm tauri dev          # compile l'agent (debug), le copie en sidecar, lance l'interface
+```
+
+| Commande | Effet |
+|---|---|
+| `cargo test --workspace` | Tous les tests Rust (exige le sidecar : `scripts/build-agent.ps1 -Configuration debug` une fois) |
+| `cargo test --workspace --exclude winflow-desktop` | Tests Rust sans l'application Tauri (ce que lance la CI Linux) |
+| `cargo test -p winflow-platform -- --ignored` | Conversions réelles avec Word et/ou LibreOffice installés |
+| `pnpm vitest run` (dans `apps/desktop`) | Tests de l'interface |
+| `pnpm tauri build` (dans `apps/desktop`) | Installateur NSIS dans `target/release/bundle/nsis/` |
+
+Données isolées pour le développement : définir `WINFLOW_DATA_DIR` vers un dossier temporaire avant de lancer l'agent ou l'interface. Une version de développement n'active jamais le démarrage automatique de l'agent.
+
+Les types TypeScript de `apps/desktop/src/bindings/` sont générés par `ts-rs` lors de `cargo test` : ne jamais les modifier à la main.
+
+## Limites connues (v1)
+
+- Lecteurs réseau : la surveillance de fichiers y est peu fiable.
+- Conversion Word : si elle dépasse 120 s, `WINWORD.EXE` peut rester ouvert.
+- Exécutables non signés : SmartScreen ou Defender peuvent avertir.
+- Une nouvelle règle ne traite que les fichiers qui arrivent après sa création.
 
 ## Licence
 
-À définir.
+[Apache-2.0](LICENSE) © 2026 AHOYO Juste. Le nom « Winflow » et le badge « Vérifié » des extensions relues ne sont pas couverts par la licence (section 6, voir [NOTICE](NOTICE)).
