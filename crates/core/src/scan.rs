@@ -1,7 +1,29 @@
 //! Lists the files present in a folder, for previewing and running a rule on existing files.
 
 use crate::paths::is_ignored;
+use crate::simulate::Simulation;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use ts_rs::TS;
+
+/// Files of a folder that a rule would handle, shown before « Exécuter maintenant ».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunNowPreview {
+    pub matched: Vec<Simulation>,
+    /// Files present in the folder that the rule does not match.
+    pub unmatched: u32,
+}
+
+/// Outcome of « Exécuter maintenant ».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunNowResult {
+    pub enqueued: u32,
+    pub skipped: u32,
+}
 
 /// Why a folder could not be listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
