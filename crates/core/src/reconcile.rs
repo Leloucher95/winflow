@@ -99,28 +99,30 @@ pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
     let (i, t) = (intent.input.as_path(), intent.target.as_path());
     let (i_there, t_there) = (exists(i)?, exists(t)?);
     match &intent.action {
-        Action::Rename { .. } | Action::Move { .. } => match (i_there, t_there) {
-            (true, false) => {
-                remove_partial(intent)?;
-                Ok(Reconciled::Redo)
-            }
-            (false, true) => {
-                remove_partial(intent)?;
-                Ok(done(t, t))
-            }
-            (true, true) => {
-                let same = identical(i, t)?;
-                remove_partial(intent)?;
-                if same {
-                    remove_if_exists(i)?;
-                    Ok(done(t, t))
-                } else {
+        Action::Rename { .. } | Action::Move { .. } | Action::ChangeExtension { .. } => {
+            match (i_there, t_there) {
+                (true, false) => {
+                    remove_partial(intent)?;
                     Ok(Reconciled::Redo)
                 }
+                (false, true) => {
+                    remove_partial(intent)?;
+                    Ok(done(t, t))
+                }
+                (true, true) => {
+                    let same = identical(i, t)?;
+                    remove_partial(intent)?;
+                    if same {
+                        remove_if_exists(i)?;
+                        Ok(done(t, t))
+                    } else {
+                        Ok(Reconciled::Redo)
+                    }
+                }
+                // P is kept: it may be the only copy.
+                (false, false) => Ok(Reconciled::SourceMissing(i.to_path_buf())),
             }
-            // P is kept: it may be the only copy.
-            (false, false) => Ok(Reconciled::SourceMissing(i.to_path_buf())),
-        },
+        }
         Action::Copy { .. } => {
             if !i_there {
                 return Ok(Reconciled::SourceMissing(i.to_path_buf()));

@@ -139,3 +139,62 @@ fn validate_rejects_bad_template() {
         "{errors:?}"
     );
 }
+
+fn with_ext(e: &str) -> Rule {
+    Rule {
+        actions: vec![Action::ChangeExtension {
+            extension: e.into(),
+        }],
+        ..sample_rule()
+    }
+}
+
+#[test]
+fn normalized_cleans_target_extension() {
+    assert_eq!(
+        with_ext(" .CBZ ").normalized().actions,
+        vec![Action::ChangeExtension {
+            extension: "cbz".into()
+        }]
+    );
+}
+
+#[test]
+fn validate_rejects_empty_extension() {
+    let errors = with_ext(" . ").normalized().validate().unwrap_err();
+    assert!(
+        errors.contains(&"Indiquez la nouvelle extension.".to_string()),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn validate_rejects_bad_extension() {
+    let errors = with_ext("c/z").validate().unwrap_err();
+    assert!(
+        errors.contains(&"Extension invalide : c/z".to_string()),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn change_extension_kind_and_json() {
+    let a = Action::ChangeExtension {
+        extension: "cbz".into(),
+    };
+    assert_eq!(a.kind(), "changeExtension");
+    assert_eq!(
+        serde_json::to_string(&a).unwrap(),
+        r#"{"type":"changeExtension","extension":"cbz"}"#
+    );
+}
+
+#[test]
+fn normalized_strips_space_after_leading_dot() {
+    assert_eq!(
+        with_ext(". cbz").normalized().actions,
+        vec![Action::ChangeExtension {
+            extension: "cbz".into()
+        }]
+    );
+}

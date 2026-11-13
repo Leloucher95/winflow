@@ -217,3 +217,25 @@ fn convert_of_a_pdf_is_noted_as_already_pdf() {
     assert_eq!(sim.steps[0].note.as_deref(), Some("Déjà au format PDF"));
     assert_eq!(sim.final_path, Some(d.path().join("out").join("scan.pdf")));
 }
+
+#[test]
+fn simulation_of_change_extension_matches_run() {
+    let (d, scan) = setup();
+    let r = rule(
+        vec![],
+        vec![Action::ChangeExtension {
+            extension: "cbz".into(),
+        }],
+    );
+    let sim = simulate_rule(&r, &scan, now());
+    let notifier = RecordingNotifier::default();
+    let converter = FakeConverter::default();
+    let ctx = ActionContext {
+        now: now(),
+        converter: Some(&converter),
+        notifier: &notifier,
+    };
+    let report = run_rule(&r, &scan, &ctx);
+    assert_eq!(sim.final_path, Some(d.path().join("scan.cbz")));
+    assert_eq!(sim.final_path, report.final_path);
+}

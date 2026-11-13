@@ -19,6 +19,13 @@ export function validateRule(rule: Rule): string[] {
     (a) => (a.type === "move" || a.type === "copy") && !isAbsoluteWindowsPath(a.destination),
   );
   if (relativeDestination) errors.push("La destination doit être un chemin absolu.");
+  for (const a of rule.actions) {
+    if (a.type !== "changeExtension") continue;
+    // Same normalization as the store: leading spaces and dots dropped, so « .cbz » and « . cbz » are accepted.
+    const ext = a.extension.replace(/^[\s.]+/, "").trimEnd();
+    if (ext === "") errors.push("Indiquez la nouvelle extension.");
+    else if (/[<>:"/\\|?* .\p{Cc}]/u.test(ext)) errors.push(`Extension invalide : ${ext}`);
+  }
   if (rule.actions.filter((a) => a.type === "convertToPdf").length > 1) {
     errors.push("Une seule conversion PDF par règle.");
   }

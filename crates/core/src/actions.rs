@@ -136,6 +136,7 @@ pub const NOTE_UNCHANGED_NAME: &str = "Nom inchangé";
 pub const NOTE_CONVERSION_NOT_RUN: &str = "Conversion non exécutée en simulation";
 pub const NOTE_SOURCE_DELETED: &str = "L'original serait supprimé";
 pub const NOTE_ALREADY_PDF: &str = "Déjà au format PDF";
+pub const NOTE_UNCHANGED_EXTENSION: &str = "Extension inchangée";
 
 /// Pure planning: never writes, and does not require `current` to exist (a later step of a simulated chain
 /// receives a path that does not exist yet). `modified` is the original file's modification time.
@@ -202,6 +203,22 @@ pub fn plan_action(
                 format!("{NOTE_CONVERSION_NOT_RUN} · {NOTE_SOURCE_DELETED}")
             };
             step(target.clone(), target, Some(note))
+        }
+        Action::ChangeExtension { extension } => {
+            let same = parts
+                .ext
+                .as_deref()
+                .is_some_and(|e| e.to_lowercase() == extension.to_lowercase());
+            if same {
+                step(
+                    current.to_path_buf(),
+                    current.to_path_buf(),
+                    Some(NOTE_UNCHANGED_EXTENSION.into()),
+                )
+            } else {
+                let target = unique_destination(parts.dir, &parts.stem, Some(extension));
+                step(target.clone(), target, None)
+            }
         }
         Action::Notify { title, body } => {
             let note = format!("{} — {}", render(title, &tctx)?, render(body, &tctx)?);
@@ -299,6 +316,24 @@ pub fn apply_step(
                 parts.dir,
                 &stem,
                 parts.ext.as_deref(),
+                env,
+                &intent,
+            )?;
+            Ok(placed(dst, false))
+        }
+        Action::ChangeExtension { extension } => {
+            if plan.target == current {
+                return Ok(StepOutcome {
+                    output: plan.next,
+                    produced: vec![],
+                });
+            }
+            let intent = intent_in(parts.dir);
+            let dst = place_moving(
+                current,
+                parts.dir,
+                &parts.stem,
+                Some(extension),
                 env,
                 &intent,
             )?;

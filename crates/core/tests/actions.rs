@@ -853,3 +853,55 @@ fn io_failure_keeps_kind_and_os_code() {
     }
     assert!(err.to_string().starts_with("Erreur de fichier : "));
 }
+
+fn change_ext(e: &str) -> Action {
+    Action::ChangeExtension {
+        extension: e.into(),
+    }
+}
+
+#[test]
+fn change_extension_renames_in_place() {
+    let f = Fixture::new();
+    let out = f.apply(change_ext("cbz"), &f.path("scan.pdf")).unwrap();
+    assert_eq!(out.output, f.path("scan.cbz"));
+    assert!(!f.path("scan.pdf").exists());
+    assert_eq!(fs::read_to_string(f.path("scan.cbz")).unwrap(), "x");
+    assert_eq!(out.produced, vec![out.output.clone()]);
+}
+
+#[test]
+fn change_extension_never_overwrites() {
+    let f = Fixture::new();
+    fs::write(f.path("scan.cbz"), "old").unwrap();
+    let out = f.apply(change_ext("cbz"), &f.path("scan.pdf")).unwrap();
+    assert_eq!(out.output, f.path("scan (1).cbz"));
+    assert_eq!(fs::read_to_string(f.path("scan.cbz")).unwrap(), "old");
+}
+
+#[test]
+fn change_extension_same_ext_is_noop() {
+    let f = Fixture::new();
+    fs::write(f.path("a.CBZ"), "z").unwrap();
+    let out = f.apply(change_ext("cbz"), &f.path("a.CBZ")).unwrap();
+    assert_eq!(out.output, f.path("a.CBZ"));
+    assert!(out.produced.is_empty());
+}
+
+#[test]
+fn change_extension_adds_missing_ext() {
+    let f = Fixture::new();
+    fs::write(f.path("Makefile"), "m").unwrap();
+    let out = f.apply(change_ext("cbz"), &f.path("Makefile")).unwrap();
+    assert_eq!(out.output, f.path("Makefile.cbz"));
+    assert!(!f.path("Makefile").exists());
+}
+
+#[test]
+fn change_extension_same_non_ascii_ext_is_noop() {
+    let f = Fixture::new();
+    fs::write(f.path("livre.ÉPUB"), "e").unwrap();
+    let out = f.apply(change_ext("épub"), &f.path("livre.ÉPUB")).unwrap();
+    assert_eq!(out.output, f.path("livre.ÉPUB"));
+    assert!(out.produced.is_empty());
+}

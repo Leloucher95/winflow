@@ -97,3 +97,10 @@ test("les erreurs renvoyées par l'enregistrement s'affichent", async () => {
   await user.click(screen.getByRole("button", { name: "Enregistrer" }));
   expect(await screen.findByText("Gabarit invalide : jeton inconnu « x »")).toBeInTheDocument();
 });
+
+test("ajouter « Changer l'extension » affiche le champ Nouvelle extension", async () => {
+  const user = userEvent.setup();
+  render(<RuleEditor onDone={() => {}} onCancel={() => {}} />);
+  await user.selectOptions(screen.getByLabelText("Ajouter une action"), "Changer l'extension");
+  expect(screen.getByLabelText("Nouvelle extension")).toHaveValue("cbz");
+});

@@ -292,3 +292,19 @@ fn identical_compares_blocks() {
     assert!(!identical(&a, &f.p("d")).unwrap());
     assert!(identical(&a, &f.p("missing")).is_err());
 }
+
+#[test]
+fn reconcile_change_extension_like_rename() {
+    let fx = Fx::new();
+    fx.write("out.txt", "body");
+    let intent = fx.intent(
+        Action::ChangeExtension {
+            extension: "cbz".into(),
+        },
+        IntentPhase::Planned,
+    );
+    assert_eq!(
+        reconcile(&intent).unwrap(),
+        done(&fx.p("out.txt"), &fx.p("out.txt"))
+    );
+}
