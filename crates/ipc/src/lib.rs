@@ -1,7 +1,7 @@
 //! UI ⇄ agent protocol over a local socket (named pipe on Windows), spec §9.
 //! One JSON request line, one JSON response line, then the connection closes.
 
-use interprocess::local_socket::tokio::{prelude::*, Stream};
+use interprocess::local_socket::tokio::{prelude::*, Listener, Stream};
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -110,6 +110,15 @@ async fn exchange(name: &str, req: &Request) -> Result<Response, IpcError> {
     serde_json::from_str(answer.trim()).map_err(|e| IpcError::Protocol(e.to_string()))
 }
 
+/// A socket bound with [`listen_on`], not answering yet.
+pub struct Server(Listener);
+
+/// Binds `name` at once, so that the caller knows it holds the socket before it goes on; [`serve`] answers.
+pub fn listen_on(name: &str) -> Result<Server, IpcError> {
+    let ns = name.to_ns_name::<GenericNamespaced>()?;
+    Ok(Server(ListenerOptions::new().name(ns).create_tokio()?))
+}
+
 /// Serves requests on `name` until `shutdown` is cancelled. Each connection is handled in its own task.
 pub async fn serve_on<F, Fut>(
     name: &str,
@@ -120,8 +129,20 @@ where
     F: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send,
 {
-    let ns = name.to_ns_name::<GenericNamespaced>()?;
-    let listener = ListenerOptions::new().name(ns).create_tokio()?;
+    serve(listen_on(name)?, handler, shutdown).await
+}
+
+/// Serves requests on a bound socket until `shutdown` is cancelled. Each connection is handled in its own task.
+pub async fn serve<F, Fut>(
+    server: Server,
+    handler: F,
+    shutdown: CancellationToken,
+) -> Result<(), IpcError>
+where
+    F: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send,
+{
+    let listener = server.0;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),

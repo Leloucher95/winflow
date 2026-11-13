@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winflow_agent::dispatcher::Dispatcher;
 use winflow_agent::watcher::start_watching;
-use winflow_agent::StabilityOpts;
+use winflow_agent::{QueueOpts, StabilityOpts};
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
 use winflow_core::{Action, MatchMode, Rule, Trigger};
 use winflow_store::Store;
@@ -49,6 +49,7 @@ fn setup() -> (tempfile::TempDir, Arc<Dispatcher>) {
             timeout: Duration::from_secs(2),
             max_wait: Duration::from_secs(30),
         },
+        QueueOpts::default(),
     );
     d.set_rules(vec![rule]);
     (dir, d)

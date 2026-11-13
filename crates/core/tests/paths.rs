@@ -15,6 +15,29 @@ fn sanitize_replaces_forbidden_and_reserved() {
 }
 
 #[test]
+fn fingerprint_changes_with_size_and_mtime() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("a.txt");
+    std::fs::write(&f, b"abc").unwrap();
+    let before = fingerprint(&std::fs::metadata(&f).unwrap());
+    assert!(before.starts_with("3:"), "{before}");
+    assert_eq!(before.split(':').count(), 3);
+    std::fs::write(&f, b"abcd").unwrap();
+    let after = fingerprint(&std::fs::metadata(&f).unwrap());
+    assert!(after.starts_with("4:"), "{after}");
+    assert_ne!(before, after);
+}
+
+#[cfg(windows)]
+#[test]
+fn path_key_is_case_insensitive_on_windows() {
+    assert_eq!(
+        path_key(std::path::Path::new(r"C:\A\B.TXT")),
+        path_key(std::path::Path::new(r"c:\a\b.txt"))
+    );
+}
+
+#[test]
 fn unique_destination_appends_counter() {
     let d = tempfile::tempdir().unwrap();
     assert_eq!(

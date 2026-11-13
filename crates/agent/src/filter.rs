@@ -64,9 +64,5 @@ impl RecentWrites {
 
 /// Paths are case-insensitive on Windows.
 fn key(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
-    } else {
-        path.to_path_buf()
-    }
+    PathBuf::from(winflow_core::paths::path_key(path))
 }

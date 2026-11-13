@@ -159,9 +159,38 @@ CREATE TABLE runs (
   finished_at TEXT    NOT NULL
 );
 CREATE INDEX runs_started_at ON runs(started_at DESC);
+
+-- Migration 2 : file de tâches durable (§6.6)
+CREATE TABLE jobs (
+  id               INTEGER PRIMARY KEY,
+  source_path      TEXT    NOT NULL,   -- chemin d'arrivée du fichier
+  path_key         TEXT    NOT NULL,   -- source_path normalisé (minuscules sous Windows)
+  fingerprint      TEXT    NOT NULL,   -- "{taille}:{mtime_ms}:{création_ms ou -}"
+  state            TEXT    NOT NULL CHECK (state IN ('queued','running','done','ignored','failed','dead')),
+  attempts         INTEGER NOT NULL DEFAULT 0,   -- prises en charge (§6.6.4)
+  next_attempt_at  TEXT    NOT NULL,   -- RFC 3339 UTC
+  owner            TEXT,               -- instance d'agent qui tient le job (state = running)
+  rule_id          INTEGER REFERENCES rules(id) ON DELETE SET NULL,
+  rule_snapshot    TEXT,               -- JSON Rule figée au début de la 1re étape
+  current_path     TEXT    NOT NULL,   -- où est le fichier après la dernière étape terminée
+  step_index       INTEGER NOT NULL DEFAULT 0,   -- prochaine étape à exécuter
+  step_intent      TEXT,               -- JSON StepIntent de l'étape commencée, NULL sinon (§6.6.5)
+  steps            TEXT    NOT NULL DEFAULT '[]', -- JSON Vec<StepRecord> des étapes terminées
+  produced         TEXT    NOT NULL DEFAULT '[]', -- JSON Vec<chemin> créés par le moteur
+  last_error       TEXT,
+  first_started_at TEXT,
+  created_at       TEXT    NOT NULL,
+  updated_at       TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX jobs_one_active_per_file ON jobs(path_key) WHERE state IN ('queued','running');
+CREATE INDEX jobs_due ON jobs(state, next_attempt_at);
+CREATE INDEX jobs_by_fingerprint ON jobs(path_key, fingerprint);
+CREATE TABLE agent_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- last_alive_at
+ALTER TABLE runs ADD COLUMN job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL;
+CREATE INDEX runs_job_id ON runs(job_id);
 ```
 
-PRAGMA à l'ouverture : `journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`. Migrations versionnées par `PRAGMA user_version`. L'historique est élagué aux **1000** dernières exécutions.
+PRAGMA à l'ouverture : `journal_mode=WAL`, `synchronous=FULL` (une transaction validée survit à une coupure de courant), `busy_timeout=5000`, `foreign_keys=ON`. Migrations versionnées par `PRAGMA user_version` : chacune est appliquée dans une transaction `BEGIN IMMEDIATE` qui relit `user_version`, si bien que l'interface et l'agent qui ouvrent en même temps une ancienne base ne l'appliquent jamais deux fois. L'historique est élagué aux **1000** dernières exécutions ; les jobs terminés sont purgés après **30 jours** (§6.6.3).
 
 Emplacement : `%APPDATA%\Winflow\` (`dirs::data_dir()/Winflow`), surchargeable par la variable d'environnement `WINFLOW_DATA_DIR` (tests, dev).
 
@@ -171,14 +200,16 @@ Emplacement : `%APPDATA%\Winflow\` (`dirs::data_dir()/Winflow`), surchargeable p
 
 1. **Watcher** (`notify` + `notify-debouncer-full`, fenêtre 500 ms) : émet un chemin pour toute création ou renommage-vers d'un **fichier** dans un dossier surveillé.
 2. **Filtre** : ignore les fichiers temporaires et système (`~$*`, `.~lock.*#`, `*.tmp`, `*.crdownload`, `*.part`, `*.partial`, `desktop.ini`, `Thumbs.db`).
-3. **Anti-boucle** : ignore tout chemin que le moteur lui-même a produit dans les **10 dernières secondes** (`RecentWrites`). Chaque chemin est enregistré **avant** d'être créé, et vérifié à nouveau après l'attente de stabilité : un renommage suivi d'une action lente ne redéclenche pas la règle.
-4. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms**, qu'aucun autre programme ne tienne le fichier **en écriture** (Windows : ouverture qui ne partage que la lecture ; un lecteur, comme une visionneuse PDF, ne bloque pas) et qu'aucun fichier `<nom>.part` voisin n'existe (téléchargement Firefox). Le délai de **60 s** ne court que **sans progression** : un fichier qui grossit (copie lente de plusieurs Go) est attendu jusqu'à un plafond de **30 min**. Si le fichier disparaît pendant l'attente : abandon silencieux. Si le délai ou le plafond expire : échec enregistré (§6.1-7), attribué à la première règle active (id croissant) dont le déclencheur couvre le chemin, car un `run` exige un nom de règle ; si aucune règle ne couvre le chemin, abandon silencieux.
-5. **Sélection** : parcourt les règles actives **par id croissant**. La **première** règle dont le déclencheur couvre le chemin et dont les conditions sont vraies est exécutée. Les suivantes sont ignorées (« la première règle gagne »).
-6. **Exécution** : actions en séquence, dans `spawn_blocking`. Arrêt à la première erreur (statut `failed`). Les fichiers produits sont ajoutés à `RecentWrites`.
-7. **Historique** : un `run` est enregistré pour chaque règle exécutée (`success` ou `failed`). Rien n'est enregistré quand aucune règle ne correspond.
-8. **Échec** : notification Windows `Winflow — échec` / `{rule_name} : {erreur}`.
+3. **Anti-boucle** : ignore tout chemin que le moteur lui-même a produit dans les **10 dernières secondes** (`RecentWrites`, en mémoire). Chaque chemin est enregistré **avant** d'être créé, et vérifié à nouveau après l'attente de stabilité puis une fois la place d'exécution obtenue, juste avant la sélection : un renommage suivi d'une action lente ne redéclenche pas la règle. Un chemin qu'aucune règle active ne couvre est ignoré ici aussi.
+4. **Mise en file** : le chemin devient un **job** enregistré en base (§6.6.3) avant toute autre chose. Dès cet instant, un arrêt brutal de l'agent ou de Windows ne le perd plus. Un événement pour un fichier qui a déjà un job actif, ou dont l'empreinte a déjà été traitée, est absorbé.
+5. **Prise en charge** : un worker réclame le job (`queued` → `running`, §6.6.4).
+6. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms**, qu'aucun autre programme ne tienne le fichier **en écriture** (Windows : ouverture qui ne partage que la lecture ; un lecteur, comme une visionneuse PDF, ne bloque pas) et qu'aucun fichier `<nom>.part` voisin n'existe (téléchargement Firefox). Le délai de **60 s** ne court que **sans progression** : un fichier qui grossit (copie lente de plusieurs Go) est attendu jusqu'à un plafond de **30 min**. Si le fichier disparaît pendant l'attente : job `ignored`, sans historique. Si le délai ou le plafond expire : **nouvel essai programmé** (erreur passagère, §6.6.6). L'attente de stabilité n'occupe pas de place d'exécution.
+7. **Sélection** : au moment de l'exécution, avec les règles **du moment**, parcourt les règles actives **par id croissant**. La **première** règle dont le déclencheur couvre le chemin et dont les conditions sont vraies est exécutée. Les suivantes sont ignorées (« la première règle gagne »). Aucune règle ne correspond : job `ignored`, rien dans l'historique. La règle choisie est **figée** dans le job (`rule_snapshot`) : une reprise termine la chaîne commencée, même si la règle a été modifiée entre-temps.
+8. **Exécution durable** : actions en séquence, dans `spawn_blocking`, chacune encadrée par le journal d'étapes (§6.6.5). Arrêt à la première erreur. Les fichiers produits sont ajoutés à `RecentWrites` et au job.
+9. **Issue** : succès → job `done` ; erreur passagère → nouvel essai avec délai croissant, puis `dead` après **5** tentatives ; autre erreur → `failed` (§6.6.6). À l'issue finale (`done`, `failed`, `dead`), un `run` est enregistré dans la même transaction que le changement d'état du job. Un essai intermédiaire n'est pas un `run`.
+10. **Échec** : à l'issue finale seulement, notification Windows `Winflow — échec` / `{rule_name} : {erreur}` (suffixe « (abandonné après 5 tentatives) » pour `dead`).
 
-Concurrence : au plus **4** exécutions simultanées (sémaphore Tokio).
+Concurrence : au plus **4** exécutions simultanées (sémaphore Tokio) et au plus **16** jobs pris en charge à la fois (attente de stabilité comprise).
 
 ### 6.2 Actions
 
@@ -191,6 +222,8 @@ Concurrence : au plus **4** exécutions simultanées (sémaphore Tokio).
 | `Notify` | Toast Windows avec `title`/`body` rendus comme gabarits. | Inchangé |
 
 **Invariant absolu : Winflow n'écrase jamais un fichier existant.** Toute collision est résolue par `unique_destination` : `nom.ext`, puis `nom (1).ext`, `nom (2).ext`… Le fichier est ensuite posé par une opération qui échoue si le nom a été pris entre-temps (lien physique puis suppression, ou copie en création exclusive), et Winflow passe alors au numéro suivant. Le nom du PDF est choisi après la conversion.
+
+**Aucun fichier tronqué sous un vrai nom.** Toute écriture qui copie des octets (`Copy`, `Move` vers un autre volume, pose du PDF, renommage sur un volume sans liens physiques) écrit d'abord un fichier de travail `.winflow-{job}-{étape}.partial` dans le dossier cible (ignoré par le filtre, §6.1-2), le vide sur le disque (`sync_all`, comme toute copie d'octets avant la suppression d'une source), puis le pose sous le nom final par lien physique, et supprime le fichier de travail. Une erreur supprime le fichier de travail. Limite assumée : sur un volume sans liens physiques (FAT32, exFAT, certains partages), la pose finale est une copie en création exclusive ; un arrêt brutal pendant cette copie peut laisser un fichier tronqué sous le nom final (jamais à la place d'un fichier existant, et la source est conservée).
 
 ### 6.3 Gabarits
 
@@ -224,6 +257,135 @@ Avant d'activer une règle, l'utilisateur peut la **simuler** sur un fichier de 
 
 Limites assumées : le déclencheur est ignoré (le fichier d'essai peut être n'importe où) ; les collisions entre deux étapes d'une même chaîne sont approximatives, puisque le disque n'est pas modifié entre les étapes ; la présence d'un convertisseur PDF n'est pas vérifiée (l'éditeur l'indique déjà, §7).
 
+### 6.6 File de tâches durable
+
+#### 6.6.1 Garanties
+
+- **Aucun fichier accepté n'est perdu** si l'agent est tué, plante, ou si Windows redémarre : le job est en base avant tout traitement, et repris au démarrage suivant.
+- **Les fichiers arrivés pendant l'arrêt de l'agent sont traités** au démarrage, si l'arrêt a duré **7 jours** au plus (§6.6.7).
+- **Une chaîne interrompue reprend où elle s'était arrêtée** : une étape terminée n'est jamais refaite ; une étape interrompue est soit constatée terminée, soit refaite.
+- **Au moins une fois, jamais de perte** : dans le doute, Winflow refait une étape et accepte un doublon (`nom (1).ext`) ; il ne supprime **jamais** une source sur une supposition. Les invariants du §6.2 et du §11 tiennent en toute circonstance. Une notification (`Notify`) peut être rejouée après une reprise.
+- Hypothèse : **un seul agent à la fois** (§8, `Ping`). Il n'y a donc ni bail ni battement par job : au démarrage, tout job resté `running` est orphelin.
+
+Le code reste réparti selon la règle de dépendance du §4 : `core` porte le journal d'étapes et la réconciliation (sans appel OS, testables partout), `store` la table `jobs`, `agent` les workers, la reprise et le rattrapage.
+
+#### 6.6.2 États d'un job
+
+```
+             ┌──────────── erreur passagère, tentatives < 5 ───────────┐
+             ▼                                                         │
+ (événement) queued ──prise en charge──▶ running ──┬─▶ done     (succès, run « success »)
+             ▲                              │      ├─▶ ignored  (aucune règle / fichier disparu, pas de run)
+             │                              │      ├─▶ failed   (erreur non passagère, run « failed »)
+             └── démarrage : running orphelin┘      └─▶ dead     (5 tentatives épuisées, run « failed »)
+ « Réessayer » (UI) : failed | dead ──▶ queued
+```
+
+`done`, `ignored`, `failed`, `dead` sont terminaux. Dans l'interface, un job `running` sans règle figée s'affiche « Attente de fin d'écriture », avec règle figée « En cours (étape k/n) ».
+
+#### 6.6.3 Mise en file et idempotence
+
+- **Empreinte** d'un fichier : taille, date de modification et **date de création** (en ms ; `-` si le système ne la fournit pas). La date de création compte parce qu'une copie par l'Explorateur conserve la date de modification : sans elle, déposer à nouveau un fichier déjà traité serait pris pour un doublon.
+- `enqueue(chemin, empreinte)`, dans une transaction :
+  1. un job actif (`queued`/`running`) existe pour ce `path_key` → **absorbé** (l'index unique `jobs_one_active_per_file` le garantit aussi) ;
+  2. un job terminé existe pour ce `path_key` avec la même empreinte, et ce job a laissé le fichier à cet endroit → **déjà traité**, absorbé. Le job a laissé le fichier en place si aucune de ses étapes terminées (`steps`) dont l'entrée est ce fichier (même `path_key`) ne l'a emporté : un renommage, un déplacement, ou une conversion PDF dont l'action figée (`rule_snapshot.actions[i]`) a `keep_source = false`. Une étape qui finit sur sa propre entrée (renommage vers le même nom, conversion d'un fichier déjà en PDF) ne l'a pas emporté. Sont donc absorbés : une copie, une conversion qui garde l'original (l'option par défaut ; le job continue sur le PDF, mais l'original reste avec la même empreinte), un job `ignored` ou un échec sans étape terminée. Un fichier que la règle a déplacé ailleurs puis que l'utilisateur remet en place (déplacement sur le même volume, restauration depuis la Corbeille : toutes les dates sont conservées) est en revanche traité à nouveau ;
+  3. sinon, nouveau job `queued`, `next_attempt_at` = maintenant.
+- **Rétention** : les jobs terminés depuis plus de **30 jours** sont purgés (au démarrage, puis une fois par jour). Cette durée dépasse la fenêtre de rattrapage (7 jours), ce qui suffit à l'idempotence. `runs.job_id` passe alors à `NULL` (plus de « Réessayer » sur ces exécutions).
+
+#### 6.6.4 Prise en charge, démarrage, arrêt
+
+- **Workers** : une boucle relit la file toutes les **2 s**, et immédiatement après chaque mise en file. Elle réclame les jobs `queued` dont `next_attempt_at` est échu, par `next_attempt_at` puis `id` croissants, tant que moins de **16** jobs sont pris en charge : `state = running`, `owner` = identifiant de l'instance (`{pid}-{démarrage}`), `attempts = attempts + 1`. Toute écriture ultérieure sur le job vérifie `owner`.
+- **La tentative est comptée à la prise en charge**, pas à l'échec : un fichier qui fait planter ou tuer l'agent à chaque fois atteint `dead` au lieu de tourner en boucle. Une panique dans le moteur (`spawn_blocking` en erreur) est une erreur passagère.
+- Un job pris en charge : si aucune règle n'est figée, attente de stabilité (§6.1-6), contrôle anti-boucle, place d'exécution (sémaphore de 4), nouveau contrôle anti-boucle, sélection (§6.1-7), puis chaîne. Si une règle est figée (reprise), pas d'attente de stabilité : réconciliation de l'étape commencée (§6.6.5), puis suite de la chaîne.
+- **Démarrage**, dans cet ordre : instance unique (`Ping`) ; ouverture de la base ; lecture de l'ancien `last_alive_at` ; premier battement s'il n'y en a pas encore (premier démarrage) ; écoute IPC (`Ping`, `Status`, `Reload`) ; jobs `running` → `queued` (sans toucher à `attempts`, `next_attempt_at` = maintenant) ; purge (§6.6.3) ; watcher ; rattrapage (§6.6.7) ; workers ; battement périodique. L'agent répond à `Ping` **avant** de toucher aux jobs : un second agent lancé pendant un long rattrapage (l'interface en démarre un quand `Ping` reste sans réponse) se termine aussitôt au lieu de remettre en file les jobs vivants du premier. Le watcher démarre **avant** le rattrapage pour ne laisser aucun trou ; les doublons sont absorbés par §6.6.3. Le rattrapage s'interrompt à l'arrêt : il ne met plus rien en file. Un `Reload` reçu pendant le démarrage est pris en compte (les rechargements s'exécutent un à la fois, chacun relisant les règles). L'agent répond à `Ping` avant d'avoir chargé ses règles : sur un tout premier démarrage, un fichier déposé dans ces quelques millisecondes n'est pas vu ; aux démarrages suivants, le rattrapage le couvre.
+- **Battement** : `agent_state.last_alive_at` (RFC 3339 UTC) est écrit toutes les **30 s** et à l'arrêt propre, mais n'avance qu'une fois le rattrapage terminé (y compris « arrêt trop long » ou « pas de rattrapage »). Un rattrapage interrompu (arrêt brutal ou volontaire) laisse l'ancienne valeur : le démarrage suivant reprend le rattrapage depuis le même point, les fichiers déjà mis en file étant absorbés (§6.6.3).
+- **Arrêt propre** (Ctrl-C, « Quitter l'agent », fin de session), dans cet ordre : plus aucune prise en charge (le rattrapage s'interrompt, le watcher s'arrête) ; les jobs encore en attente de stabilité ou d'une place d'exécution reviennent en `queued` avec `attempts - 1` (un arrêt volontaire ne consomme pas de tentative) ; les chaînes en cours sont **attendues**, **150 s** au plus (les 120 s du convertisseur, §7, plus une marge), pendant que l'agent répond encore à `Ping` et `Status` : un second agent lancé pendant cette attente reçoit `Pong` et se termine aussitôt ; puis l'écoute IPC s'arrête ; enfin le dernier battement est écrit, sauf si le rattrapage a été interrompu. Ce battement porte l'heure à laquelle le watcher s'est arrêté : le rattrapage suivant couvre les fichiers arrivés pendant l'attente. Attendre la chaîne évite qu'une pose finale par copie (volume sans liens physiques, §6.2) soit coupée et laisse un fichier tronqué sous son vrai nom. Au-delà de 150 s (journalisé), la chaîne est tuée au milieu de son étape, réconciliée et reprise au démarrage suivant (§6.6.5) ; une fois `run` terminé, le processus ne laisse plus que **1 s** aux tâches restantes (filet de sécurité).
+- **L'interface ne parle pas aux workers** : « Réessayer » écrit en base, la boucle le voit au plus tard 2 s après, ou au prochain démarrage si l'agent est arrêté. Aucune commande IPC n'est ajoutée.
+
+#### 6.6.5 Exécution durable d'une chaîne
+
+Le moteur (`core`) exécute la chaîne à partir de `step_index` sur `current_path`, en appelant un **journal** (trait `Journal`, implémenté par l'agent sur le store) :
+
+| Moment | Appel | Ce qui est validé en base |
+|---|---|---|
+| avant de créer la cible d'une étape (à chaque nom candidat, §6.2) | `intent(StepIntent)` | `step_intent` = `{index, action (complète), input, target, partial, phase: planned}` |
+| `ConvertToPdf` : PDF posé, avant de supprimer l'original | `placed(StepIntent)` | `step_intent.phase = placed` |
+| étape terminée | `step_done(record, produced, next)` | **une transaction** : `steps` += record, `produced` += fichiers, `current_path = next`, `step_index += 1`, `step_intent = NULL` |
+
+Une écriture du journal qui échoue arrête la chaîne (erreur passagère) : Winflow ne touche jamais au disque sans que l'intention correspondante soit validée.
+
+**Réconciliation** (`reconcile`, avant toute étape dont `step_intent` n'est pas `NULL` : après un arrêt brutal, avant un nouvel essai, avant un « Réessayer »). On constate le disque ; `I` = entrée de l'étape, `T` = cible prévue, `P` = fichier de travail ; « identiques » = même taille et même contenu octet par octet.
+
+| Action | Constat | Décision |
+|---|---|---|
+| `Rename`, `Move` | `I` présent, `T` absent | supprimer `P` s'il existe ; **refaire** l'étape |
+| | `I` absent, `T` présent | supprimer `P` ; étape **terminée**, sortie `T` |
+| | `I` et `T` présents, identiques | supprimer `I` (le lien ou la copie vers `T` était fait) et `P` ; étape terminée |
+| | `I` et `T` présents, différents | `T` appartient à quelqu'un d'autre : supprimer `P` ; refaire (nouveau nom) |
+| | `I` et `T` absents | échec `Le fichier n'existe plus` ; `P` est **conservé** (ce peut être la seule copie) |
+| `Copy` | `T` présent et identique à `I` | supprimer `P` ; étape terminée, sortie `I` |
+| | sinon, `I` présent | supprimer `P` ; refaire |
+| `ConvertToPdf` | phase `placed`, `T` présent | supprimer `P` ; supprimer `I` si `keep_source == false` et s'il existe ; étape terminée, sortie `T` |
+| | phase `placed`, `T` absent | pas de PDF en place : l'original n'est jamais supprimé sur cette supposition. `I` présent : supprimer `P` ; refaire la conversion. `I` absent : échec `Le fichier n'existe plus` |
+| | phase `planned`, `P` et `T` présents et identiques | le PDF était posé : comme `placed` avec `T` présent |
+| | phase `planned`, autre cas, `I` présent | supprimer `P` ; refaire la conversion |
+| tout | `I` absent sans autre cas applicable | échec `Le fichier n'existe plus` |
+
+`Notify` n'a pas d'intention : interrompue, elle est rejouée. Un `ConvertToPdf` sur un `.pdf` (sans effet, §7) non plus.
+
+Le fichier de travail `P` porte un nom déterministe (`.winflow-{job}-{étape}.partial` dans le dossier de `T`), connu avant d'être créé et enregistré dans l'intention. Hors file (tests, simulation), le jeton est unique par processus.
+
+#### 6.6.6 Erreurs et nouveaux essais
+
+`ActionError::Io` conserve le type d'erreur (`io::ErrorKind`) et le code OS, au lieu d'une chaîne seule. `ActionError::is_transient()` décide :
+
+| Passagère (nouvel essai) | Définitive (`failed` immédiat) |
+|---|---|
+| fichier utilisé ou verrouillé (Windows 32, 33), accès refusé | gabarit invalide |
+| lecteur ou partage indisponible (Windows 21, 53, 64) | extension non convertible |
+| disque plein | aucun convertisseur |
+| délai de conversion dépassé, échec du convertisseur | fichier disparu (`Le fichier n'existe plus`, lecture impossible) |
+| stabilité expirée (« Le fichier est resté en cours d'écriture ») | aucun nom libre après 1000 essais |
+| panique du moteur, écriture du journal impossible | |
+
+- Après une erreur passagère à la tentative `n` (`n < 5`) : `queued`, `next_attempt_at = maintenant + 30 s × 4^(n−1)` (30 s, 2 min, 8 min, 32 min), `last_error` = message, `owner = NULL`. L'intention en cours est **conservée** pour la réconciliation (ex. `Move` dont le lien vers `T` est fait mais dont la suppression de `I` a échoué parce que `I` est verrouillé).
+- À la 5ᵉ tentative en échec : `dead`, `run` « failed » avec l'erreur suivie de « (abandonné après 5 tentatives) ».
+- Le délai est en base : il survit aux redémarrages.
+
+#### 6.6.7 Rattrapage au démarrage
+
+- Écart = maintenant − ancien `last_alive_at`. Pas d'ancien `last_alive_at` (premier démarrage, base v1 migrée) : pas de rattrapage. `last_alive_at` dans le futur (horloge revenue en arrière) : ramené à maintenant, pas de rattrapage.
+- Candidats : fichiers des dossiers surveillés (récursivement si une règle l'est, comme le watcher, §6.1-1), après filtre (§6.1-2), couverts par une règle active, dont `max(création, modification) > last_alive_at − 60 s`, qui ne sont pas un fichier **produit par le moteur** (`produced` ou `current_path` d'un job encore conservé, ou `target` et `partial` de son `step_intent` : après un arrêt brutal entre le lien vers `T` et `step_done`, `T` porte les dates de `I`). La marge de 60 s couvre l'intervalle du battement ; les doublons qu'elle crée sont absorbés par l'empreinte (§6.6.3).
+- **Écart ≤ 7 jours** : chaque candidat est mis en file. Si au moins un l'a été : notification `Winflow — rattrapage` / `{N} fichier(s) arrivé(s) pendant l'arrêt de l'agent en cours de traitement.`
+- **Écart > 7 jours** : rien n'est mis en file. S'il y a des candidats : notification `Winflow — rattrapage` / `{N} fichier(s) arrivé(s) pendant un arrêt de plus de 7 jours : non traité(s).` Ils ne seront pas proposés à nouveau (« Exécuter maintenant », §13.8, s'en chargera).
+- Le parcours est une fonction réutilisable (`scan_since(dossiers, depuis)`) : « Exécuter maintenant » (§13.8) l'appellera sans borne de date.
+
+#### 6.6.8 Historique et interface
+
+- Un `run` par **issue finale** d'un job, avec `runs.job_id`. `steps` contient toutes les étapes terminées, quel que soit l'essai, plus l'étape en échec. `started_at` = première prise en charge (`first_started_at`).
+- **Historique**, en haut : section « En file d'attente » (jobs `queued` et `running`, du plus ancien au plus récent) : nom du fichier, règle (figée, sinon « — »), et un état : « En attente », « Attente de fin d'écriture », « En cours (étape k/n) », ou « Nouvel essai à HH:MM (n/5) » suivi de la dernière erreur. Section masquée quand la file est vide.
+- **« Réessayer »** sur une exécution échouée dont le job existe encore, est `failed` ou `dead`, et dont c'est la dernière exécution. Commande Tauri `retry_job(job_id)`, dans une transaction : refusée si un job actif existe déjà pour ce fichier (« Ce fichier est déjà en file d'attente. ») ; sinon `queued`, `attempts = 0`, `next_attempt_at` = maintenant, `last_error = NULL`, `first_started_at = NULL` : le nouvel essai est daté de sa propre première prise en charge. Version de la règle :
+  - aucune étape terminée ni commencée (`step_index = 0` et `step_intent = NULL`) : `rule_snapshot = NULL`, la sélection est refaite avec les règles du moment (stabilité comprise) ;
+  - sinon : si la règle existe encore et que ses `step_index` premières actions sont **identiques** à celles de la version figée, la version actuelle devient la version figée (une correction de la règle s'applique aux étapes restantes) ; sinon la version figée est gardée. La chaîne reprend à `step_index`, sur `current_path`, après réconciliation.
+- Commandes Tauri : `list_jobs()` → `Vec<JobRow>` (jobs actifs) ; `list_runs` renvoie aussi `jobId` et `canRetry`. Types générés par `ts-rs`.
+
+#### 6.6.9 Paramètres
+
+Réglables dans `QueueOpts` (les tests les raccourcissent) :
+
+| Paramètre | Valeur |
+|---|---|
+| relecture de la file | 2 s |
+| jobs pris en charge simultanément | 16 |
+| exécutions simultanées | 4 |
+| tentatives max | 5 |
+| délai de nouvel essai | 30 s × 4^(n−1) |
+| battement `last_alive_at` | 30 s |
+| marge de rattrapage | 60 s |
+| écart max de rattrapage | 7 jours |
+| rétention des jobs terminés | 30 jours |
+| attente des chaînes en cours à l'arrêt propre | 150 s |
+
 ## 7. Conversion PDF
 
 Trait dans `core` : `PdfConverter::convert(&self, input: &Path, out_dir: &Path) -> Result<PathBuf, ConvertError>`.
@@ -239,10 +401,12 @@ Extensions acceptées : `doc docx odt rtf`. Un fichier déjà en `.pdf` est lais
 - **Processus utilisateur, pas service Windows.** Un service tourne en session 0 : pas de toasts, pas d'accès aux lecteurs réseau mappés de l'utilisateur, COM Word inutilisable. C'est une décision ferme.
 - Démarrage automatique : valeur `Winflow Agent` dans `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, activable depuis l'UI (activée par défaut au premier lancement).
 - Instance unique : au démarrage, l'agent envoie `Ping` ; s'il reçoit `Pong`, il se termine (code 0).
+- La variable d'environnement `WINFLOW_SOCKET` surcharge le nom du socket IPC (tests, dev), comme `WINFLOW_DATA_DIR` (§5) et `WINFLOW_CONVERTER` (§7) : un agent de test ne rencontre pas l'agent réel de la machine.
 - Pas de fenêtre console : `#![windows_subsystem = "windows"]`.
 - Journaux : `tracing` + `tracing-appender`, rotation quotidienne, `%APPDATA%\Winflow\logs\agent.log`.
-- Arrêt propre sur Ctrl-C / fin de session.
-- **Icône dans la zone de notification** (portée par l'agent, puisqu'il tourne même interface fermée) : info-bulle « Winflow — agent actif », menu « Ouvrir Winflow » (lance `winflow-desktop.exe` situé à côté de l'agent ; double-clic idem) et « Quitter l'agent ». Pas de « pause » en v1 : tant que les fichiers arrivés pendant une pause ne sont pas rattrapés (file de tâches durable), une pause ferait perdre des fichiers sans le dire.
+- Arrêt propre sur Ctrl-C / fin de session (§6.6.4).
+- **File de tâches durable** (§6.6) : reprise des jobs interrompus et rattrapage des fichiers arrivés pendant l'arrêt, au démarrage ; battement `last_alive_at` toutes les 30 s.
+- **Icône dans la zone de notification** (portée par l'agent, puisqu'il tourne même interface fermée) : info-bulle « Winflow — agent actif », menu « Ouvrir Winflow » (lance `winflow-desktop.exe` situé à côté de l'agent ; double-clic idem) et « Quitter l'agent ». Pas de « pause » en v1. Le rattrapage (§6.6.7) la rendrait possible plus tard : les fichiers arrivés pendant la pause seraient traités à la reprise.
 - Journal : chaque fichier vu par l'agent laisse une ligne expliquant ce qui en a été fait (ignoré et pourquoi, ou exécution et son statut).
 
 ## 9. IPC
@@ -264,6 +428,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 
 - Tauri 2, React 18 + TypeScript + Vite, Tailwind + shadcn/ui, Vitest + Testing Library.
 - Deux onglets sans routeur : **Règles** (la liste, d'où s'ouvre l'**Éditeur**) et **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s). Quand l'interface voit un agent actif s'arrêter, elle affiche aussi une notification Windows « Winflow — agent arrêté » (une seule par arrêt ; rien si l'agent était déjà arrêté à l'ouverture).
+- **Historique** : section « En file d'attente » (jobs en attente, en cours, en nouvel essai) au-dessus des exécutions, et bouton « Réessayer » sur une exécution échouée (§6.6.8).
 - L'éditeur est un **formulaire en trois sections** (Quand / Si / Alors), pas un graphe : la cible est non technique.
 - Sélection de dossiers via `tauri-plugin-dialog`.
 - L'agent est embarqué comme `externalBin` (sidecar) et lancé en processus **détaché** (`DETACHED_PROCESS | CREATE_NO_WINDOW`) pour survivre à la fermeture de l'UI.
@@ -289,6 +454,8 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 | Déplacement vers un autre lecteur (`ERROR_NOT_SAME_DEVICE`) | Repli copie + suppression |
 | Caractères interdits et noms réservés | `sanitize_file_stem` (§6.4) |
 | Lecteurs réseau : `ReadDirectoryChangesW` peu fiable | Documenté comme limite v1 |
+| Agent tué, plantage, redémarrage de Windows pendant un traitement | File de tâches durable : reprise et rattrapage (§6.6) |
+| Fichier verrouillé par un autre programme (Word, antivirus, synchronisation) | Erreur passagère : nouvel essai avec délai croissant (§6.6.6) |
 | Binaire non signé qui manipule des fichiers → SmartScreen/Defender | Documenté ; signature de code hors v1 |
 
 ## 13. Roadmap après v1
@@ -300,7 +467,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 5. Connecteurs HTTP / webhooks.
 6. Système de plugins (WASM).
 7. **Annuler une exécution** : l'historique garde déjà, pour chaque étape, l'entrée et la sortie ; l'annulation remet les fichiers déplacés ou renommés à leur place (en refusant si le fichier a changé depuis). Inspiré de Mouzi et FolderFresh.
-8. **« Exécuter maintenant »** sur les fichiers déjà présents dans un dossier, précédé de la simulation (§6.5) sur l'ensemble de ces fichiers. Aujourd'hui, une règle ne touche que les fichiers qui arrivent après sa création.
+8. **« Exécuter maintenant »** sur les fichiers déjà présents dans un dossier, précédé de la simulation (§6.5) sur l'ensemble de ces fichiers. Aujourd'hui, une règle ne touche que les fichiers qui arrivent après sa création (ou pendant un arrêt de l'agent, §6.6.7). Réutilise le parcours `scan_since` du rattrapage, sans borne de date.
 9. **Exclusions par dossier** (fichier de motifs à la `.gitignore`) et **pause par dossier**, en complément de l'activation par règle.
 10. **Export / import de workflows** avec paramètres de dossiers, résumé lisible et activation manuelle (voir §15.7, phase 1).
 11. **Extensions et partage de workflows** : partage libre, puis soumission à un site, relecture et signature par l'administrateur (voir §15).

@@ -1,8 +1,10 @@
-import { Fragment, useState } from "react";
-import { listRuns } from "../../api";
+import { Fragment, useRef, useState } from "react";
+import { listJobs, listRuns, retryJob } from "../../api";
+import type { JobRow } from "../../bindings/JobRow";
 import type { RunRow } from "../../bindings/RunRow";
 import { stepLabel } from "../../lib/kinds";
 import { usePolling } from "../../lib/usePolling";
+import { QueueSection } from "./QueueSection";
 
 const POLL_MS = 2000;
 const LIMIT = 200;
@@ -19,74 +21,116 @@ function formatDate(iso: string): string {
 export function HistoryPage() {
   const [runs, setRuns] = useState<RunRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [jobs, setJobs] = useState<JobRow[]>([]);
   const [open, setOpen] = useState<number | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
 
-  usePolling(async () => {
+  const refresh = async () => {
     try {
-      setRuns(await listRuns(LIMIT));
+      const [nextRuns, nextJobs] = await Promise.all([listRuns(LIMIT), listJobs()]);
+      setRuns(nextRuns);
+      setJobs(nextJobs);
       setError(null);
     } catch (e) {
       setError(String(e));
     }
-  }, POLL_MS);
+  };
+
+  usePolling(refresh, POLL_MS);
+
+  const retrying = useRef<number | null>(null);
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+
+  const retry = async (jobId: number) => {
+    if (retrying.current !== null) return;
+    retrying.current = jobId;
+    setRetryingId(jobId);
+    try {
+      await retryJob(jobId);
+      setRetryError(null);
+    } catch (e) {
+      setRetryError(String(e));
+    }
+    await refresh();
+    retrying.current = null;
+    setRetryingId(null);
+  };
 
   if (error) return <p className="text-sm text-destructive">{error}</p>;
   if (runs === null) return null;
-  if (runs.length === 0) return <p className="text-muted-foreground">Aucune exécution pour l'instant.</p>;
+  if (runs.length === 0 && jobs.length === 0) {
+    return <p className="text-muted-foreground">Aucune exécution pour l'instant.</p>;
+  }
 
   return (
-    <table className="w-full text-left text-sm">
-      <thead className="text-muted-foreground">
-        <tr>
-          <th className="py-2">Date</th>
-          <th>Règle</th>
-          <th>Fichier</th>
-          <th>Résultat</th>
-        </tr>
-      </thead>
-      <tbody>
-        {runs.map((run) => (
-          <Fragment key={run.id}>
-            <tr className="border-t">
-              <td className="py-2">{formatDate(run.startedAt)}</td>
-              <td>{run.ruleName}</td>
-              <td>
-                <button
-                  type="button"
-                  className="underline-offset-2 hover:underline"
-                  aria-expanded={open === run.id}
-                  onClick={() => setOpen(open === run.id ? null : run.id)}
-                >
-                  {fileName(run.sourcePath)}
-                </button>
-              </td>
-              <td>
-                {run.status === "success" ? (
-                  <span className="rounded bg-emerald-100 px-2 py-0.5 text-emerald-800">Réussi</span>
-                ) : (
-                  <span className="rounded bg-red-100 px-2 py-0.5 text-red-800">Échec</span>
-                )}
-              </td>
+    <>
+      <QueueSection jobs={jobs} />
+      {retryError && <p className="mb-2 text-sm text-destructive">{retryError}</p>}
+      {runs.length > 0 && (
+        <table className="w-full text-left text-sm">
+          <thead className="text-muted-foreground">
+            <tr>
+              <th className="py-2">Date</th>
+              <th>Règle</th>
+              <th>Fichier</th>
+              <th>Résultat</th>
             </tr>
-            {open === run.id && (
-              <tr>
-                <td colSpan={4} className="pb-3 pl-4">
-                  <ol className="list-decimal pl-5">
-                    {run.steps.map((step, i) => (
-                      <li key={i}>
-                        {stepLabel(step.action)} :{" "}
-                        {step.error ? <span className="text-destructive">{step.error}</span> : step.output}
-                      </li>
-                    ))}
-                  </ol>
-                  {run.error && run.steps.length === 0 && <p className="text-destructive">{run.error}</p>}
-                  {run.finalPath && <p className="text-muted-foreground">Fichier final : {run.finalPath}</p>}
-                </td>
-              </tr>
-            )}
-          </Fragment>
-        ))}
-      </tbody>
-    </table>
+          </thead>
+          <tbody>
+            {runs.map((run) => (
+              <Fragment key={run.id}>
+                <tr className="border-t">
+                  <td className="py-2">{formatDate(run.startedAt)}</td>
+                  <td>{run.ruleName}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="underline-offset-2 hover:underline"
+                      aria-expanded={open === run.id}
+                      onClick={() => setOpen(open === run.id ? null : run.id)}
+                    >
+                      {fileName(run.sourcePath)}
+                    </button>
+                  </td>
+                  <td>
+                    {run.status === "success" ? (
+                      <span className="rounded bg-emerald-100 px-2 py-0.5 text-emerald-800">Réussi</span>
+                    ) : (
+                      <span className="rounded bg-red-100 px-2 py-0.5 text-red-800">Échec</span>
+                    )}
+                    {run.canRetry && run.jobId !== null && (
+                      <button
+                        type="button"
+                        disabled={retryingId !== null}
+                        className="ml-2 rounded border px-2 py-0.5 hover:bg-muted disabled:opacity-50"
+                        onClick={() => void retry(run.jobId as number)}
+                      >
+                        Réessayer
+                      </button>
+                    )}
+                  </td>
+                </tr>
+                {open === run.id && (
+                  <tr>
+                    <td colSpan={4} className="pb-3 pl-4">
+                      <ol className="list-decimal pl-5">
+                        {run.steps.map((step, i) => (
+                          <li key={i}>
+                            {stepLabel(step.action)} :{" "}
+                            {step.error ? <span className="text-destructive">{step.error}</span> : step.output}
+                          </li>
+                        ))}
+                      </ol>
+                      {run.error && run.steps.length === 0 && <p className="text-destructive">{run.error}</p>}
+                      {run.finalPath && <p className="text-muted-foreground">Fichier final : {run.finalPath}</p>}
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </>
   );
 }

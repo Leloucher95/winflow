@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AgentStatus } from "./bindings/AgentStatus";
 import type { Rule } from "./bindings/Rule";
+import type { JobRow } from "./bindings/JobRow";
 import type { RunRow } from "./bindings/RunRow";
 import type { Simulation } from "./bindings/Simulation";
 
@@ -16,6 +17,10 @@ export const setRuleEnabled = (id: number, enabled: boolean) =>
   invoke<void>("set_rule_enabled", { id, enabled });
 
 export const listRuns = (limit: number) => invoke<RunRow[]>("list_runs", { limit });
+
+export const listJobs = () => invoke<JobRow[]>("list_jobs");
+
+export const retryJob = (jobId: number) => invoke<void>("retry_job", { jobId });
 
 export const agentStatus = () => invoke<AgentStatus | null>("agent_status");
 
