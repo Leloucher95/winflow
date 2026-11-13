@@ -515,9 +515,10 @@ impl Dispatcher {
     /// The job goes `dead` without running again, so a file that kills the agent cannot loop forever.
     fn abandon(&self, job: &Job) -> Result<JobResult, Lost> {
         let rule = job.rule_snapshot.clone().or_else(|| {
-            self.rules()
-                .into_iter()
-                .find(|r| trigger_covers(&r.trigger, &job.current_path))
+            self.rules().into_iter().find(|r| match job.pinned_rule_id {
+                Some(pinned) => r.id == Some(pinned),
+                None => trigger_covers(&r.trigger, &job.current_path),
+            })
         });
         let Some(rule) = rule else {
             tracing::info!(
@@ -545,9 +546,20 @@ impl Dispatcher {
                 return self.ignore(job).map(Selection::Over);
             }
         };
-        let selected = self.rules().into_iter().find(|r| {
-            trigger_covers(&r.trigger, path) && matches(r.match_mode, &r.conditions, &facts)
-        });
+        let selected = if let Some(pinned) = job.pinned_rule_id {
+            // « Exécuter maintenant » : only the requested rule is a candidate, conditions rechecked.
+            let Some(rule) = self.rules().into_iter().find(|r| r.id == Some(pinned)) else {
+                tracing::info!(%file, "ignoré : la règle demandée est désactivée ou supprimée");
+                return self.ignore(job).map(Selection::Over);
+            };
+            (trigger_covers(&rule.trigger, path)
+                && matches(rule.match_mode, &rule.conditions, &facts))
+            .then_some(rule)
+        } else {
+            self.rules().into_iter().find(|r| {
+                trigger_covers(&r.trigger, path) && matches(r.match_mode, &r.conditions, &facts)
+            })
+        };
         let Some(rule) = selected else {
             tracing::info!(%file, "ignoré : aucune règle dont les conditions correspondent");
             return self.ignore(job).map(Selection::Over);

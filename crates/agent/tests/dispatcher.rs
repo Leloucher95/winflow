@@ -318,3 +318,65 @@ async fn renamed_output_is_ignored_while_the_run_is_still_going() {
     assert!(!fx.p("in/a_ok_ok.docx").exists());
     assert_eq!(fx.runs(), 1);
 }
+
+fn pin(fx: &Fx, path: &Path, rule: &Rule) {
+    let meta = std::fs::metadata(path).unwrap();
+    fx.store
+        .lock()
+        .unwrap()
+        .enqueue_pinned_job(
+            path,
+            &winflow_core::paths::fingerprint(&meta),
+            rule.id.unwrap(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_job_runs_its_rule_not_the_first_match() {
+    let fx = Fx::new();
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let b = fx.rule("B", vec![], vec![mv(&fx.p("y"))]);
+    let d = fx.dispatcher(vec![a, b.clone()]);
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &b);
+    let results = d.drain().await;
+    assert_eq!(results.len(), 1);
+    assert!(matches!(&results[0], JobResult::Done(r) if r.rule_id == b.id));
+    assert!(fx.p("y/a.txt").exists());
+    assert!(!fx.p("x").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_job_ignored_when_rule_disabled() {
+    let fx = Fx::new();
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let b = fx.rule("B", vec![], vec![mv(&fx.p("y"))]);
+    // B is not among the active rules.
+    let d = fx.dispatcher(vec![a]);
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &b);
+    let results = d.drain().await;
+    assert!(matches!(results.as_slice(), [JobResult::Ignored]));
+    assert!(file.exists());
+    assert!(!fx.p("x").exists());
+    assert!(!fx.p("y").exists());
+    assert_eq!(fx.runs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_job_rechecks_conditions() {
+    let fx = Fx::new();
+    let zip_only = vec![Condition::Extension {
+        any_of: vec!["zip".into()],
+    }];
+    let b = fx.rule("B", zip_only, vec![mv(&fx.p("y"))]);
+    let d = fx.dispatcher(vec![b.clone()]);
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &b);
+    let results = d.drain().await;
+    assert!(matches!(results.as_slice(), [JobResult::Ignored]));
+    assert!(file.exists());
+    assert_eq!(fx.runs(), 0);
+}
