@@ -4,23 +4,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub use winflow_core::paths::is_ignored;
+
 /// Files the engine produced are ignored for this long.
 pub const RECENT_WRITES_TTL: Duration = Duration::from_secs(10);
-
-const IGNORED_SUFFIXES: &[&str] = &[".tmp", ".crdownload", ".part", ".partial"];
-const IGNORED_NAMES: &[&str] = &["desktop.ini", "thumbs.db"];
-
-/// Office lock files, partial downloads and Explorer metadata are never processed.
-pub fn is_ignored(path: &Path) -> bool {
-    let Some(name) = path.file_name() else {
-        return true;
-    };
-    let name = name.to_string_lossy().to_lowercase();
-    name.starts_with("~$")
-        || (name.starts_with(".~lock.") && name.ends_with('#'))
-        || IGNORED_SUFFIXES.iter().any(|s| name.ends_with(s))
-        || IGNORED_NAMES.contains(&name.as_str())
-}
 
 /// Paths written by the engine itself, so that a rule renaming inside its own folder does not retrigger.
 #[derive(Debug)]

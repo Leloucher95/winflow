@@ -10,6 +10,7 @@ pub mod model;
 pub mod notifier;
 pub mod paths;
 pub mod reconcile;
+pub mod scan;
 pub mod simulate;
 pub mod template;
 pub mod testing;
