@@ -368,15 +368,50 @@ async fn pinned_job_ignored_when_rule_disabled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pinned_job_rechecks_conditions() {
     let fx = Fx::new();
+    // A comes first and would match: an unpinned selection would run it.
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
     let zip_only = vec![Condition::Extension {
         any_of: vec!["zip".into()],
     }];
     let b = fx.rule("B", zip_only, vec![mv(&fx.p("y"))]);
-    let d = fx.dispatcher(vec![b.clone()]);
+    let d = fx.dispatcher(vec![a, b.clone()]);
     let file = fx.write("in/a.txt");
     pin(&fx, &file, &b);
     let results = d.drain().await;
     assert!(matches!(results.as_slice(), [JobResult::Ignored]));
     assert!(file.exists());
+    assert!(!fx.p("x").exists());
+    assert!(!fx.p("y").exists());
+    assert_eq!(fx.runs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_pinned_job_with_missing_rule_is_ignored() {
+    let fx = Fx::new();
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let b = fx.rule("B", vec![], vec![mv(&fx.p("y"))]);
+    let d = fx.dispatcher(vec![a]); // B is not active
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &b);
+    // Burn the attempts the way a crashing agent would, so the next claim goes to abandon().
+    for _ in 0..winflow_store::MAX_ATTEMPTS {
+        let store = fx.store.lock().unwrap();
+        assert_eq!(
+            store
+                .claim_due_jobs("ancienne", chrono::Utc::now(), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.requeue_orphans(chrono::Utc::now()).unwrap(), 1);
+    }
+    let results = d.drain().await;
+    assert!(
+        matches!(results.as_slice(), [JobResult::Ignored]),
+        "{results:?}"
+    );
+    assert!(file.exists());
+    assert!(!fx.p("x").exists());
+    assert!(!fx.p("y").exists());
     assert_eq!(fx.runs(), 0);
 }
