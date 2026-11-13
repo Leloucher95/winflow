@@ -97,3 +97,16 @@ test("aperçu en erreur : message affiché sans bouton Traiter", async () => {
   expect(await screen.findByText(cap)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /Traiter/ })).toBeNull();
 });
+
+test("pendant l'exécution, annuler est désactivé et Échap ne ferme pas", async () => {
+  mocked.previewRunNow.mockResolvedValue({ matched: [a], unmatched: 0 });
+  mocked.runNow.mockReturnValue(new Promise(() => {}));
+  const onClose = vi.fn();
+  const user = userEvent.setup();
+  render(<RunNowDialog rule={rule} onClose={onClose} />);
+  await user.click(await screen.findByRole("button", { name: "Traiter 1 fichier(s)" }));
+  await waitFor(() => expect(mocked.runNow).toHaveBeenCalled());
+  expect(screen.getByRole("button", { name: "Annuler" })).toBeDisabled();
+  await user.keyboard("{Escape}");
+  expect(onClose).not.toHaveBeenCalled();
+});

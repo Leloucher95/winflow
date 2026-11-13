@@ -57,7 +57,7 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
   const canRun = preview !== null && !empty && message === null && error === null;
 
   return (
-    <AlertDialog open onOpenChange={(open) => !open && onClose()}>
+    <AlertDialog open onOpenChange={(open) => !open && !busy && onClose()}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Exécuter « {rule.name} » maintenant</AlertDialogTitle>
@@ -97,7 +97,7 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
           )}
         </div>
         <AlertDialogFooter>
-          <AlertDialogCancel>{canRun ? "Annuler" : "Fermer"}</AlertDialogCancel>
+          <AlertDialogCancel disabled={busy}>{canRun ? "Annuler" : "Fermer"}</AlertDialogCancel>
           {canRun && (
             <Button disabled={busy} onClick={confirm}>
               Traiter {preview.matched.length} fichier(s)

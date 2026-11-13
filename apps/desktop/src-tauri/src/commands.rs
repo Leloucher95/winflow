@@ -99,12 +99,17 @@ fn runnable_rule(store: &Store, rule_id: i64) -> Result<Rule, String> {
 }
 
 /// Files already in the watched folder that `rule_id` would handle, in scan order.
+#[cfg(test)]
 pub fn preview_run_now_impl(
     store: &Store,
     rule_id: i64,
     now: DateTime<Local>,
 ) -> Result<RunNowPreview, String> {
-    let rule = runnable_rule(store, rule_id)?;
+    scan_and_simulate(&runnable_rule(store, rule_id)?, now)
+}
+
+/// The folder scan and the simulations, without the store (the command releases its lock before this).
+fn scan_and_simulate(rule: &Rule, now: DateTime<Local>) -> Result<RunNowPreview, String> {
     let Trigger::FileAppeared { folder, recursive } = &rule.trigger;
     let files = files_in(folder, *recursive, RUN_NOW_MAX_FILES).map_err(|e| match e {
         ScanError::TooMany => format!(
@@ -115,7 +120,7 @@ pub fn preview_run_now_impl(
     let mut matched = vec![];
     let mut unmatched = 0u32;
     for file in files {
-        let sim = winflow_core::simulate::simulate_rule(&rule, &file, now);
+        let sim = winflow_core::simulate::simulate_rule(rule, &file, now);
         if sim.matched {
             matched.push(sim);
         } else {
@@ -219,7 +224,9 @@ pub fn retry_job(state: State<'_, AppState>, job_id: i64) -> Result<(), String> 
 
 #[tauri::command(rename_all = "camelCase")]
 pub fn preview_run_now(state: State<'_, AppState>, rule_id: i64) -> Result<RunNowPreview, String> {
-    with_store(&state, |s| preview_run_now_impl(s, rule_id, Local::now()))
+    // The store lock is held only to read the rule, not during the scan and the simulations.
+    let rule = with_store(&state, |s| runnable_rule(s, rule_id))?;
+    scan_and_simulate(&rule, Local::now())
 }
 
 #[tauri::command(rename_all = "camelCase")]

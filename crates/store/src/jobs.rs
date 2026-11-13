@@ -238,12 +238,16 @@ impl Store {
         // Only a job that left the file at this path processed it: a file the rule moved out and the user put
         // back (same volume move, Recycle Bin restore: every date kept) is new again.
         let processed = {
+            // « Exécuter maintenant » (pinned): a job another rule ignored did not process the file.
             let mut stmt = tx.prepare(
                 "SELECT steps, rule_snapshot FROM jobs WHERE path_key = ?1 AND fingerprint = ?2
-                 AND state IN ('done','ignored','failed','dead')",
+                 AND state IN ('done','ignored','failed','dead')
+                 AND NOT (?3 AND state = 'ignored')",
             )?;
             let finished: Vec<(String, Option<String>)> = stmt
-                .query_map(params![key, fingerprint], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map(params![key, fingerprint, pinned.is_some()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
                 .collect::<Result<_, _>>()?;
             let mut processed = false;
             for (steps, snapshot) in finished {

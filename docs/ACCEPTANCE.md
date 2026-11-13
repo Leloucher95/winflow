@@ -32,6 +32,6 @@ Préparation : créer `%USERPROFILE%\Winflow\Entrée` et `%USERPROFILE%\Winflow\
 - **Lecteurs réseau** : la surveillance (`ReadDirectoryChangesW`) y est peu fiable.
 - **Word** : si une conversion dépasse 120 s, le processus PowerShell est arrêté mais `WINWORD.EXE` peut rester ouvert.
 - **Binaire non signé** : SmartScreen ou Defender peuvent avertir à l'installation ou au premier lancement.
-- **Nouvelle règle** : elle ne traite que les fichiers qui arrivent **après** sa création, pas ceux déjà présents. Les fichiers arrivés pendant que l'agent était arrêté sont traités au démarrage suivant si l'arrêt a duré 7 jours ou moins (ARCHITECTURE §6.6.7) ; au-delà, ils ne sont pas traités.
+- **Nouvelle règle** : elle ne traite que les fichiers qui arrivent **après** sa création, pas ceux déjà présents. Les fichiers déjà présents peuvent être traités avec « Exécuter maintenant » (scénario 20). Les fichiers arrivés pendant que l'agent était arrêté sont traités au démarrage suivant si l'arrêt a duré 7 jours ou moins (ARCHITECTURE §6.6.7) ; au-delà, ils ne sont pas traités.
 - **FAT32 / exFAT** : sur un volume sans liens physiques (hard links), un arrêt brutal pendant la copie finale peut laisser un fichier tronqué sous son nom définitif — jamais à la place d'un fichier existant, et la source est conservée (ARCHITECTURE §6.2).
 - **Notifier** : après un plantage ou un arrêt brutal, une action « Notifier » peut s'afficher deux fois (ARCHITECTURE §6.6.1).

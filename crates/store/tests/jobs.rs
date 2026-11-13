@@ -967,6 +967,34 @@ fn pinned_enqueue_absorbs_like_plain() {
     );
 }
 
+/// Brings a job on `a.txt` (fingerprint "f") to the finished `ignored` state.
+fn ignored_job(store: &Store) {
+    let id = running(store, "a.txt");
+    store.finish_job(id, "w", JobEnd::Ignored, t0()).unwrap();
+}
+
+#[test]
+fn pinned_enqueue_after_ignored_job_is_new() {
+    let store = Store::open_in_memory().unwrap();
+    ignored_job(&store);
+    assert!(matches!(
+        store
+            .enqueue_pinned_job(Path::new("a.txt"), "f", 7, t0())
+            .unwrap(),
+        Enqueued::New(_)
+    ));
+}
+
+#[test]
+fn plain_enqueue_after_ignored_job_still_absorbed() {
+    let store = Store::open_in_memory().unwrap();
+    ignored_job(&store);
+    assert_eq!(
+        store.enqueue_job(Path::new("a.txt"), "f", t0()).unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+}
+
 #[test]
 fn retry_keeps_the_pin() {
     let store = Store::open_in_memory().unwrap();

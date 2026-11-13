@@ -415,3 +415,52 @@ async fn exhausted_pinned_job_with_missing_rule_is_ignored() {
     assert!(!fx.p("y").exists());
     assert_eq!(fx.runs(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_still_writing_is_attributed_to_the_pinned_rule() {
+    use std::io::Write;
+    let fx = Fx::new();
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let b = fx.rule("B", vec![], vec![mv(&fx.p("y"))]);
+    // One attempt only: the timeout is recorded as a run right away.
+    let d = Dispatcher::new(
+        fx.store.clone(),
+        None,
+        fx.notifier.clone(),
+        StabilityOpts {
+            poll: Duration::from_millis(50),
+            stable_polls: 2,
+            timeout: Duration::from_secs(2),
+            max_wait: Duration::from_millis(300),
+        },
+        QueueOpts {
+            max_attempts: 1,
+            ..queue_opts()
+        },
+    );
+    d.set_rules(vec![a, b.clone()]);
+    let file = fx.write("in/big.bin");
+    pin(&fx, &file, &b);
+    let writer = {
+        let file = file.clone();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(700) {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&file)
+                    .unwrap();
+                f.write_all(&[0; 1024]).unwrap();
+                drop(f);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        })
+    };
+    d.drain().await;
+    writer.join().unwrap();
+    let runs = fx.store.lock().unwrap().list_runs(10).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].rule_id, b.id);
+    assert_eq!(runs[0].rule_name, "B");
+    assert!(file.exists());
+}
