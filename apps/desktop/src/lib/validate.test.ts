@@ -50,3 +50,8 @@ test("extension cible : point initial accepté, caractère interdit signalé", (
     "Extension invalide : c/z",
   ]);
 });
+
+test("extension cible : espace après le point retiré comme côté store", () => {
+  const base = { ...emptyRule(), name: "BD", trigger: { type: "fileAppeared" as const, folder: "C:\\in", recursive: false } };
+  expect(validateRule({ ...base, actions: [{ type: "changeExtension", extension: ". cbz" }] })).toEqual([]);
+});

@@ -208,7 +208,7 @@ pub fn plan_action(
             let same = parts
                 .ext
                 .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case(extension));
+                .is_some_and(|e| e.to_lowercase() == extension.to_lowercase());
             if same {
                 step(
                     current.to_path_buf(),

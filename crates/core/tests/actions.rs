@@ -896,3 +896,12 @@ fn change_extension_adds_missing_ext() {
     assert_eq!(out.output, f.path("Makefile.cbz"));
     assert!(!f.path("Makefile").exists());
 }
+
+#[test]
+fn change_extension_same_non_ascii_ext_is_noop() {
+    let f = Fixture::new();
+    fs::write(f.path("livre.ÉPUB"), "e").unwrap();
+    let out = f.apply(change_ext("épub"), &f.path("livre.ÉPUB")).unwrap();
+    assert_eq!(out.output, f.path("livre.ÉPUB"));
+    assert!(out.produced.is_empty());
+}

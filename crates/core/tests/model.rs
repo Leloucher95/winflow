@@ -188,3 +188,13 @@ fn change_extension_kind_and_json() {
         r#"{"type":"changeExtension","extension":"cbz"}"#
     );
 }
+
+#[test]
+fn normalized_strips_space_after_leading_dot() {
+    assert_eq!(
+        with_ext(". cbz").normalized().actions,
+        vec![Action::ChangeExtension {
+            extension: "cbz".into()
+        }]
+    );
+}

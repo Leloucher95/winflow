@@ -33,6 +33,13 @@ fn is_bad_extension_char(c: char) -> bool {
     "<>:\"/\\|?* .".contains(c) || c.is_control()
 }
 
+/// Canonical form of a target extension: leading spaces and dots dropped, trailing spaces dropped, lowercase.
+fn normalize_target_extension(raw: &str) -> String {
+    raw.trim_start_matches(|c: char| c.is_whitespace() || c == '.')
+        .trim_end()
+        .to_lowercase()
+}
+
 impl Rule {
     /// Silent normalization: extensions are trimmed, lowercased and stripped of leading dots.
     pub fn normalized(mut self) -> Rule {
@@ -47,7 +54,7 @@ impl Rule {
         }
         for action in &mut self.actions {
             if let Action::ChangeExtension { extension } = action {
-                *extension = extension.trim().trim_start_matches('.').to_lowercase();
+                *extension = normalize_target_extension(extension);
             }
         }
         self
@@ -90,8 +97,8 @@ impl Rule {
 
         for action in &self.actions {
             if let Action::ChangeExtension { extension } = action {
-                let ext = extension.trim();
-                if ext.trim_start_matches('.').is_empty() {
+                let ext = normalize_target_extension(extension);
+                if ext.is_empty() {
                     errors.push(ERR_EXTENSION_REQUIRED.to_string());
                 } else if ext.chars().any(is_bad_extension_char) {
                     errors.push(format!("Extension invalide : {ext}"));
