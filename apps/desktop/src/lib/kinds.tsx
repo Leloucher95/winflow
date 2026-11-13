@@ -174,6 +174,15 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
       <CheckField label="Conserver l'original" checked={value.keepSource} onChange={(keepSource) => onChange({ ...value, keepSource })} />
     ),
   },
+  changeExtension: {
+    stepLabel: "Changer l'extension",
+    label: "Changer l'extension",
+    create: ACTION_DEFAULTS.changeExtension,
+    summary: (a) => `Changer l'extension en .${a.extension}`,
+    Form: ({ value, onChange }) => (
+      <TextField label="Nouvelle extension" value={value.extension} onChange={(extension) => onChange({ ...value, extension })} />
+    ),
+  },
   notify: {
     stepLabel: "Notifier",
     label: "Notifier",

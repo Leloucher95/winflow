@@ -10,6 +10,7 @@ export const ACTION_DEFAULTS: { [K in ActionType]: () => Extract<Action, { type:
   move: () => ({ type: "move", destination: "" }),
   copy: () => ({ type: "copy", destination: "" }),
   convertToPdf: () => ({ type: "convertToPdf", keepSource: true }),
+  changeExtension: () => ({ type: "changeExtension", extension: "cbz" }),
   notify: () => ({ type: "notify", title: "Winflow", body: "{name}.{ext}" }),
 };
 
