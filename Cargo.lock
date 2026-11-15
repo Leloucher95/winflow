@@ -4764,7 +4764,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "winflow-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4787,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "globset",
@@ -4800,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "interprocess",
  "serde",
@@ -4830,7 +4830,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "tauri-winrt-notification",
@@ -4843,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
