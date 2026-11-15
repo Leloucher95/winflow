@@ -53,6 +53,8 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE agent_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
      ALTER TABLE runs ADD COLUMN job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL;
      CREATE INDEX runs_job_id ON runs(job_id);",
+    // 3 — jobs pinned to one rule (« Exécuter maintenant »)
+    "ALTER TABLE jobs ADD COLUMN pinned_rule_id INTEGER;",
 ];
 
 /// Applies the missing migrations, each in its own `BEGIN IMMEDIATE` transaction that re-reads `user_version`:

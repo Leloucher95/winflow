@@ -9,6 +9,21 @@ const RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+const IGNORED_SUFFIXES: &[&str] = &[".tmp", ".crdownload", ".part", ".partial"];
+const IGNORED_NAMES: &[&str] = &["desktop.ini", "thumbs.db"];
+
+/// Office lock files, partial downloads and Explorer metadata are never processed.
+pub fn is_ignored(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return true;
+    };
+    let name = name.to_string_lossy().to_lowercase();
+    name.starts_with("~$")
+        || (name.starts_with(".~lock.") && name.ends_with('#'))
+        || IGNORED_SUFFIXES.iter().any(|s| name.ends_with(s))
+        || IGNORED_NAMES.contains(&name.as_str())
+}
+
 /// Turns any rendered text into a valid Windows file stem.
 pub fn sanitize_file_stem(raw: &str) -> String {
     let replaced: String = raw

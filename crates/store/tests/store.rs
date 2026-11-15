@@ -58,7 +58,7 @@ fn open_file_db_is_wal_and_idempotent() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(mode, "wal");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]

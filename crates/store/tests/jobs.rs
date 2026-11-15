@@ -59,7 +59,7 @@ fn migrates_a_v1_database() {
     let runs = store.list_runs(10).unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].job_id, None);
-    assert_eq!(user_version(&db), 2);
+    assert_eq!(user_version(&db), 3);
     store
         .enqueue_job(Path::new("x.pdf"), "1:2:3", t0())
         .unwrap();
@@ -94,7 +94,7 @@ fn concurrent_opens_migrate_a_v1_database_once() {
         for opener in openers {
             opener.join().unwrap().unwrap();
         }
-        assert_eq!(user_version(&db), 2);
+        assert_eq!(user_version(&db), 3);
     }
 }
 
@@ -930,4 +930,109 @@ fn list_active_jobs_shows_frozen_progress() {
     assert!(!rows[1].frozen);
     assert_eq!(rows[1].step_count, None);
     assert_eq!(rows[1].rule_name, None);
+}
+
+#[test]
+fn pinned_enqueue_records_the_rule() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .enqueue_pinned_job(Path::new("a.txt"), "f", 7, t0())
+        .unwrap();
+    let jobs = store.claim_due_jobs("w", t0(), 10).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].pinned_rule_id, Some(7));
+}
+
+#[test]
+fn plain_enqueue_is_unpinned() {
+    let store = Store::open_in_memory().unwrap();
+    store.enqueue_job(Path::new("a.txt"), "f", t0()).unwrap();
+    let jobs = store.claim_due_jobs("w", t0(), 10).unwrap();
+    assert_eq!(jobs[0].pinned_rule_id, None);
+}
+
+#[test]
+fn pinned_enqueue_absorbs_like_plain() {
+    let store = Store::open_in_memory().unwrap();
+    new_id(
+        store
+            .enqueue_pinned_job(Path::new("a.txt"), "f", 7, t0())
+            .unwrap(),
+    );
+    assert_eq!(
+        store
+            .enqueue_pinned_job(Path::new("a.txt"), "f", 7, t0())
+            .unwrap(),
+        Enqueued::AlreadyActive
+    );
+}
+
+/// Brings a job on `a.txt` (fingerprint "f") to the finished `ignored` state.
+fn ignored_job(store: &Store) {
+    let id = running(store, "a.txt");
+    store.finish_job(id, "w", JobEnd::Ignored, t0()).unwrap();
+}
+
+#[test]
+fn pinned_enqueue_after_ignored_job_is_new() {
+    let store = Store::open_in_memory().unwrap();
+    ignored_job(&store);
+    assert!(matches!(
+        store
+            .enqueue_pinned_job(Path::new("a.txt"), "f", 7, t0())
+            .unwrap(),
+        Enqueued::New(_)
+    ));
+}
+
+#[test]
+fn plain_enqueue_after_ignored_job_still_absorbed() {
+    let store = Store::open_in_memory().unwrap();
+    ignored_job(&store);
+    assert_eq!(
+        store.enqueue_job(Path::new("a.txt"), "f", t0()).unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+}
+
+#[test]
+fn retry_keeps_the_pin() {
+    let store = Store::open_in_memory().unwrap();
+    let id = new_id(
+        store
+            .enqueue_pinned_job(Path::new("a.txt"), "f", 7, t0())
+            .unwrap(),
+    );
+    store.claim_due_jobs("w", t0(), 10).unwrap();
+    store
+        .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+        .unwrap();
+    store.retry_job(id, t0()).unwrap();
+    assert_eq!(store.get_job(id).unwrap().unwrap().pinned_rule_id, Some(7));
+}
+
+#[test]
+fn migrates_a_v2_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("winflow.db");
+    v1_database(&db);
+    drop(Store::open(&db).unwrap());
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("ALTER TABLE jobs DROP COLUMN pinned_rule_id;")
+            .ok();
+        c.execute_batch("PRAGMA user_version = 2;").unwrap();
+        c.execute(
+            "INSERT INTO jobs (source_path, path_key, fingerprint, state, next_attempt_at, current_path, created_at, updated_at)
+             VALUES ('q.txt', 'q', 'f', 'queued', '2026-03-05T10:00:00.000Z', 'q.txt', '2026-03-05T10:00:00.000Z', '2026-03-05T10:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(user_version(&db), 2);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(user_version(&db), 3);
+    let jobs = store.claim_due_jobs("w", t0(), 10).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].pinned_rule_id, None);
 }

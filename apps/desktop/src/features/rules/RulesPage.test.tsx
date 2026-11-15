@@ -12,6 +12,9 @@ vi.mock("../../api", () => ({
   saveRule: vi.fn(),
   previewTemplate: vi.fn(),
   converterName: vi.fn(),
+  previewRunNow: vi.fn(),
+  runNow: vi.fn(),
+  agentStatus: vi.fn(),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
@@ -57,4 +60,11 @@ test("supprimer demande confirmation", async () => {
   const buttons = screen.getAllByRole("button", { name: "Supprimer" });
   await user.click(buttons[buttons.length - 1]);
   await waitFor(() => expect(mocked.deleteRule).toHaveBeenCalledWith(1));
+});
+
+test("« Exécuter maintenant » seulement sur les règles activées", async () => {
+  mocked.listRules.mockResolvedValue([rule, { ...rule, id: 2, name: "Off", enabled: false }]);
+  render(<RulesPage />);
+  await screen.findByText("Factures");
+  expect(screen.getAllByRole("button", { name: "Exécuter maintenant" })).toHaveLength(1);
 });

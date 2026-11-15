@@ -74,6 +74,8 @@ pub struct Job {
     pub produced: Vec<PathBuf>,
     pub last_error: Option<String>,
     pub first_started_at: Option<DateTime<Utc>>,
+    /// Set by « Exécuter maintenant »: only this rule may process the job.
+    pub pinned_rule_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +109,7 @@ fn json<T: serde::de::DeserializeOwned>(index: usize, s: &str) -> rusqlite::Resu
     serde_json::from_str(s).map_err(|e| conversion_error(index, e))
 }
 
-pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at";
+pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at, pinned_rule_id";
 
 fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
     let state: String = r.get(4)?;
@@ -137,6 +139,7 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
         produced: json(14, &produced)?,
         last_error: r.get(15)?,
         first_started_at: first_started_at.map(|s| parse_ts(16, &s)).transpose()?,
+        pinned_rule_id: r.get(17)?,
     })
 }
 
@@ -201,6 +204,27 @@ impl Store {
         fingerprint: &str,
         now: DateTime<Utc>,
     ) -> Result<Enqueued, StoreError> {
+        self.enqueue_in(path, fingerprint, None, now)
+    }
+
+    /// Like `enqueue_job`, for a job that only `rule_id` may process.
+    pub fn enqueue_pinned_job(
+        &self,
+        path: &Path,
+        fingerprint: &str,
+        rule_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Enqueued, StoreError> {
+        self.enqueue_in(path, fingerprint, Some(rule_id), now)
+    }
+
+    fn enqueue_in(
+        &self,
+        path: &Path,
+        fingerprint: &str,
+        pinned: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> Result<Enqueued, StoreError> {
         let key = path_key(path);
         let tx = immediate(&self.conn)?;
         let active: bool = tx.query_row(
@@ -214,12 +238,16 @@ impl Store {
         // Only a job that left the file at this path processed it: a file the rule moved out and the user put
         // back (same volume move, Recycle Bin restore: every date kept) is new again.
         let processed = {
+            // « Exécuter maintenant » (pinned): a job another rule ignored did not process the file.
             let mut stmt = tx.prepare(
                 "SELECT steps, rule_snapshot FROM jobs WHERE path_key = ?1 AND fingerprint = ?2
-                 AND state IN ('done','ignored','failed','dead')",
+                 AND state IN ('done','ignored','failed','dead')
+                 AND NOT (?3 AND state = 'ignored')",
             )?;
             let finished: Vec<(String, Option<String>)> = stmt
-                .query_map(params![key, fingerprint], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map(params![key, fingerprint, pinned.is_some()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
                 .collect::<Result<_, _>>()?;
             let mut processed = false;
             for (steps, snapshot) in finished {
@@ -239,9 +267,9 @@ impl Store {
         let source = path.to_string_lossy();
         let now = ts(now);
         tx.execute(
-            "INSERT INTO jobs (source_path, path_key, fingerprint, state, next_attempt_at, current_path, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?1, ?4, ?4)",
-            params![source, key, fingerprint, now],
+            "INSERT INTO jobs (source_path, path_key, fingerprint, state, next_attempt_at, current_path, created_at, updated_at, pinned_rule_id)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?1, ?4, ?4, ?5)",
+            params![source, key, fingerprint, now, pinned],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;

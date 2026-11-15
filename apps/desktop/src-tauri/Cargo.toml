@@ -27,3 +27,6 @@ winflow-core = { version = "0.1.0", path = "../../../crates/core" }
 winflow-ipc = { version = "0.1.0", path = "../../../crates/ipc" }
 winflow-platform = { version = "0.1.0", path = "../../../crates/platform" }
 winflow-store = { version = "0.1.0", path = "../../../crates/store" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

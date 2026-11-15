@@ -3,15 +3,18 @@
 
 use crate::agent_process::{agent_exe_path, spawn_detached};
 use chrono::{DateTime, Local, Utc};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::State;
+use winflow_core::paths::fingerprint;
 use winflow_core::paths::sanitize_file_stem;
+use winflow_core::scan::{files_in, RunNowPreview, RunNowResult, ScanError};
 use winflow_core::simulate::Simulation;
 use winflow_core::template::{render, TemplateContext};
 use winflow_core::Rule;
+use winflow_core::Trigger;
 use winflow_ipc::{AgentStatus, Request, Response};
-use winflow_store::{JobRow, RunRow, Store, StoreError};
+use winflow_store::{Enqueued, JobRow, RunRow, Store, StoreError};
 
 pub struct AppState {
     pub store: Mutex<Store>,
@@ -80,6 +83,82 @@ pub fn simulate_rule(rule: Rule, file: String) -> Result<Simulation, String> {
     simulate_rule_impl(rule, Path::new(&file), Local::now())
 }
 
+/// Most files « Exécuter maintenant » will look at in one folder.
+pub const RUN_NOW_MAX_FILES: usize = 1000;
+
+/// The enabled rule `rule_id`, or the French message explaining why it cannot be run now.
+fn runnable_rule(store: &Store, rule_id: i64) -> Result<Rule, String> {
+    let rule = store
+        .get_rule(rule_id)
+        .map_err(store_error)?
+        .ok_or("Règle introuvable.")?;
+    if !rule.enabled {
+        return Err("Activez la règle pour l'exécuter.".into());
+    }
+    Ok(rule.normalized())
+}
+
+/// Files already in the watched folder that `rule_id` would handle, in scan order.
+#[cfg(test)]
+pub fn preview_run_now_impl(
+    store: &Store,
+    rule_id: i64,
+    now: DateTime<Local>,
+) -> Result<RunNowPreview, String> {
+    scan_and_simulate(&runnable_rule(store, rule_id)?, now)
+}
+
+/// The folder scan and the simulations, without the store (the command releases its lock before this).
+fn scan_and_simulate(rule: &Rule, now: DateTime<Local>) -> Result<RunNowPreview, String> {
+    let Trigger::FileAppeared { folder, recursive } = &rule.trigger;
+    let files = files_in(folder, *recursive, RUN_NOW_MAX_FILES).map_err(|e| match e {
+        ScanError::TooMany => format!(
+            "Plus de {RUN_NOW_MAX_FILES} fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier."
+        ),
+        ScanError::Unreadable(e) => format!("Dossier surveillé illisible : {e}"),
+    })?;
+    let mut matched = vec![];
+    let mut unmatched = 0u32;
+    for file in files {
+        let sim = winflow_core::simulate::simulate_rule(rule, &file, now);
+        if sim.matched {
+            matched.push(sim);
+        } else {
+            unmatched += 1;
+        }
+    }
+    Ok(RunNowPreview { matched, unmatched })
+}
+
+/// Queues `files` as jobs pinned to `rule_id`; vanished, already queued or already processed files are skipped.
+pub fn run_now_impl(
+    store: &Store,
+    rule_id: i64,
+    files: Vec<PathBuf>,
+    now: DateTime<Utc>,
+) -> Result<RunNowResult, String> {
+    runnable_rule(store, rule_id)?;
+    let mut result = RunNowResult {
+        enqueued: 0,
+        skipped: 0,
+    };
+    for file in files {
+        match std::fs::metadata(&file) {
+            Ok(meta) if meta.is_file() => {
+                match store
+                    .enqueue_pinned_job(&file, &fingerprint(&meta), rule_id, now)
+                    .map_err(store_error)?
+                {
+                    Enqueued::New(_) => result.enqueued += 1,
+                    Enqueued::AlreadyActive | Enqueued::AlreadyProcessed => result.skipped += 1,
+                }
+            }
+            _ => result.skipped += 1,
+        }
+    }
+    Ok(result)
+}
+
 fn with_store<T>(
     state: &State<'_, AppState>,
     f: impl FnOnce(&Store) -> Result<T, String>,
@@ -141,6 +220,23 @@ pub fn list_jobs(state: State<'_, AppState>) -> Result<Vec<JobRow>, String> {
 #[tauri::command(rename_all = "camelCase")]
 pub fn retry_job(state: State<'_, AppState>, job_id: i64) -> Result<(), String> {
     with_store(&state, |s| retry_job_impl(s, job_id, Utc::now()))
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn preview_run_now(state: State<'_, AppState>, rule_id: i64) -> Result<RunNowPreview, String> {
+    // The store lock is held only to read the rule, not during the scan and the simulations.
+    let rule = with_store(&state, |s| runnable_rule(s, rule_id))?;
+    scan_and_simulate(&rule, Local::now())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn run_now(
+    state: State<'_, AppState>,
+    rule_id: i64,
+    files: Vec<String>,
+) -> Result<RunNowResult, String> {
+    let files = files.into_iter().map(PathBuf::from).collect();
+    with_store(&state, |s| run_now_impl(s, rule_id, files, Utc::now()))
 }
 
 #[tauri::command]
@@ -305,5 +401,101 @@ mod tests {
             "Ce travail ne peut pas être relancé."
         );
         assert_eq!(list_jobs_impl(&store).unwrap().len(), 1);
+    }
+
+    fn saved_zip_rule(store: &Store, folder: &Path, enabled: bool) -> Rule {
+        let mut r = rule("Zips");
+        r.enabled = enabled;
+        r.trigger = Trigger::FileAppeared {
+            folder: folder.to_path_buf(),
+            recursive: false,
+        };
+        r.conditions = vec![winflow_core::Condition::Extension {
+            any_of: vec!["zip".into()],
+        }];
+        store.save_rule(&r).unwrap()
+    }
+
+    #[test]
+    fn preview_lists_matching_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.zip"), "x").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "x").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let r = saved_zip_rule(&store, dir.path(), true);
+        let preview = preview_run_now_impl(&store, r.id.unwrap(), Local::now()).unwrap();
+        assert_eq!(preview.matched.len(), 1);
+        assert_eq!(preview.matched[0].file, dir.path().join("a.zip"));
+        assert_eq!(preview.unmatched, 1);
+    }
+
+    #[test]
+    fn preview_refuses_disabled_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let r = saved_zip_rule(&store, dir.path(), false);
+        assert_eq!(
+            preview_run_now_impl(&store, r.id.unwrap(), Local::now()).unwrap_err(),
+            "Activez la règle pour l'exécuter."
+        );
+        assert_eq!(
+            preview_run_now_impl(&store, 9999, Local::now()).unwrap_err(),
+            "Règle introuvable."
+        );
+    }
+
+    #[test]
+    fn preview_refuses_too_many_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..=RUN_NOW_MAX_FILES {
+            std::fs::File::create(dir.path().join(format!("f{i}.zip"))).unwrap();
+        }
+        let store = Store::open_in_memory().unwrap();
+        let r = saved_zip_rule(&store, dir.path(), true);
+        assert_eq!(
+            preview_run_now_impl(&store, r.id.unwrap(), Local::now()).unwrap_err(),
+            "Plus de 1000 fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier."
+        );
+    }
+
+    #[test]
+    fn run_now_counts_missing_and_active_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.zip");
+        std::fs::write(&a, "x").unwrap();
+        let gone = dir.path().join("gone.zip");
+        let store = Store::open_in_memory().unwrap();
+        let r = saved_zip_rule(&store, dir.path(), true);
+        let id = r.id.unwrap();
+        let now = Utc::now();
+        let files = vec![a, gone];
+        assert_eq!(
+            run_now_impl(&store, id, files.clone(), now).unwrap(),
+            RunNowResult {
+                enqueued: 1,
+                skipped: 1
+            }
+        );
+        assert_eq!(
+            run_now_impl(&store, id, files, now).unwrap(),
+            RunNowResult {
+                enqueued: 0,
+                skipped: 2
+            }
+        );
+    }
+
+    #[test]
+    fn run_now_jobs_are_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.zip");
+        std::fs::write(&a, "x").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let r = saved_zip_rule(&store, dir.path(), true);
+        run_now_impl(&store, r.id.unwrap(), vec![a], Utc::now()).unwrap();
+        let rows = store.list_active_jobs().unwrap();
+        assert_eq!(rows.len(), 1);
+        let job = store.get_job(rows[0].id).unwrap().unwrap();
+        assert_eq!(job.pinned_rule_id, r.id);
     }
 }

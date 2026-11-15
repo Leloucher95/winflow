@@ -447,12 +447,8 @@ impl Dispatcher {
                 return self.ignore(job);
             }
             Waited::StillWriting => {
-                // No rule is selected yet: the outcome goes to the first rule covering the file.
-                let covering = self
-                    .rules()
-                    .into_iter()
-                    .find(|r| trigger_covers(&r.trigger, path));
-                let Some(rule) = covering else {
+                // No rule is selected yet: the outcome goes to the pinned rule, else the first one covering the file.
+                let Some(rule) = self.rule_for(job) else {
                     tracing::info!(%file, "ignoré : aucune règle active ne surveille ce dossier");
                     return self.ignore(job);
                 };
@@ -511,14 +507,18 @@ impl Dispatcher {
         }
     }
 
+    /// The active rule a not-yet-selected job belongs to: its pinned rule, else the first one covering its file.
+    fn rule_for(&self, job: &Job) -> Option<Rule> {
+        self.rules().into_iter().find(|r| match job.pinned_rule_id {
+            Some(pinned) => r.id == Some(pinned),
+            None => trigger_covers(&r.trigger, &job.current_path),
+        })
+    }
+
     /// Every allowed attempt was claimed and none reached an outcome: the agent died each time (spec §6.6.4).
     /// The job goes `dead` without running again, so a file that kills the agent cannot loop forever.
     fn abandon(&self, job: &Job) -> Result<JobResult, Lost> {
-        let rule = job.rule_snapshot.clone().or_else(|| {
-            self.rules()
-                .into_iter()
-                .find(|r| trigger_covers(&r.trigger, &job.current_path))
-        });
+        let rule = job.rule_snapshot.clone().or_else(|| self.rule_for(job));
         let Some(rule) = rule else {
             tracing::info!(
                 file = %job.current_path.display(),
@@ -545,9 +545,20 @@ impl Dispatcher {
                 return self.ignore(job).map(Selection::Over);
             }
         };
-        let selected = self.rules().into_iter().find(|r| {
-            trigger_covers(&r.trigger, path) && matches(r.match_mode, &r.conditions, &facts)
-        });
+        let selected = if let Some(pinned) = job.pinned_rule_id {
+            // « Exécuter maintenant » : only the requested rule is a candidate, conditions rechecked.
+            let Some(rule) = self.rules().into_iter().find(|r| r.id == Some(pinned)) else {
+                tracing::info!(%file, "ignoré : la règle demandée est désactivée ou supprimée");
+                return self.ignore(job).map(Selection::Over);
+            };
+            (trigger_covers(&rule.trigger, path)
+                && matches(rule.match_mode, &rule.conditions, &facts))
+            .then_some(rule)
+        } else {
+            self.rules().into_iter().find(|r| {
+                trigger_covers(&r.trigger, path) && matches(r.match_mode, &r.conditions, &facts)
+            })
+        };
         let Some(rule) = selected else {
             tracing::info!(%file, "ignoré : aucune règle dont les conditions correspondent");
             return self.ignore(job).map(Selection::Over);

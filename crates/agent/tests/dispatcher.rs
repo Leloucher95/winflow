@@ -318,3 +318,149 @@ async fn renamed_output_is_ignored_while_the_run_is_still_going() {
     assert!(!fx.p("in/a_ok_ok.docx").exists());
     assert_eq!(fx.runs(), 1);
 }
+
+fn pin(fx: &Fx, path: &Path, rule: &Rule) {
+    let meta = std::fs::metadata(path).unwrap();
+    fx.store
+        .lock()
+        .unwrap()
+        .enqueue_pinned_job(
+            path,
+            &winflow_core::paths::fingerprint(&meta),
+            rule.id.unwrap(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_job_runs_its_rule_not_the_first_match() {
+    let fx = Fx::new();
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let b = fx.rule("B", vec![], vec![mv(&fx.p("y"))]);
+    let d = fx.dispatcher(vec![a, b.clone()]);
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &b);
+    let results = d.drain().await;
+    assert_eq!(results.len(), 1);
+    assert!(matches!(&results[0], JobResult::Done(r) if r.rule_id == b.id));
+    assert!(fx.p("y/a.txt").exists());
+    assert!(!fx.p("x").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_job_ignored_when_rule_disabled() {
+    let fx = Fx::new();
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let b = fx.rule("B", vec![], vec![mv(&fx.p("y"))]);
+    // B is not among the active rules.
+    let d = fx.dispatcher(vec![a]);
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &b);
+    let results = d.drain().await;
+    assert!(matches!(results.as_slice(), [JobResult::Ignored]));
+    assert!(file.exists());
+    assert!(!fx.p("x").exists());
+    assert!(!fx.p("y").exists());
+    assert_eq!(fx.runs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_job_rechecks_conditions() {
+    let fx = Fx::new();
+    // A comes first and would match: an unpinned selection would run it.
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let zip_only = vec![Condition::Extension {
+        any_of: vec!["zip".into()],
+    }];
+    let b = fx.rule("B", zip_only, vec![mv(&fx.p("y"))]);
+    let d = fx.dispatcher(vec![a, b.clone()]);
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &b);
+    let results = d.drain().await;
+    assert!(matches!(results.as_slice(), [JobResult::Ignored]));
+    assert!(file.exists());
+    assert!(!fx.p("x").exists());
+    assert!(!fx.p("y").exists());
+    assert_eq!(fx.runs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_pinned_job_with_missing_rule_is_ignored() {
+    let fx = Fx::new();
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let b = fx.rule("B", vec![], vec![mv(&fx.p("y"))]);
+    let d = fx.dispatcher(vec![a]); // B is not active
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &b);
+    // Burn the attempts the way a crashing agent would, so the next claim goes to abandon().
+    for _ in 0..winflow_store::MAX_ATTEMPTS {
+        let store = fx.store.lock().unwrap();
+        assert_eq!(
+            store
+                .claim_due_jobs("ancienne", chrono::Utc::now(), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.requeue_orphans(chrono::Utc::now()).unwrap(), 1);
+    }
+    let results = d.drain().await;
+    assert!(
+        matches!(results.as_slice(), [JobResult::Ignored]),
+        "{results:?}"
+    );
+    assert!(file.exists());
+    assert!(!fx.p("x").exists());
+    assert!(!fx.p("y").exists());
+    assert_eq!(fx.runs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_still_writing_is_attributed_to_the_pinned_rule() {
+    use std::io::Write;
+    let fx = Fx::new();
+    let a = fx.rule("A", vec![], vec![mv(&fx.p("x"))]);
+    let b = fx.rule("B", vec![], vec![mv(&fx.p("y"))]);
+    // One attempt only: the timeout is recorded as a run right away.
+    let d = Dispatcher::new(
+        fx.store.clone(),
+        None,
+        fx.notifier.clone(),
+        StabilityOpts {
+            poll: Duration::from_millis(50),
+            stable_polls: 2,
+            timeout: Duration::from_secs(2),
+            max_wait: Duration::from_millis(300),
+        },
+        QueueOpts {
+            max_attempts: 1,
+            ..queue_opts()
+        },
+    );
+    d.set_rules(vec![a, b.clone()]);
+    let file = fx.write("in/big.bin");
+    pin(&fx, &file, &b);
+    let writer = {
+        let file = file.clone();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(700) {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&file)
+                    .unwrap();
+                f.write_all(&[0; 1024]).unwrap();
+                drop(f);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        })
+    };
+    d.drain().await;
+    writer.join().unwrap();
+    let runs = fx.store.lock().unwrap().list_runs(10).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].rule_id, b.id);
+    assert_eq!(runs[0].rule_name, "B");
+    assert!(file.exists());
+}
