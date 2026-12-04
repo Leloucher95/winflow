@@ -137,7 +137,7 @@ impl Drop for KeepAwake {
 }
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     use std::io;
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::NetworkManagement::IpHelper::{

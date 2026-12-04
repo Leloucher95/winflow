@@ -1120,3 +1120,58 @@ fn active_pinned_jobs_counts_queued_and_running_of_that_rule() {
     let left = store.active_pinned_jobs(7).unwrap() + store.active_pinned_jobs(8).unwrap();
     assert_eq!(left, 2);
 }
+
+fn script_intent() -> StepIntent {
+    StepIntent {
+        action: Action::RunScript {
+            script: "exit 1".into(),
+            timeout_secs: 60,
+        },
+        ..intent(0)
+    }
+}
+
+/// A failed job whose step 0 was started with `intent`.
+fn failed_with_intent(store: &Store, intent: &StepIntent) -> i64 {
+    let id = running(store, "a.txt");
+    store.record_intent(id, "w", intent, t0()).unwrap();
+    store
+        .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+        .unwrap();
+    id
+}
+
+#[test]
+fn retry_clears_a_script_intent() {
+    let store = Store::open_in_memory().unwrap();
+    let id = failed_with_intent(&store, &script_intent());
+    assert!(store.get_job(id).unwrap().unwrap().step_intent.is_some());
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.step_intent, None);
+    assert_eq!(job.state, JobState::Queued);
+}
+
+#[test]
+fn retry_keeps_other_intents() {
+    let store = Store::open_in_memory().unwrap();
+    let id = failed_with_intent(&store, &intent(0));
+    store.retry_job(id, t0()).unwrap();
+    assert_eq!(
+        store.get_job(id).unwrap().unwrap().step_intent,
+        Some(intent(0))
+    );
+}
+
+#[test]
+fn restart_keeps_a_script_intent() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store
+        .record_intent(id, "w", &script_intent(), t0())
+        .unwrap();
+    store.requeue_orphans(t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Queued);
+    assert_eq!(job.step_intent, Some(script_intent()));
+}

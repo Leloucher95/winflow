@@ -653,6 +653,7 @@ impl Store {
         if active {
             return Err(StoreError::AlreadyQueued);
         }
+        let job_intent_action = job.step_intent.as_ref().map(|i| i.action.clone());
         let snapshot = if job.step_index == 0 && job.step_intent.is_none() {
             // Nothing started: the rule is selected again with today's rules.
             None
@@ -680,12 +681,18 @@ impl Store {
         tx.execute(
             // `first_started_at` is cleared: the new run is dated by its own first claim.
             "UPDATE jobs SET state = 'queued', attempts = 0, next_attempt_at = ?2, last_error = NULL,
-                    owner = NULL, rule_snapshot = ?3, first_started_at = NULL, updated_at = ?2
+                    owner = NULL, rule_snapshot = ?3, first_started_at = NULL, updated_at = ?2,
+                    step_intent = CASE WHEN ?4 THEN NULL ELSE step_intent END
              WHERE id = ?1",
             params![
                 id,
                 ts(now),
-                snapshot.map(|r| serde_json::to_string(&r)).transpose()?
+                snapshot.map(|r| serde_json::to_string(&r)).transpose()?,
+                // A manual retry is the go-ahead to run a script again; only a crash replay is forbidden.
+                matches!(
+                    job_intent_action,
+                    Some(Action::RunScript { .. })
+                )
             ],
         )?;
         tx.commit()?;

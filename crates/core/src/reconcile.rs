@@ -164,9 +164,8 @@ pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
             Ok(Reconciled::Redo)
         }
         // No intent is ever journaled for Notify or Power; if one shows up, replaying is the safe answer.
-        Action::Notify { .. } | Action::Power { .. } | Action::RunScript { .. } => {
-            Ok(Reconciled::Redo)
-        }
+        Action::Notify { .. } | Action::Power { .. } => Ok(Reconciled::Redo),
+        Action::RunScript { .. } => unreachable!("handled before the disk is looked at"),
     }
 }
 

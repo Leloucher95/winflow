@@ -354,3 +354,68 @@ fn reconciled_source_missing_stops_the_chain() {
     assert_eq!(outcome.steps.len(), 1);
     assert!(journal.calls().is_empty());
 }
+
+#[test]
+fn durable_script_failure_is_permanent_and_never_replayed() {
+    use std::sync::Mutex;
+    use winflow_core::script::ScriptRunner;
+
+    struct Failing(Mutex<u32>);
+    impl ScriptRunner for Failing {
+        fn run(
+            &self,
+            _: &str,
+            _: Option<&Path>,
+            _: &str,
+            _: std::time::Duration,
+        ) -> Result<(), String> {
+            *self.0.lock().unwrap() += 1;
+            Err("Le script a échoué (code 1) : boum".into())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "x").unwrap();
+    let actions = [Action::RunScript {
+        script: "exit 1".into(),
+        timeout_secs: 60,
+    }];
+    let runner = Failing(Mutex::new(0));
+    let notifier = RecordingNotifier::default();
+    let ctx = ActionContext {
+        now: Local::now(),
+        converter: None,
+        notifier: &notifier,
+        script: Some(&runner),
+        rule_name: "r",
+    };
+    let journal = RecordingJournal::default();
+    let out = run_chain_durable(&actions, fresh(&file), &ctx, &journal, TOKEN, &|_| {});
+    assert_eq!(
+        out.error.as_deref(),
+        Some("Le script a échoué (code 1) : boum")
+    );
+    assert!(!out.transient);
+    assert_eq!(*runner.0.lock().unwrap(), 1);
+    let intent = journal
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            JournalCall::Intent(i) => Some(i),
+            _ => None,
+        })
+        .expect("the start of the script is journaled");
+    assert_eq!(intent.index, 0);
+
+    // The same job resumed with that intent (agent restart): reconciled, never run again.
+    let state = ChainState {
+        next_index: 0,
+        current: file.clone(),
+        intent: Some(intent),
+    };
+    let out = run_chain_durable(&actions, state, &ctx, &journal, TOKEN, &|_| {});
+    assert!(out.error.unwrap().starts_with("Le script a été interrompu"));
+    assert!(!out.transient);
+    assert_eq!(*runner.0.lock().unwrap(), 1);
+}

@@ -184,7 +184,10 @@ pub async fn run_with_power(
     let tmp_dir = config.data_dir.join("tmp");
     std::fs::create_dir_all(&tmp_dir)
         .with_context(|| format!("création de {}", tmp_dir.display()))?;
-    dispatcher.set_script_runner(Arc::new(PowerShellRunner::new(tmp_dir)));
+    // Scripts left by a crash, before any job is requeued.
+    let script_runner = PowerShellRunner::new(tmp_dir);
+    script_runner.purge_stale();
+    dispatcher.set_script_runner(Arc::new(script_runner));
     let schedule = Arc::new(SchedulerCtx::new(
         store.clone(),
         dispatcher.clone(),
