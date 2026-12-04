@@ -198,11 +198,12 @@ async fn still_writing_schedules_a_retry() {
         None,
         fx.notifier.clone(),
         StabilityOpts {
-            poll: Duration::from_millis(50),
-            stable_polls: 2,
+            poll: Duration::from_millis(100),
+            // A quiet 400 ms is needed to call the file stable: a writer stalled by a busy CI runner stays "growing".
+            stable_polls: 4,
             timeout: Duration::from_secs(2),
             // Still growing when the cap is reached.
-            max_wait: Duration::from_millis(300),
+            max_wait: Duration::from_millis(600),
         },
         queue_opts(),
     );
@@ -212,23 +213,26 @@ async fn still_writing_schedules_a_retry() {
         vec![mv(&fx.p("out"))],
     )]);
     let file = fx.write("in/big.bin");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = {
-        let file = file.clone();
+        let (file, stop) = (file.clone(), stop.clone());
+        // Keeps growing until the dispatcher has given up, not for a fixed time that a slow runner could outlast.
         std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            while start.elapsed() < Duration::from_millis(700) {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut f = std::fs::OpenOptions::new()
                     .append(true)
                     .open(&file)
                     .unwrap();
                 f.write_all(&[0; 1024]).unwrap();
                 drop(f);
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(10));
             }
         })
     };
-    assert!(d.handle_path(file.clone()).await.is_none());
+    let handled = d.handle_path(file.clone()).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     writer.join().unwrap();
+    assert!(handled.is_none());
     let jobs = fx.store.lock().unwrap().list_active_jobs().unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "queued");

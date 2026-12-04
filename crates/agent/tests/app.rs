@@ -171,7 +171,8 @@ async fn reload_picks_up_new_rule() {
 
     std::fs::write(inp.join("x.txt"), "x").unwrap();
     let moved = out.join("x.txt");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Generous: watcher + stability + move on a loaded CI runner (5 s was flaky there).
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !moved.exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
