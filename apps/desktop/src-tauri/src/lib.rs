@@ -55,6 +55,7 @@ pub fn run() {
             commands::list_runs,
             commands::list_jobs,
             commands::retry_job,
+            commands::undo_run,
             commands::preview_run_now,
             commands::run_now,
             commands::agent_status,

@@ -192,6 +192,8 @@ CREATE INDEX jobs_by_fingerprint ON jobs(path_key, fingerprint);
 CREATE TABLE agent_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- last_alive_at
 ALTER TABLE runs ADD COLUMN job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL;
 CREATE INDEX runs_job_id ON runs(job_id);
+ALTER TABLE runs ADD COLUMN undo TEXT;        -- JSON : données d'annulation de l'exécution
+ALTER TABLE runs ADD COLUMN undone_at TEXT;   -- RFC 3339, renseigné une fois l'exécution annulée
 ```
 
 PRAGMA à l'ouverture : `journal_mode=WAL`, `synchronous=FULL` (une transaction validée survit à une coupure de courant), `busy_timeout=5000`, `foreign_keys=ON`. Migrations versionnées par `PRAGMA user_version` : chacune est appliquée dans une transaction `BEGIN IMMEDIATE` qui relit `user_version`, si bien que l'interface et l'agent qui ouvrent en même temps une ancienne base ne l'appliquent jamais deux fois. L'historique est élagué aux **1000** dernières exécutions ; les jobs terminés sont purgés après **30 jours** (§6.6.3).
@@ -420,11 +422,11 @@ Extensions acceptées : `doc docx odt rtf`. Un fichier déjà en `.pdf` est lais
 
 - Transport : `interprocess` (local socket ; named pipe sous Windows, socket Unix ailleurs), nom `winflow-agent`.
 - Format : une requête JSON par ligne, une réponse JSON par ligne, connexion fermée ensuite.
-- Délai client : **2 s**. Agent injoignable → `IpcError::Unavailable`, que l'UI traduit en bannière « Agent arrêté — Démarrer ».
+- Délai client : **2 s** (**60 s** pour `UndoRun`, qui déplace des fichiers). Agent injoignable → `IpcError::Unavailable`, que l'UI traduit en bannière « Agent arrêté — Démarrer ».
 
 ```rust
 #[serde(tag = "type", rename_all = "camelCase")]
-pub enum Request  { Ping, Status, Reload }
+pub enum Request  { Ping, Status, Reload, UndoRun { run_id: i64 } }
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Response { Pong, Status(AgentStatus), Ok, Error { message: String } }
 pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: String,
@@ -474,7 +476,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 4. Éditeur graphique React Flow avec branchements (préparé dès la v1, voir §14).
 5. Connecteurs HTTP / webhooks.
 6. Système de plugins (WASM).
-7. **Annuler une exécution** : l'historique garde déjà, pour chaque étape, l'entrée et la sortie ; l'annulation remet les fichiers déplacés ou renommés à leur place (en refusant si le fichier a changé depuis). Inspiré de Mouzi et FolderFresh.
+7. ✅ Fait : **Annuler une exécution** : l'historique garde déjà, pour chaque étape, l'entrée et la sortie ; l'annulation remet les fichiers déplacés ou renommés à leur place (en refusant si le fichier a changé depuis). Inspiré de Mouzi et FolderFresh.
 8. ✅ Fait : **« Exécuter maintenant »** sur les fichiers déjà présents dans un dossier, précédé de la simulation (§6.5) sur l'ensemble de ces fichiers. Aujourd'hui, une règle ne touche que les fichiers qui arrivent après sa création (ou pendant un arrêt de l'agent, §6.6.7). Réutilise le parcours `scan_since` du rattrapage, sans borne de date.
 9. **Exclusions par dossier** (fichier de motifs à la `.gitignore`) et **pause par dossier**, en complément de l'activation par règle.
 10. **Export / import de workflows** avec paramètres de dossiers, résumé lisible et activation manuelle (voir §15.7, phase 1).

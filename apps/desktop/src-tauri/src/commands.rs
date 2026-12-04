@@ -13,7 +13,7 @@ use winflow_core::simulate::Simulation;
 use winflow_core::template::{render, TemplateContext};
 use winflow_core::Rule;
 use winflow_core::Trigger;
-use winflow_ipc::{AgentStatus, Request, Response};
+use winflow_ipc::{AgentStatus, IpcError, Request, Response};
 use winflow_store::{Enqueued, JobRow, RunRow, Store, StoreError};
 
 pub struct AppState {
@@ -247,6 +247,21 @@ pub async fn agent_status() -> Option<AgentStatus> {
     }
 }
 
+fn undo_result(r: Result<Response, IpcError>) -> Result<(), String> {
+    match r {
+        Ok(Response::Error { message }) => Err(message),
+        Ok(_) => Ok(()),
+        Err(IpcError::Unavailable) => Err("Démarrez l'agent pour annuler.".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn undo_run(run_id: i64) -> Result<(), String> {
+    let req = Request::UndoRun { run_id };
+    undo_result(winflow_ipc::request_with_timeout(&req, std::time::Duration::from_secs(60)).await)
+}
+
 #[tauri::command]
 pub fn start_agent() -> Result<(), String> {
     spawn_detached(&agent_exe_path()).map_err(|e| format!("Impossible de démarrer l'agent : {e}"))
@@ -295,6 +310,25 @@ mod tests {
     use chrono::{Local, TimeZone};
     use winflow_core::{Action, MatchMode, Rule, Trigger};
     use winflow_store::Store;
+
+    #[test]
+    fn undo_result_maps_responses_and_errors() {
+        assert_eq!(undo_result(Ok(Response::Ok)), Ok(()));
+        assert_eq!(
+            undo_result(Ok(Response::Error {
+                message: "Exécution déjà annulée.".into()
+            })),
+            Err("Exécution déjà annulée.".to_string())
+        );
+        assert_eq!(
+            undo_result(Err(IpcError::Unavailable)),
+            Err("Démarrez l'agent pour annuler.".to_string())
+        );
+        assert_eq!(
+            undo_result(Err(IpcError::Timeout)),
+            Err(IpcError::Timeout.to_string())
+        );
+    }
 
     fn rule(name: &str) -> Rule {
         Rule {

@@ -6,7 +6,7 @@ import type { JobRow } from "../../bindings/JobRow";
 import type { RunRow } from "../../bindings/RunRow";
 import { HistoryPage } from "./HistoryPage";
 
-vi.mock("../../api", () => ({ listRuns: vi.fn(), listJobs: vi.fn(), retryJob: vi.fn() }));
+vi.mock("../../api", () => ({ listRuns: vi.fn(), listJobs: vi.fn(), retryJob: vi.fn(), undoRun: vi.fn() }));
 
 const mocked = vi.mocked(api);
 
@@ -148,4 +148,55 @@ test("no retry button when canRetry is false", async () => {
   render(<HistoryPage />);
   await screen.findByText("Échec");
   expect(screen.queryByRole("button", { name: "Réessayer" })).not.toBeInTheDocument();
+});
+
+const undoable: RunRow = { ...failed, status: "success", canUndo: true, sourcePath: "C:\\in\\Tome 1.zip" };
+
+test("undo button only when canUndo", async () => {
+  mocked.listRuns.mockResolvedValue([failed]);
+  render(<HistoryPage />);
+  await screen.findByText("Échec");
+  expect(screen.queryByRole("button", { name: "Annuler" })).not.toBeInTheDocument();
+});
+
+test("undo asks for confirmation then calls undoRun and refreshes", async () => {
+  mocked.listRuns.mockResolvedValue([undoable]);
+  mocked.undoRun.mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<HistoryPage />);
+  await user.click(await screen.findByRole("button", { name: "Annuler" }));
+  expect(await screen.findByText("Annuler l'exécution de « Tome 1.zip » ?")).toBeInTheDocument();
+  expect(
+    screen.getByText("Les fichiers déplacés ou renommés reprennent leur place ; les copies et PDF créés partent à la Corbeille."),
+  ).toBeInTheDocument();
+  expect(mocked.undoRun).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Annuler l'exécution" }));
+  expect(mocked.undoRun).toHaveBeenCalledWith(1);
+  await waitFor(() => expect(mocked.listRuns).toHaveBeenCalledTimes(2));
+});
+
+test("declining the undo confirmation does nothing", async () => {
+  mocked.listRuns.mockResolvedValue([undoable]);
+  const user = userEvent.setup();
+  render(<HistoryPage />);
+  await user.click(await screen.findByRole("button", { name: "Annuler" }));
+  await user.click(await screen.findByRole("button", { name: "Ne rien faire" }));
+  expect(mocked.undoRun).not.toHaveBeenCalled();
+});
+
+test("undo error is shown", async () => {
+  mocked.listRuns.mockResolvedValue([undoable]);
+  mocked.undoRun.mockRejectedValue("Démarrez l'agent pour annuler.");
+  const user = userEvent.setup();
+  render(<HistoryPage />);
+  await user.click(await screen.findByRole("button", { name: "Annuler" }));
+  await user.click(await screen.findByRole("button", { name: "Annuler l'exécution" }));
+  expect(await screen.findByText("Démarrez l'agent pour annuler.")).toBeInTheDocument();
+});
+
+test("undone run shows the badge and no button", async () => {
+  mocked.listRuns.mockResolvedValue([{ ...undoable, canUndo: false, undoneAt: "2026-03-05T11:00:00.000Z" }]);
+  render(<HistoryPage />);
+  expect(await screen.findByText("Annulée")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Annuler" })).not.toBeInTheDocument();
 });
