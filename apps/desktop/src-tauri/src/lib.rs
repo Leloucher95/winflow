@@ -59,6 +59,7 @@ pub fn run() {
             commands::preview_run_now,
             commands::run_now,
             commands::agent_status,
+            commands::cancel_power,
             commands::start_agent,
             commands::notify_agent_stopped,
             commands::get_autostart,

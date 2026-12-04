@@ -33,6 +33,9 @@ export const startAgent = () => invoke<void>("start_agent");
 /** Windows toast « Agent Winflow arrêté », shown when the UI sees a running agent stop. */
 export const notifyAgentStopped = () => invoke<void>("notify_agent_stopped");
 
+/** Cancels the pending system action. Rejects with the agent's message if none is pending. */
+export const cancelPower = () => invoke<void>("cancel_power");
+
 export const getAutostart = () => invoke<boolean>("get_autostart");
 
 export const setAutostart = (enabled: boolean) => invoke<void>("set_autostart", { enabled });

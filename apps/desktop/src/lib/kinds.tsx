@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
 import { TemplatePreview } from "@/features/rules/TemplatePreview";
 import { ACTION_DEFAULTS, CONDITION_DEFAULTS, type ActionType, type ConditionType } from "./defaults";
 
@@ -135,7 +136,7 @@ function parseList(text: string): string[] {
 
 const sizeText = (bytes: number) => `${Math.round(bytes / KIB)} Ko`;
 
-const POWER_MODE_LABELS: Record<PowerMode, string> = {
+export const POWER_MODE_LABELS: Record<PowerMode, string> = {
   shutdown: "Éteindre le PC",
   restart: "Redémarrer le PC",
   sleep: "Mettre en veille",
@@ -149,9 +150,8 @@ function PowerForm({ value, onChange }: FormProps<Extract<Action, { type: "power
     <div className="grid grid-cols-2 gap-2">
       <div className="flex flex-col gap-1">
         <Label htmlFor={modeId}>Action</Label>
-        <select
+        <NativeSelect
           id={modeId}
-          className="h-9 rounded-md border bg-background px-2 text-sm"
           value={value.mode}
           onChange={(e) => onChange({ ...value, mode: e.target.value as PowerMode })}
         >
@@ -160,7 +160,7 @@ function PowerForm({ value, onChange }: FormProps<Extract<Action, { type: "power
               {POWER_MODE_LABELS[m]}
             </option>
           ))}
-        </select>
+        </NativeSelect>
       </div>
       <div className="flex flex-col gap-1">
         <Label htmlFor={secsId}>Compte à rebours (secondes)</Label>

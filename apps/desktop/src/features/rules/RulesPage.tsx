@@ -14,6 +14,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { actionKind } from "../../lib/kinds";
+import { triggerSummary } from "../../lib/triggerSummary";
+import { isSystemTrigger } from "../../lib/validate";
 import { RuleEditor } from "./RuleEditor";
 import { RunNowDialog } from "./RunNowDialog";
 
@@ -91,10 +93,10 @@ export function RulesPage() {
             <div className="flex-1">
               <div className="font-medium">{rule.name}</div>
               <div className="text-sm text-muted-foreground">
-                {rule.trigger.type === "fileAppeared" ? rule.trigger.folder : "—"} → {rule.actions.map((a) => actionKind(a).summary(a)).join(", ")}
+                {triggerSummary(rule.trigger)} → {rule.actions.map((a) => actionKind(a).summary(a)).join(", ")}
               </div>
             </div>
-            {rule.enabled && rule.id !== null && (
+            {rule.enabled && rule.id !== null && !isSystemTrigger(rule.trigger) && (
               <Button variant="outline" onClick={() => setToRun(rule)}>
                 Exécuter maintenant
               </Button>

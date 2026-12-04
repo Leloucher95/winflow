@@ -264,6 +264,12 @@ pub async fn undo_run(run_id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn cancel_power() -> Result<(), String> {
+    // The agent's own message (« Aucune action système en attente. ») is shown as is.
+    undo_result(winflow_ipc::request(&Request::CancelPower).await)
+}
+
+#[tauri::command]
 pub fn start_agent() -> Result<(), String> {
     spawn_detached(&agent_exe_path()).map_err(|e| format!("Impossible de démarrer l'agent : {e}"))
 }

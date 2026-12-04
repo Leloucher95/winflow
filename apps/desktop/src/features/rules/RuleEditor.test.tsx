@@ -104,3 +104,17 @@ test("ajouter « Changer l'extension » affiche le champ Nouvelle extension", as
   await user.selectOptions(screen.getByLabelText("Ajouter une action"), "Changer l'extension");
   expect(screen.getByLabelText("Nouvelle extension")).toHaveValue("cbz");
 });
+
+test("heure invalide : message de la spec et pas d'enregistrement", async () => {
+  const user = userEvent.setup();
+  render(<RuleEditor onDone={() => {}} onCancel={() => {}} />);
+  await user.type(screen.getByLabelText("Nom de la règle"), "Nuit");
+  await user.selectOptions(screen.getByLabelText("Déclencheur"), "À une heure");
+  await user.selectOptions(screen.getByLabelText("Ajouter une action"), "Éteindre / redémarrer / veille");
+  const time = screen.getByLabelText("Heure");
+  await user.clear(time);
+  await user.type(time, "25:99");
+  await user.click(screen.getByRole("button", { name: "Enregistrer" }));
+  expect(screen.getByText("Heure invalide : utilisez HH:MM.")).toBeInTheDocument();
+  expect(mocked.saveRule).not.toHaveBeenCalled();
+});

@@ -1,6 +1,7 @@
 // Default value of each action / condition type. Pure data (no React) so the draft reducer can use it.
 import type { Action } from "../bindings/Action";
 import type { Condition } from "../bindings/Condition";
+import type { Trigger } from "../bindings/Trigger";
 
 export type ActionType = Action["type"];
 export type ConditionType = Condition["type"];
@@ -21,4 +22,12 @@ export const CONDITION_DEFAULTS: { [K in ConditionType]: () => Extract<Condition
   nameGlob: () => ({ type: "nameGlob", pattern: "" }),
   sizeAtLeast: () => ({ type: "sizeAtLeast", bytes: 0 }),
   sizeAtMost: () => ({ type: "sizeAtMost", bytes: 0 }),
+};
+
+export type TriggerType = Trigger["type"];
+
+export const TRIGGER_DEFAULTS: { [K in TriggerType]: () => Extract<Trigger, { type: K }> } = {
+  fileAppeared: () => ({ type: "fileAppeared", folder: "", recursive: false }),
+  atTime: () => ({ type: "atTime", time: "23:00", days: [], date: null, folder: null, recursive: false }),
+  idle: () => ({ type: "idle", minutes: 15, maxNetworkKibPerS: 50, maxCpuPercent: 10 }),
 };

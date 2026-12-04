@@ -118,7 +118,7 @@ export function HistoryPage() {
                       aria-expanded={open === run.id}
                       onClick={() => setOpen(open === run.id ? null : run.id)}
                     >
-                      {fileName(run.sourcePath)}
+                      {fileName(run.sourcePath) || "—"}
                     </button>
                   </td>
                   <td>

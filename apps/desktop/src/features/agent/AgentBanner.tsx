@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
-import { agentStatus, notifyAgentStopped, startAgent } from "../../api";
+import { agentStatus, cancelPower, notifyAgentStopped, startAgent } from "../../api";
 import type { AgentStatus } from "../../bindings/AgentStatus";
 import { Button } from "@/components/ui/button";
+import { POWER_MODE_LABELS } from "../../lib/kinds";
 import { usePolling } from "../../lib/usePolling";
 
 const POLL_MS = 5000;
@@ -32,6 +33,16 @@ export function AgentBanner() {
     setTimeout(refresh, 500);
   }
 
+  async function cancel() {
+    setError(null);
+    try {
+      await cancelPower();
+    } catch (e) {
+      setError(String(e));
+    }
+    refresh();
+  }
+
   if (status === undefined) return null;
   if (status === null) {
     return (
@@ -46,9 +57,23 @@ export function AgentBanner() {
       </div>
     );
   }
+  const pending = status.pendingPower;
   return (
-    <div role="status" className="rounded-lg border px-4 py-2 text-sm text-muted-foreground">
-      Agent actif · {status.activeRules} règle(s) · {status.watchedFolders.length} dossier(s) surveillé(s)
+    <div className="flex flex-col gap-2">
+      <div role="status" className="rounded-lg border px-4 py-2 text-sm text-muted-foreground">
+        Agent actif · {status.activeRules} règle(s) · {status.watchedFolders.length} dossier(s) surveillé(s)
+      </div>
+      {pending && (
+        <div role="alert" className="flex items-center justify-between rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2">
+          <span className="font-medium">
+            {POWER_MODE_LABELS[pending.mode]} à {new Date(pending.at).toLocaleTimeString("fr-FR", { hour12: false })}
+          </span>
+          <Button size="sm" variant="outline" onClick={cancel}>
+            Annuler
+          </Button>
+        </div>
+      )}
+      {error && <p className="text-sm text-destructive">{error}</p>}
     </div>
   );
 }

@@ -220,3 +220,9 @@ test("the undo dialog stays open, locked, while undoRun runs", async () => {
   await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
   await waitFor(() => expect(mocked.listRuns.mock.calls.length).toBeGreaterThan(before));
 });
+
+test("une exécution système affiche — comme source", async () => {
+  mocked.listRuns.mockResolvedValue([{ ...failed, sourcePath: "", status: "success", error: null }]);
+  render(<HistoryPage />);
+  expect(await screen.findByRole("button", { name: "—" })).toBeInTheDocument();
+});

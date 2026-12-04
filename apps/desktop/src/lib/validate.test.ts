@@ -55,3 +55,37 @@ test("extension cible : espace après le point retiré comme côté store", () =
   const base = { ...emptyRule(), name: "BD", trigger: { type: "fileAppeared" as const, folder: "C:\\in", recursive: false } };
   expect(validateRule({ ...base, actions: [{ type: "changeExtension", extension: ". cbz" }] })).toEqual([]);
 });
+
+test("déclencheurs système : messages de la spec", () => {
+  const base = { ...emptyRule(), name: "R" };
+  const at = (over: object) => ({
+    ...base,
+    trigger: { type: "atTime" as const, time: "23:00", days: [], date: null, folder: null, recursive: false, ...over },
+  });
+  const shutdown = { type: "power" as const, mode: "shutdown" as const, countdownSecs: 60 };
+  expect(validateRule({ ...at({}), actions: [shutdown] })).toEqual([]);
+  expect(validateRule({ ...at({ time: "25:00", date: "2026-13-01" }), actions: [shutdown] })).toEqual([
+    "Heure invalide : utilisez HH:MM.",
+    "Date invalide : utilisez AAAA-MM-JJ.",
+  ]);
+  expect(
+    validateRule({
+      ...base,
+      trigger: { type: "idle", minutes: 4, maxNetworkKibPerS: null, maxCpuPercent: 101 },
+      actions: [{ ...shutdown, countdownSecs: 10 }, { type: "notify", title: "a", body: "b" }],
+    }),
+  ).toEqual([
+    "La durée d'inactivité doit être d'au moins 5 minutes.",
+    "Le seuil processeur doit être entre 1 et 100 %.",
+    "Cette règle ne porte sur aucun fichier : l'action « Notifier » n'est pas possible.",
+    "Le compte à rebours doit être entre 30 et 600 secondes.",
+    "L'action « Éteindre / redémarrer / veille » doit être la dernière.",
+  ]);
+  expect(validateRule({ ...at({ folder: "rel" }), actions: [shutdown] })).toEqual([
+    "Le dossier surveillé doit être un chemin absolu.",
+  ]);
+  // With a folder, file actions are fine.
+  expect(
+    validateRule({ ...at({ folder: "C:\\in" }), actions: [{ type: "convertToPdf", keepSource: true }] }),
+  ).toEqual([]);
+});
