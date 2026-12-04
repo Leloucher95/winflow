@@ -245,6 +245,15 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
     summary: (a) => `${POWER_MODE_LABELS[a.mode]} (après ${a.countdownSecs} s)`,
     Form: PowerForm,
   },
+  runScript: {
+    stepLabel: "Exécuter un script",
+    label: "Exécuter un script",
+    create: ACTION_DEFAULTS.runScript,
+    summary: (a) => `Exécuter un script (${a.script.split(/\r?\n/).length} ligne(s))`,
+    Form: ({ value, onChange }) => (
+      <TextField label="Script PowerShell" value={value.script} onChange={(script) => onChange({ ...value, script })} />
+    ),
+  },
 };
 
 export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {

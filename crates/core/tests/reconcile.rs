@@ -308,3 +308,23 @@ fn reconcile_change_extension_like_rename() {
         done(&fx.p("out.txt"), &fx.p("out.txt"))
     );
 }
+
+#[test]
+fn reconcile_does_not_rerun_script() {
+    let f = Fx::new();
+    f.write("in.txt", "x");
+    let intent = f.intent(
+        Action::RunScript {
+            script: "exit 0".into(),
+            timeout_secs: 60,
+        },
+        IntentPhase::Planned,
+    );
+    match reconcile(&intent) {
+        Err(e) => {
+            assert!(!e.is_transient());
+            assert_eq!(e.to_string(), "Le script a été interrompu par l'arrêt de l'agent : vérifiez son effet avant de réessayer.");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+}

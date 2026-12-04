@@ -54,6 +54,13 @@ pub enum UndoOp {
 
 /// The operations that reverse `steps`, last step first. Pure.
 pub fn plan(steps: &[StepRecord], data: &UndoData) -> Vec<UndoOp> {
+    // A script's effects are unknown: nothing in the run can be safely undone.
+    if steps
+        .iter()
+        .any(|s| s.error.is_none() && s.action == "runScript")
+    {
+        return Vec::new();
+    }
     let mut ops = Vec::new();
     for step in steps.iter().rev().filter(|s| s.error.is_none()) {
         let Some(output) = step

@@ -32,6 +32,8 @@ pub const ERR_BAD_DATE: &str = "Date invalide : utilisez AAAA-MM-JJ.";
 pub const ERR_IDLE_MINUTES: &str = "La durée d'inactivité doit être d'au moins 5 minutes.";
 pub const ERR_CPU_PERCENT: &str = "Le seuil processeur doit être entre 1 et 100 %.";
 pub const ERR_COUNTDOWN: &str = "Le compte à rebours doit être entre 30 et 600 secondes.";
+pub const ERR_SCRIPT_EMPTY: &str = "Le script est vide.";
+pub const ERR_SCRIPT_TIMEOUT: &str = "Délai du script : entre 1 et 3600 secondes.";
 pub const ERR_EXTENSION_REQUIRED: &str = "Indiquez la nouvelle extension.";
 
 /// `HH:MM`, 24 h, two digits each.
@@ -54,6 +56,7 @@ fn action_label(action: &Action) -> &'static str {
         Action::ChangeExtension { .. } => "Changer l'extension",
         Action::Notify { .. } => "Notifier",
         Action::Power { .. } => "Éteindre / redémarrer / veille",
+        Action::RunScript { .. } => "Exécuter un script",
     }
 }
 
@@ -138,6 +141,20 @@ impl Rule {
                     "Cette règle ne porte sur aucun fichier : l'action « {} » n'est pas possible.",
                     action_label(action)
                 ));
+            }
+        }
+        for action in &self.actions {
+            if let Action::RunScript {
+                script,
+                timeout_secs,
+            } = action
+            {
+                if script.trim().is_empty() {
+                    errors.push(ERR_SCRIPT_EMPTY.to_string());
+                }
+                if !(1..=3600).contains(timeout_secs) {
+                    errors.push(ERR_SCRIPT_TIMEOUT.to_string());
+                }
             }
         }
         for (i, action) in self.actions.iter().enumerate() {

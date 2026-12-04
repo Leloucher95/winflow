@@ -24,6 +24,7 @@ use winflow_core::engine::{
 };
 use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
+use winflow_core::script::ScriptRunner;
 use winflow_core::undo::UndoData;
 use winflow_core::{Action, Journal, Rule, StepIntent};
 use winflow_store::{Enqueued, Job, JobEnd, Store, StoreError};
@@ -59,6 +60,8 @@ pub struct Dispatcher {
     notifier: Arc<dyn Notifier>,
     /// Takes over a rule's final `Power` action once its job is done; absent in tests that ignore it.
     power: OnceLock<Arc<PowerRunner>>,
+    /// Runs `RunScript` steps; absent: they fail with "Exécution de script indisponible."
+    script: OnceLock<Arc<dyn ScriptRunner>>,
     stability: StabilityOpts,
     queue: QueueOpts,
     /// This instance's `owner` on the jobs it claims.
@@ -145,6 +148,7 @@ impl Dispatcher {
             converter,
             notifier,
             power: OnceLock::new(),
+            script: OnceLock::new(),
             stability,
             runs: Semaphore::new(queue.max_runs),
             queue,
@@ -160,6 +164,11 @@ impl Dispatcher {
     /// Hands the final `Power` action of file rules to `runner` (set once).
     pub fn set_power_runner(&self, runner: Arc<PowerRunner>) {
         let _ = self.power.set(runner);
+    }
+
+    /// Sets the runner of `RunScript` steps (once).
+    pub fn set_script_runner(&self, runner: Arc<dyn ScriptRunner>) {
+        let _ = self.script.set(runner);
     }
 
     /// Keeps the enabled rules only, ordered by increasing id ("the first rule wins").
@@ -603,12 +612,14 @@ impl Dispatcher {
         let joined = {
             let this = Arc::clone(self);
             let lost = Arc::clone(&lost);
-            let (id, actions) = (job.id, rule.actions.clone());
+            let (id, actions, rule_name) = (job.id, rule.actions.clone(), rule.name.clone());
             tokio::task::spawn_blocking(move || {
                 let ctx = ActionContext {
                     now: Local::now(),
                     converter: this.converter.as_deref(),
                     notifier: this.notifier.as_ref(),
+                    script: this.script.get().map(|s| s.as_ref()),
+                    rule_name: &rule_name,
                 };
                 let journal = StoreJournal {
                     dispatcher: &this,

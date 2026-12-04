@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use winflow_core::convert::PdfConverter;
 use winflow_core::notifier::Notifier;
 use winflow_ipc::{listen_on, request_on, serve, AgentStatus, Request, Response};
+use winflow_platform::PowerShellRunner;
 use winflow_store::Store;
 
 /// Finished jobs are purged at startup, then this often (spec §6.6.3).
@@ -180,6 +181,10 @@ pub async fn run_with_power(
         stop.clone(),
     ));
     dispatcher.set_power_runner(power.clone());
+    let tmp_dir = config.data_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_dir)
+        .with_context(|| format!("création de {}", tmp_dir.display()))?;
+    dispatcher.set_script_runner(Arc::new(PowerShellRunner::new(tmp_dir)));
     let schedule = Arc::new(SchedulerCtx::new(
         store.clone(),
         dispatcher.clone(),

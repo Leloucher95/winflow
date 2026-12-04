@@ -85,6 +85,8 @@ fn run(
         now: Local::now(),
         converter: Some(converter),
         notifier,
+        script: None,
+        rule_name: "",
     };
     run_chain_durable(actions, state, &ctx, journal, TOKEN, &|_| {})
 }

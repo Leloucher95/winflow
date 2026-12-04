@@ -179,12 +179,17 @@ pub enum Action {
         mode: PowerMode,
         countdown_secs: u32,
     },
+    /// PowerShell source, run with the user's rights. Timeout in seconds (1 to 3600).
+    RunScript {
+        script: String,
+        timeout_secs: u32,
+    },
 }
 
 impl Action {
     /// Whether the action works on a file (false: it can run in a rule with no folder).
     pub fn needs_file(&self) -> bool {
-        !matches!(self, Action::Power { .. })
+        !matches!(self, Action::Power { .. } | Action::RunScript { .. })
     }
 
     /// Stable identifier of the action type, equal to its JSON `type` tag.
@@ -197,6 +202,7 @@ impl Action {
             Action::ChangeExtension { .. } => "changeExtension",
             Action::Notify { .. } => "notify",
             Action::Power { .. } => "power",
+            Action::RunScript { .. } => "runScript",
         }
     }
 }

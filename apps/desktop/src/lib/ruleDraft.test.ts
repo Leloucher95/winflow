@@ -53,7 +53,7 @@ test("le reducer ne mute pas la règle d'entrée", () => {
 });
 
 test("chaque variante a une entrée de registre", () => {
-  expect(Object.keys(ACTION_KINDS).sort()).toEqual(["changeExtension", "convertToPdf", "copy", "move", "notify", "power", "rename"]);
+  expect(Object.keys(ACTION_KINDS).sort()).toEqual(["changeExtension", "convertToPdf", "copy", "move", "notify", "power", "rename", "runScript"]);
   expect(Object.keys(CONDITION_KINDS).sort()).toEqual([
     "extension",
     "nameContains",

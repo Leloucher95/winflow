@@ -32,6 +32,8 @@ fn with_ctx<T>(f: impl FnOnce(&ActionContext) -> T) -> T {
         now: Local::now(),
         converter: Some(&converter),
         notifier: &notifier,
+        script: None,
+        rule_name: "",
     };
     f(&ctx)
 }

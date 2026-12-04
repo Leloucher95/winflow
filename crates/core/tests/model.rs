@@ -379,3 +379,49 @@ fn power_after_file_actions_is_valid_on_a_folder_rule() {
         Ok(())
     );
 }
+
+fn script(src: &str, timeout_secs: u32) -> Action {
+    Action::RunScript {
+        script: src.into(),
+        timeout_secs,
+    }
+}
+
+#[test]
+fn run_script_json_round_trip() {
+    let json = r#"{"type":"runScript","script":"Write-Output 'Été'","timeoutSecs":300}"#;
+    let a: Action = serde_json::from_str(json).unwrap();
+    assert_eq!(a, script("Write-Output 'Été'", 300));
+    assert_eq!(a.kind(), "runScript");
+    assert!(!a.needs_file());
+    assert_eq!(serde_json::to_string(&a).unwrap(), json);
+}
+
+#[test]
+fn validate_rejects_empty_script() {
+    let r = with_trigger(at_time("22:00", None), vec![script(" \r\n ", 300)]);
+    assert_eq!(errors(&r), vec!["Le script est vide.".to_string()]);
+}
+
+#[test]
+fn validate_script_timeout_bounds() {
+    for bad in [0, 3601] {
+        let r = with_trigger(at_time("22:00", None), vec![script("exit 0", bad)]);
+        assert_eq!(
+            errors(&r),
+            vec!["Délai du script : entre 1 et 3600 secondes.".to_string()]
+        );
+    }
+    for ok in [1, 3600] {
+        assert_eq!(
+            with_trigger(at_time("22:00", None), vec![script("exit 0", ok)]).validate(),
+            Ok(())
+        );
+    }
+    // Also fine in a file rule.
+    let r = Rule {
+        actions: vec![script("exit 0", 300)],
+        ..sample_rule()
+    };
+    assert_eq!(r.validate(), Ok(()));
+}

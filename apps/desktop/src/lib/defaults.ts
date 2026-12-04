@@ -14,6 +14,7 @@ export const ACTION_DEFAULTS: { [K in ActionType]: () => Extract<Action, { type:
   changeExtension: () => ({ type: "changeExtension", extension: "cbz" }),
   notify: () => ({ type: "notify", title: "Winflow", body: "{name}.{ext}" }),
   power: () => ({ type: "power", mode: "shutdown", countdownSecs: 60 }),
+  runScript: () => ({ type: "runScript", script: "", timeoutSecs: 300 }),
 };
 
 export const CONDITION_DEFAULTS: { [K in ConditionType]: () => Extract<Condition, { type: K }> } = {

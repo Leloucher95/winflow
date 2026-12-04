@@ -7,6 +7,7 @@ use crate::journal::{partial_path, unique_token, IntentPhase, Journal, NoJournal
 use crate::model::Action;
 use crate::notifier::Notifier;
 use crate::paths::{sanitize_file_stem, unique_destination};
+use crate::script::{ScriptRunner, ERR_SCRIPT_UNAVAILABLE};
 use crate::template::{render, TemplateContext, TemplateError};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -14,12 +15,17 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use ts_rs::TS;
 
 pub struct ActionContext<'a> {
     pub now: DateTime<Local>,
     pub converter: Option<&'a dyn PdfConverter>,
     pub notifier: &'a dyn Notifier,
+    /// `None`: a script step fails with "Exécution de script indisponible."
+    pub script: Option<&'a dyn ScriptRunner>,
+    /// Name of the rule being run, handed to scripts as `WINFLOW_RULE`.
+    pub rule_name: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +56,8 @@ pub enum ActionError {
     Convert(ConvertError),
     /// The durable step journal could not be written.
     Journal(String),
+    /// A script step failed or was interrupted; the text is final and shown as is. Never retried.
+    Script(String),
 }
 
 impl ActionError {
@@ -70,6 +78,7 @@ impl ActionError {
             ActionError::Convert(ConvertError::Timeout | ConvertError::Failed(_)) => true,
             ActionError::Journal(_) => true,
             ActionError::Convert(ConvertError::Unsupported(_) | ConvertError::NoConverter)
+            | ActionError::Script(_)
             | ActionError::Template(_)
             | ActionError::SourceMissing(_) => false,
         }
@@ -88,6 +97,7 @@ impl fmt::Display for ActionError {
             ActionError::Journal(detail) => {
                 write!(f, "Écriture du journal impossible : {detail}")
             }
+            ActionError::Script(message) => write!(f, "{message}"),
         }
     }
 }
@@ -137,6 +147,7 @@ pub const NOTE_CONVERSION_NOT_RUN: &str = "Conversion non exécutée en simulati
 pub const NOTE_SOURCE_DELETED: &str = "L'original serait supprimé";
 pub const NOTE_ALREADY_PDF: &str = "Déjà au format PDF";
 pub const NOTE_POWER: &str = "Action système programmée";
+pub const NOTE_SCRIPT_NOT_RUN: &str = "Script non exécuté en simulation";
 pub const NOTE_UNCHANGED_EXTENSION: &str = "Extension inchangée";
 
 /// Pure planning: never writes, and does not require `current` to exist (a later step of a simulated chain
@@ -229,6 +240,11 @@ pub fn plan_action(
             current.to_path_buf(),
             current.to_path_buf(),
             Some(NOTE_POWER.into()),
+        ),
+        Action::RunScript { .. } => step(
+            current.to_path_buf(),
+            current.to_path_buf(),
+            Some(NOTE_SCRIPT_NOT_RUN.into()),
         ),
     })
 }
@@ -419,6 +435,37 @@ pub fn apply_step(
             output: plan.next,
             produced: vec![],
         }),
+        Action::RunScript {
+            script,
+            timeout_secs,
+        } => {
+            let runner = ctx
+                .script
+                .ok_or_else(|| ActionError::Script(ERR_SCRIPT_UNAVAILABLE.into()))?;
+            // A script has side effects we cannot reconcile: record the start, and never run it twice.
+            env.journal
+                .intent(&StepIntent {
+                    index: env.index,
+                    action: action.clone(),
+                    input: current.to_path_buf(),
+                    target: PathBuf::new(),
+                    partial: None,
+                    phase: IntentPhase::Planned,
+                })
+                .map_err(ActionError::Journal)?;
+            runner
+                .run(
+                    script,
+                    Some(current),
+                    ctx.rule_name,
+                    Duration::from_secs(u64::from(*timeout_secs)),
+                )
+                .map_err(ActionError::Script)?;
+            Ok(StepOutcome {
+                output: plan.next,
+                produced: vec![],
+            })
+        }
         Action::Notify { title, body } => {
             let tctx = TemplateContext {
                 stem: parts.stem,
