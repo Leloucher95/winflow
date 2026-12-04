@@ -764,6 +764,7 @@ impl Dispatcher {
                 .map(|t| t.with_timezone(&Local))
                 .unwrap_or(finished_at),
             finished_at,
+            undo: None,
         })
     }
 

@@ -14,6 +14,7 @@ pub mod scan;
 pub mod simulate;
 pub mod template;
 pub mod testing;
+pub mod undo;
 pub mod validate;
 
 pub use journal::{partial_path, unique_token, IntentPhase, Journal, NoJournal, StepIntent};

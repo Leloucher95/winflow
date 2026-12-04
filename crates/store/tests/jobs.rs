@@ -454,6 +454,7 @@ fn report(status: RunStatus, error: Option<&str>) -> RunReport {
         produced: vec![],
         started_at: t,
         finished_at: t,
+        undo: None,
     }
 }
 

@@ -44,6 +44,8 @@ pub struct RunReport {
     pub produced: Vec<PathBuf>,
     pub started_at: DateTime<Local>,
     pub finished_at: DateTime<Local>,
+    /// What undo needs; filled in by the agent when the run ends.
+    pub undo: Option<crate::undo::UndoData>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +277,7 @@ pub fn run_rule_with(
         produced: vec![],
         started_at,
         finished_at: started_at,
+        undo: None,
     };
 
     match FileFacts::from_path(path) {

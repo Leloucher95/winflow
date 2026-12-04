@@ -384,6 +384,7 @@ mod tests {
             produced: vec![],
             started_at: at,
             finished_at: at,
+            undo: None,
         };
         store
             .finish_job(dead, "w", JobEnd::Dead(&report), now)

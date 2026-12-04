@@ -41,6 +41,7 @@ fn report(rule_id: Option<i64>, minutes: i64, status: RunStatus) -> RunReport {
         produced: vec![],
         started_at: t,
         finished_at: t,
+        undo: None,
     }
 }
 
