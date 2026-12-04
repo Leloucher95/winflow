@@ -834,7 +834,7 @@ async fn one_off_folder_rule_is_not_disabled_during_its_countdown() {
             notify(),
             Action::Power {
                 mode: PowerMode::Shutdown,
-                countdown_secs: 600,
+                countdown_secs: 30, // 600 ticks are too slow at the CI runner's ~15 ms timer resolution
             },
         ],
     );
