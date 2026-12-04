@@ -62,3 +62,23 @@ test("chaque variante a une entrée de registre", () => {
     "sizeAtMost",
   ]);
 });
+
+test("passer à un déclencheur système efface les conditions masquées", () => {
+  let rule = ruleDraftReducer(emptyRule(), { type: "addCondition", kind: "nameGlob" });
+  rule = ruleDraftReducer(rule, { type: "updateCondition", index: 0, condition: { type: "nameGlob", pattern: "[" } });
+  const idle = ruleDraftReducer(rule, {
+    type: "setTrigger",
+    trigger: { type: "idle", minutes: 30, maxNetworkKibPerS: null, maxCpuPercent: null },
+  });
+  expect(idle.conditions).toEqual([]);
+  const atTime = ruleDraftReducer(rule, {
+    type: "setTrigger",
+    trigger: { type: "atTime", time: "22:00", days: [], date: null, folder: null, recursive: false },
+  });
+  expect(atTime.conditions).toEqual([]);
+  const files = ruleDraftReducer(rule, {
+    type: "setTrigger",
+    trigger: { type: "fileAppeared", folder: "C:\in", recursive: true },
+  });
+  expect(files.conditions).toHaveLength(1);
+});

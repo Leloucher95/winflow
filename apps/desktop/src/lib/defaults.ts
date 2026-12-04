@@ -3,6 +3,11 @@ import type { Action } from "../bindings/Action";
 import type { Condition } from "../bindings/Condition";
 import type { Trigger } from "../bindings/Trigger";
 
+/** Idle, or AtTime without a folder: the rule acts on no file. */
+export function isSystemTrigger(t: Trigger): boolean {
+  return t.type === "idle" || (t.type === "atTime" && t.folder === null);
+}
+
 export type ActionType = Action["type"];
 export type ConditionType = Condition["type"];
 

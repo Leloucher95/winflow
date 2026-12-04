@@ -209,7 +209,8 @@ impl Rule {
             errors.push(ERR_SEVERAL_PDF_CONVERSIONS.to_string());
         }
 
-        for condition in &self.conditions {
+        // A system rule hides its conditions (it acts on no file): they cannot block its save.
+        for condition in self.conditions.iter().filter(|_| !self.trigger.is_system()) {
             if let Condition::NameGlob { pattern } = condition {
                 if compile_glob(pattern).is_none() {
                     errors.push(format!("Motif invalide : {pattern}"));

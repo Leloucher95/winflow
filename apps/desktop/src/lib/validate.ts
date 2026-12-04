@@ -1,13 +1,10 @@
 // Client-side mirror of `Rule::validate` (spec §5.2), for instant feedback. The store validates again on save
 // (templates and glob patterns are only checked there).
 import type { Rule } from "../bindings/Rule";
-import type { Trigger } from "../bindings/Trigger";
+import { isSystemTrigger } from "./defaults";
 import { actionKind } from "./kinds";
 
-/** Idle, or AtTime without a folder: the rule acts on no file. */
-export function isSystemTrigger(t: Trigger): boolean {
-  return t.type === "idle" || (t.type === "atTime" && t.folder === null);
-}
+export { isSystemTrigger };
 
 function isRealDate(s: string): boolean {
   const d = new Date(`${s}T00:00:00Z`);
