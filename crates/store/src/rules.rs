@@ -111,12 +111,19 @@ impl Store {
         Ok(rule)
     }
 
-    /// History rows keep their copy of the rule name (`rule_id` becomes NULL).
+    /// History rows keep their copy of the rule name (`rule_id` becomes NULL). The scheduler's state goes too:
+    /// ids are reused, and a new rule must not inherit it.
     pub fn delete_rule(&self, id: i64) -> Result<(), StoreError> {
-        let changed = self.conn.execute("DELETE FROM rules WHERE id = ?1", [id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute("DELETE FROM rules WHERE id = ?1", [id])?;
         if changed == 0 {
             return Err(StoreError::NotFound(id));
         }
+        tx.execute(
+            "DELETE FROM agent_state WHERE key = 'schedule:' || ?1",
+            [id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

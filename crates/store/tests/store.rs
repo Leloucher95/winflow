@@ -171,6 +171,24 @@ fn set_enabled_unknown_id_is_not_found() {
 }
 
 #[test]
+fn delete_forgets_the_schedule_state() {
+    let s = Store::open_in_memory().unwrap();
+    let id = s.save_rule(&rule("Nuit")).unwrap().id.unwrap();
+    let other = s.save_rule(&rule("Matin")).unwrap().id.unwrap();
+    s.set_agent_value(&format!("schedule:{id}"), "x").unwrap();
+    s.set_agent_value(&format!("schedule:{other}"), "y")
+        .unwrap();
+    s.delete_rule(id).unwrap();
+    assert_eq!(s.agent_value(&format!("schedule:{id}")).unwrap(), None);
+    assert_eq!(
+        s.agent_value(&format!("schedule:{other}"))
+            .unwrap()
+            .as_deref(),
+        Some("y")
+    );
+}
+
+#[test]
 fn delete_keeps_history() {
     let s = Store::open_in_memory().unwrap();
     let id = s.save_rule(&rule("Factures")).unwrap().id.unwrap();
