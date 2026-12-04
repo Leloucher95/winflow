@@ -54,6 +54,7 @@ impl Agent {
         let mut watching = lock(&self.watching);
         let rules = lock(&self.store).list_rules()?;
         let folders = watched_folders(&rules);
+        scheduler::forget_disabled(&lock(&self.store), &rules);
         self.dispatcher.set_rules(rules);
         self.power.cancel_if_rule_gone(&self.dispatcher.rules());
         self.schedule.reloaded.store(true, Ordering::SeqCst);
@@ -173,7 +174,7 @@ pub async fn run_with_power(
     let stop = shutdown.child_token();
     let power = Arc::new(PowerRunner::new(
         executor,
-        notifier,
+        notifier.clone(),
         store.clone(),
         input_probe,
         stop.clone(),
@@ -183,6 +184,7 @@ pub async fn run_with_power(
         store.clone(),
         dispatcher.clone(),
         power.clone(),
+        notifier.clone(),
     ));
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let agent = Arc::new(Agent {

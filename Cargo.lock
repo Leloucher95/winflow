@@ -4770,6 +4770,7 @@ dependencies = [
  "chrono",
  "notify-debouncer-full",
  "png",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",

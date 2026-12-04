@@ -1,5 +1,6 @@
-//! Scheduled (`AtTime`) and idle (`Idle`) triggers (spec « Déclencheurs planifiés »): one loop wakes every
-//! [`EVERY`], runs the rules that are due, and feeds the idle trackers.
+//! Scheduled (`AtTime`) and idle (`Idle`) triggers (spec « Déclencheurs planifiés »): one loop does both
+//! jobs: every [`EVERY`] (the idle sampling period) it runs the `AtTime` rules that are due, then feeds the idle
+//! trackers.
 
 use crate::dispatcher::Dispatcher;
 use crate::power::PowerRunner;
@@ -9,14 +10,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
-use winflow_core::scan::files_in;
-use winflow_core::schedule::{due, IdleTracker, Sample, MISSED_TOLERANCE};
+use winflow_core::scan::{files_in, ScanError};
+use winflow_core::schedule::{due, next_after, IdleTracker, Sample, MISSED_TOLERANCE};
 use winflow_core::{Action, Rule, Trigger};
 use winflow_store::Store;
 
 /// Between two passes.
-const EVERY: Duration = Duration::from_secs(10);
+const EVERY: Duration = Duration::from_secs(15);
 /// Same cap as « Exécuter maintenant ».
 const MAX_FILES: usize = 1000;
 
@@ -24,6 +26,7 @@ pub struct SchedulerCtx {
     pub store: Arc<Mutex<Store>>,
     pub dispatcher: Arc<Dispatcher>,
     pub power: Arc<PowerRunner>,
+    pub notifier: Arc<dyn Notifier>,
     /// Set by a reload: the idle trackers start over (their parameters may have changed).
     pub reloaded: AtomicBool,
 }
@@ -33,11 +36,13 @@ impl SchedulerCtx {
         store: Arc<Mutex<Store>>,
         dispatcher: Arc<Dispatcher>,
         power: Arc<PowerRunner>,
+        notifier: Arc<dyn Notifier>,
     ) -> SchedulerCtx {
         SchedulerCtx {
             store,
             dispatcher,
             power,
+            notifier,
             reloaded: AtomicBool::new(false),
         }
     }
@@ -47,9 +52,47 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn disable(store: &Mutex<Store>, id: i64) {
+/// Disables a one-off rule in the database and drops it from the dispatcher's list (no reload comes).
+fn disable(store: &Mutex<Store>, dispatcher: &Dispatcher, id: i64) {
     if let Err(e) = lock(store).set_enabled(id, false) {
         tracing::error!(rule = id, "désactivation de la règle ponctuelle : {e}");
+    }
+    let rest = dispatcher
+        .rules()
+        .into_iter()
+        .filter(|r| r.id != Some(id))
+        .collect();
+    dispatcher.set_rules(rest);
+}
+
+/// What `schedule:{id}` holds: the last pass, and the trigger it was made under. A rule edited since is seen
+/// as new (first sight): an occurrence that came before the save is not caught up.
+pub fn state_value(trigger: &Trigger, last: DateTime<Local>) -> String {
+    format!(
+        "{}|{}",
+        last.to_rfc3339(),
+        serde_json::to_string(trigger).unwrap_or_default()
+    )
+}
+
+fn parse_state(value: &str, trigger: &Trigger) -> Option<DateTime<Local>> {
+    let (last, seen) = value.split_once('|')?;
+    if seen != serde_json::to_string(trigger).ok()? {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(last)
+        .ok()
+        .map(|t| t.with_timezone(&Local))
+}
+
+/// A reload: the state of every disabled `AtTime` rule is forgotten, so that re-enabling it is a first sight.
+pub fn forget_disabled(store: &Store, rules: &[Rule]) {
+    for rule in rules.iter().filter(|r| !r.enabled) {
+        if let (Some(id), Trigger::AtTime { .. }) = (rule.id, &rule.trigger) {
+            if let Err(e) = store.set_agent_value(&format!("schedule:{id}"), "") {
+                tracing::error!(rule = id, "oubli de l'état : {e}");
+            }
+        }
     }
 }
 
@@ -106,6 +149,12 @@ fn enqueue_folder(ctx: &SchedulerCtx, rule: &Rule, id: i64) {
         Ok(files) => files,
         Err(e) => {
             tracing::warn!(rule = %rule.name, "dossier planifié ignoré : {e:?}");
+            if e == ScanError::TooMany {
+                ctx.notifier.notify(
+                    &format!("Winflow — {}", rule.name),
+                    "Plus de 1000 fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier.",
+                );
+            }
             return;
         }
     };
@@ -127,15 +176,23 @@ fn enqueue_folder(ctx: &SchedulerCtx, rule: &Rule, id: i64) {
 /// One pass over the `AtTime` rules.
 pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
     for rule in ctx.dispatcher.rules() {
-        let (Some(id), Trigger::AtTime { date, .. }) = (rule.id, &rule.trigger) else {
+        let (
+            Some(id),
+            Trigger::AtTime {
+                time,
+                days,
+                date,
+                folder,
+                ..
+            },
+        ) = (rule.id, &rule.trigger)
+        else {
             continue;
         };
         let key = format!("schedule:{id}");
         let stored = lock(&ctx.store).agent_value(&key);
         let last = match stored {
-            Ok(Some(v)) => DateTime::parse_from_rfc3339(&v)
-                .ok()
-                .map(|t| t.with_timezone(&Local)),
+            Ok(Some(v)) => parse_state(&v, &rule.trigger),
             Ok(None) => None,
             Err(e) => {
                 tracing::error!(rule = id, "lecture de l'état : {e}");
@@ -144,16 +201,28 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
         };
         // First sight: a rule created at 22:05 for 22:00 runs tomorrow, never at once.
         let Some(last) = last else {
-            if let Err(e) = lock(&ctx.store).set_agent_value(&key, &now.to_rfc3339()) {
+            if let Err(e) = lock(&ctx.store).set_agent_value(&key, &state_value(&rule.trigger, now))
+            {
                 tracing::error!(rule = id, "écriture de l'état : {e}");
             }
             continue;
         };
         let Some(t) = due(&rule.trigger, last, now) else {
+            // A one-off folder rule is disabled once its occurrence is past and its jobs are over: a reload
+            // before that would make the dispatcher ignore them (it keeps enabled rules only).
+            if date.is_some()
+                && folder.is_some()
+                && next_after(time, days, date.as_deref(), last).is_none()
+                && lock(&ctx.store)
+                    .active_pinned_jobs(id)
+                    .is_ok_and(|n| n == 0)
+            {
+                disable(&ctx.store, &ctx.dispatcher, id);
+            }
             continue;
         };
         // Stored first: a crash during the run does not repeat it.
-        if let Err(e) = lock(&ctx.store).set_agent_value(&key, &now.to_rfc3339()) {
+        if let Err(e) = lock(&ctx.store).set_agent_value(&key, &state_value(&rule.trigger, now)) {
             tracing::error!(rule = id, "écriture de l'état : {e}");
             continue;
         }
@@ -162,22 +231,19 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             if (now - t).to_std().is_ok_and(|late| late > MISSED_TOLERANCE) {
                 tracing::info!(rule = %rule.name, "heure manquée : action système ignorée");
                 if one_off {
-                    disable(&ctx.store, id);
+                    disable(&ctx.store, &ctx.dispatcher, id);
                 }
                 continue;
             }
             tracing::info!(rule = %rule.name, "heure atteinte : action système");
             let on_done = one_off.then(|| {
-                let store = ctx.store.clone();
-                Box::new(move || disable(&store, id)) as Box<dyn FnOnce() + Send>
+                let (store, dispatcher) = (ctx.store.clone(), ctx.dispatcher.clone());
+                Box::new(move || disable(&store, &dispatcher, id)) as Box<dyn FnOnce() + Send>
             });
             request_power(ctx, &rule, false, on_done);
         } else {
             tracing::info!(rule = %rule.name, "heure atteinte : dossier planifié");
             enqueue_folder(ctx, &rule, id);
-            if one_off {
-                disable(&ctx.store, id);
-            }
         }
     }
 }
@@ -226,8 +292,15 @@ pub fn spawn(ctx: Arc<SchedulerCtx>, stop: CancellationToken) -> tokio::task::Jo
         let mut trackers = HashMap::new();
         let mut keep_awake = None;
         loop {
-            // shortcut: runs on an async thread; the pass is short (a store read, a folder scan only when due).
-            tick(&ctx, Local::now());
+            // No occurrence is consumed during shutdown.
+            if stop.is_cancelled() {
+                break;
+            }
+            // The folder scan and the store writes are blocking.
+            let pass = ctx.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || tick(&pass, Local::now())).await {
+                tracing::error!("planificateur : {e}");
+            }
             if ctx.reloaded.swap(false, Ordering::SeqCst) {
                 trackers.clear();
             }

@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use winflow_agent::dispatcher::Dispatcher;
 use winflow_agent::power::{Executor, InputProbe, PowerRunner};
 use winflow_agent::queue::QueueOpts;
-use winflow_agent::scheduler::{idle_tick, tick, SchedulerCtx};
+use winflow_agent::scheduler::{forget_disabled, idle_tick, state_value, tick, SchedulerCtx};
 use winflow_agent::StabilityOpts;
 use winflow_core::schedule::{IdleTracker, Sample};
 use winflow_core::testing::RecordingNotifier;
@@ -22,6 +22,7 @@ struct Fx {
     dir: tempfile::TempDir,
     store: Arc<Mutex<Store>>,
     calls: Arc<AtomicUsize>,
+    notifier: Arc<RecordingNotifier>,
     ctx: SchedulerCtx,
 }
 
@@ -47,8 +48,11 @@ fn fx(probe_secs: u64) -> Fx {
     let dispatcher = Dispatcher::new(
         store.clone(),
         None,
-        notifier,
-        StabilityOpts::default(),
+        notifier.clone(),
+        StabilityOpts {
+            poll: Duration::from_millis(20),
+            ..StabilityOpts::default()
+        },
         QueueOpts::default(),
     );
     let dir = tempfile::tempdir().unwrap();
@@ -56,7 +60,8 @@ fn fx(probe_secs: u64) -> Fx {
         dir,
         store: store.clone(),
         calls,
-        ctx: SchedulerCtx::new(store, dispatcher, power),
+        notifier: notifier.clone(),
+        ctx: SchedulerCtx::new(store, dispatcher, power, notifier),
     }
 }
 
@@ -82,10 +87,11 @@ impl Fx {
     }
 
     fn set_last(&self, id: i64, last: DateTime<Local>) {
+        let trigger = self.ctx.dispatcher.rules()[0].trigger.clone();
         self.store
             .lock()
             .unwrap()
-            .set_agent_value(&format!("schedule:{id}"), &last.to_rfc3339())
+            .set_agent_value(&format!("schedule:{id}"), &state_value(&trigger, last))
             .unwrap();
     }
 
@@ -140,7 +146,8 @@ async fn first_sight_does_not_fire() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scheduled_system_rule_fires_once() {
-    let fx = fx(u64::MAX);
+    // Input just now: an AtTime action must still run (it is not cancelled by input).
+    let fx = fx(0);
     let id = fx.add(at_time("22:00", None, None), power());
     fx.set_last(id, at(4, 21, 59, 30));
     tick(&fx.ctx, at(4, 22, 0, 10));
@@ -158,7 +165,7 @@ async fn missed_system_time_is_skipped() {
     tick(&fx.ctx, now);
     assert!(fx.ctx.power.pending().is_none());
     assert_eq!(
-        DateTime::parse_from_rfc3339(&fx.last(id).unwrap()).unwrap(),
+        DateTime::parse_from_rfc3339(fx.last(id).unwrap().split('|').next().unwrap()).unwrap(),
         now
     );
     fx.wait_calls(0).await;
@@ -180,7 +187,6 @@ async fn missed_folder_time_runs_once() {
     assert_eq!(fx.jobs(), 1);
     tick(&fx.ctx, at(4, 8, 0, 10));
     assert_eq!(fx.jobs(), 1);
-    // Not the same file twice, and nothing new for a tick that is not due.
     assert!(
         fx.store
             .lock()
@@ -270,4 +276,116 @@ async fn idle_rule_requests_power_with_cancel_on_input() {
     assert!(fx.ctx.power.pending().is_some());
     fx.wait_calls(0).await;
     assert!(fx.ctx.power.pending().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edited_rule_is_first_sight() {
+    let fx = fx(u64::MAX);
+    let id = fx.add(at_time("09:00", None, None), power());
+    fx.set_last(id, at(4, 7, 0, 0));
+    // Saved at 08:05 with the time moved to 08:00: no catch-up of 08:00.
+    let rule = fx.store.lock().unwrap().get_rule(id).unwrap().unwrap();
+    let edited = Rule {
+        trigger: at_time("08:00", None, None),
+        ..rule
+    };
+    fx.store.lock().unwrap().save_rule(&edited).unwrap();
+    let rules = fx.store.lock().unwrap().list_rules().unwrap();
+    fx.ctx.dispatcher.set_rules(rules);
+    tick(&fx.ctx, at(4, 8, 5, 0));
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+    // Tomorrow it runs.
+    tick(&fx.ctx, at(5, 8, 0, 10));
+    assert!(fx.ctx.power.pending().is_some());
+    fx.wait_calls(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn re_enabled_rule_is_first_sight() {
+    let fx = fx(u64::MAX);
+    let id = fx.add(at_time("08:00", None, None), power());
+    fx.set_last(id, at(3, 7, 0, 0));
+    fx.store.lock().unwrap().set_enabled(id, false).unwrap();
+    let rules = fx.store.lock().unwrap().list_rules().unwrap();
+    forget_disabled(&fx.store.lock().unwrap(), &rules);
+    fx.store.lock().unwrap().set_enabled(id, true).unwrap();
+    let rules = fx.store.lock().unwrap().list_rules().unwrap();
+    fx.ctx.dispatcher.set_rules(rules);
+    tick(&fx.ctx, at(4, 8, 5, 0));
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_files_notifies() {
+    let fx = fx(u64::MAX);
+    for i in 0..=1000 {
+        std::fs::File::create(fx.dir.path().join(format!("f{i}.txt"))).unwrap();
+    }
+    let id = fx.add(
+        at_time("22:00", None, Some(fx.dir.path().to_path_buf())),
+        vec![Action::Notify {
+            title: "t".into(),
+            body: "b".into(),
+        }],
+    );
+    fx.set_last(id, at(4, 21, 59, 0));
+    tick(&fx.ctx, at(4, 22, 0, 5));
+    assert_eq!(fx.jobs(), 0);
+    assert_eq!(
+        fx.notifier.calls(),
+        vec![(
+            "Winflow — Planifiée".to_string(),
+            "Plus de 1000 fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier."
+                .to_string()
+        )]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_off_folder_rule_survives_a_reload_until_its_jobs_finish() {
+    let fx = fx(u64::MAX);
+    std::fs::write(fx.dir.path().join("a.txt"), "a").unwrap();
+    let id = fx.add(
+        at_time(
+            "22:00",
+            Some("2026-12-04"),
+            Some(fx.dir.path().to_path_buf()),
+        ),
+        vec![Action::Notify {
+            title: "t".into(),
+            body: "b".into(),
+        }],
+    );
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    assert_eq!(fx.jobs(), 1);
+    let enabled = |fx: &Fx| {
+        fx.store
+            .lock()
+            .unwrap()
+            .get_rule(id)
+            .unwrap()
+            .unwrap()
+            .enabled
+    };
+    // Not disabled while its job waits, and a reload keeps the rule for the dispatcher.
+    tick(&fx.ctx, at(4, 22, 1, 0));
+    assert!(enabled(&fx));
+    let rules = fx.store.lock().unwrap().list_rules().unwrap();
+    fx.ctx.dispatcher.set_rules(rules);
+    let stop = CancellationToken::new();
+    let queue = fx.ctx.dispatcher.spawn_scheduler(stop.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fx.jobs() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.cancel();
+    queue.await.unwrap();
+    assert_eq!(fx.jobs(), 0);
+    // The job ran (it was selected, not ignored).
+    assert_eq!(fx.store.lock().unwrap().list_runs(10).unwrap().len(), 1);
+    tick(&fx.ctx, at(4, 22, 2, 0));
+    assert!(!enabled(&fx));
 }

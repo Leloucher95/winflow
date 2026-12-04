@@ -358,6 +358,15 @@ impl Store {
         Ok(value.map(|s| parse_ts(0, &s)).transpose()?)
     }
 
+    /// Jobs pinned to `rule_id` that are still `queued` or `running`.
+    pub fn active_pinned_jobs(&self, rule_id: i64) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND state IN ('queued','running')",
+            [rule_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// A free-form value of the agent (the scheduler keeps `schedule:{rule id}` here).
     pub fn agent_value(&self, key: &str) -> Result<Option<String>, StoreError> {
         Ok(self

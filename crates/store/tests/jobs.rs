@@ -1097,3 +1097,26 @@ fn migrates_a_v3_database() {
     assert!(!runs[0].can_undo);
     assert_eq!(runs[0].undone_at, None);
 }
+
+#[test]
+fn active_pinned_jobs_counts_queued_and_running_of_that_rule() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .enqueue_pinned_job(Path::new("a.txt"), "f", 7, t0())
+        .unwrap();
+    store
+        .enqueue_pinned_job(Path::new("b.txt"), "f", 7, t0())
+        .unwrap();
+    store
+        .enqueue_pinned_job(Path::new("c.txt"), "f", 8, t0())
+        .unwrap();
+    store.enqueue_job(Path::new("d.txt"), "f", t0()).unwrap();
+    assert_eq!(store.active_pinned_jobs(7).unwrap(), 2);
+    let job = store.claim_due_jobs("w", t0(), 1).unwrap().remove(0);
+    assert_eq!(store.active_pinned_jobs(7).unwrap(), 2);
+    store
+        .finish_job(job.id, "w", winflow_store::JobEnd::Ignored, t0())
+        .unwrap();
+    let left = store.active_pinned_jobs(7).unwrap() + store.active_pinned_jobs(8).unwrap();
+    assert_eq!(left, 2);
+}
