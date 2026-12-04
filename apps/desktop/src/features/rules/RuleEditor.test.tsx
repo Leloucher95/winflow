@@ -118,3 +118,11 @@ test("heure invalide : message de la spec et pas d'enregistrement", async () => 
   expect(screen.getByText("Heure invalide : utilisez HH:MM.")).toBeInTheDocument();
   expect(mocked.saveRule).not.toHaveBeenCalled();
 });
+
+test("déclencheur système : la section conditions est absente", async () => {
+  const user = userEvent.setup();
+  render(<RuleEditor onDone={() => {}} onCancel={() => {}} />);
+  expect(screen.getByLabelText("Ajouter une condition")).toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText("Déclencheur"), "Quand le PC est inactif");
+  expect(screen.queryByLabelText("Ajouter une condition")).not.toBeInTheDocument();
+});

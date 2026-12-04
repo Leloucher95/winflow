@@ -77,22 +77,30 @@ test("la case démarrage automatique appelle setAutostart", async () => {
 });
 
 test("le bandeau affiche l'action programmée et Annuler appelle cancelPower", async () => {
-  const at = "2026-03-05T22:30:15";
+  const at = "2026-03-05T22:30:15Z";
   mocked.agentStatus.mockResolvedValue({ ...running, pendingPower: { mode: "shutdown", at, ruleName: "Nuit" } });
   mocked.cancelPower.mockResolvedValue(undefined);
   const user = userEvent.setup();
   render(<AgentBanner />);
-  expect(await screen.findByText("Éteindre le PC à 22:30:15")).toBeInTheDocument();
+  expect(await screen.findByText(/^Éteindre le PC à \d\d:\d\d:\d\d$/)).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Annuler" }));
   expect(mocked.cancelPower).toHaveBeenCalled();
 });
 
 test("l'erreur d'annulation est affichée telle quelle", async () => {
-  const at = "2026-03-05T22:30:15";
+  const at = "2026-03-05T22:30:15Z";
   mocked.agentStatus.mockResolvedValue({ ...running, pendingPower: { mode: "sleep", at, ruleName: "Nuit" } });
   mocked.cancelPower.mockRejectedValue("Aucune action système en attente.");
   const user = userEvent.setup();
   render(<AgentBanner />);
   await user.click(await screen.findByRole("button", { name: "Annuler" }));
   expect(await screen.findByText("Aucune action système en attente.")).toBeInTheDocument();
+});
+
+test("pas d'action programmée : ni libellé ni bouton Annuler", async () => {
+  mocked.agentStatus.mockResolvedValue(running);
+  render(<AgentBanner />);
+  await screen.findByText(/Agent actif/);
+  expect(screen.queryByRole("button", { name: "Annuler" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });

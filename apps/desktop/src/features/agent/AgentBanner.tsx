@@ -11,6 +11,7 @@ const POLL_MS = 5000;
 export function AgentBanner() {
   const [status, setStatus] = useState<AgentStatus | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   // Last status seen, to detect the running → stopped transition (one toast per stop).
   const wasRunning = useRef(false);
   const refresh = usePolling(async () => {
@@ -19,6 +20,7 @@ export function AgentBanner() {
       notifyAgentStopped().catch(() => {});
     }
     wasRunning.current = next !== null;
+    if (!next?.pendingPower) setCancelError(null);
     setStatus(next);
   }, POLL_MS);
 
@@ -34,11 +36,11 @@ export function AgentBanner() {
   }
 
   async function cancel() {
-    setError(null);
+    setCancelError(null);
     try {
       await cancelPower();
     } catch (e) {
-      setError(String(e));
+      setCancelError(String(e));
     }
     refresh();
   }
@@ -66,14 +68,14 @@ export function AgentBanner() {
       {pending && (
         <div role="alert" className="flex items-center justify-between rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2">
           <span className="font-medium">
-            {POWER_MODE_LABELS[pending.mode]} à {new Date(pending.at).toLocaleTimeString("fr-FR", { hour12: false })}
+            {POWER_MODE_LABELS[pending.mode]} à {new Date(pending.at).toLocaleTimeString("fr-FR", { hourCycle: "h23" })}
           </span>
           <Button size="sm" variant="outline" onClick={cancel}>
             Annuler
           </Button>
         </div>
       )}
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {cancelError && <p className="text-sm text-destructive">{cancelError}</p>}
     </div>
   );
 }
