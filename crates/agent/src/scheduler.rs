@@ -66,12 +66,7 @@ fn disable(store: &Mutex<Store>, dispatcher: &Dispatcher, id: i64) {
     if let Err(e) = lock(store).set_enabled(id, false) {
         tracing::error!(rule = id, "désactivation de la règle ponctuelle : {e}");
     }
-    let rest = dispatcher
-        .rules()
-        .into_iter()
-        .filter(|r| r.id != Some(id))
-        .collect();
-    dispatcher.set_rules(rest);
+    dispatcher.remove_rule(id);
 }
 
 /// What `schedule:{id}` holds: the last pass, and the trigger it was made under. A rule edited since is seen
@@ -105,17 +100,6 @@ pub fn forget_disabled(store: &Store, rules: &[Rule]) {
     }
 }
 
-/// The rule's last `Power` action (the only system action for now).
-fn power_action(rule: &Rule) -> Option<(winflow_core::PowerMode, u32)> {
-    rule.actions.iter().rev().find_map(|a| match a {
-        Action::Power {
-            mode,
-            countdown_secs,
-        } => Some((*mode, *countdown_secs)),
-        _ => None,
-    })
-}
-
 /// A system rule fires: its scripts first (on their own thread, they may take long), then its power action.
 /// `on_done` runs exactly once, whatever happens.
 fn fire_system(
@@ -135,10 +119,10 @@ fn fire_system(
             _ => None,
         })
         .collect();
-    if scripts.is_empty() {
-        return request_power(&ctx.power, rule, cancel_on_input, on_done);
-    }
     let id = rule.id.unwrap_or_default();
+    if scripts.is_empty() {
+        return request_power(&ctx.power, &ctx.dispatcher, id, cancel_on_input, on_done);
+    }
     if !lock(&ctx.scripting).insert(id) {
         tracing::warn!(rule = %rule.name, "scripts encore en cours : déclenchement ignoré");
         if let Some(on_done) = on_done {
@@ -243,26 +227,25 @@ fn fire_system(
                     on_done();
                 }
             }
-            None => request_power(&power, &rule, cancel_on_input, on_done),
+            None => request_power(&power, &dispatcher, id, cancel_on_input, on_done),
         }
     });
 }
 
-/// Asks the runner for the rule's power action. `on_done` runs when it is over, or at once if refused.
+/// Asks the runner for rule `id`'s power action as the rule stands now (it may have been edited, disabled or
+/// deleted since it fired). `on_done` runs when it is over, or at once if there is none or it is refused.
 fn request_power(
     power: &PowerRunner,
-    rule: &Rule,
+    dispatcher: &Dispatcher,
+    id: i64,
     cancel_on_input: bool,
     on_done: Option<Box<dyn FnOnce() + Send>>,
 ) {
-    let Some((mode, secs)) = power_action(rule) else {
-        if !rule
-            .actions
-            .iter()
-            .any(|a| matches!(a, Action::RunScript { .. }))
-        {
-            tracing::warn!(rule = %rule.name, "règle système sans action « Éteindre / Redémarrer / Veille » : rien à faire");
-        }
+    let Some((rule, mode, secs)) = dispatcher.live_power(id) else {
+        tracing::info!(
+            rule = id,
+            "pas d'action système : règle supprimée, désactivée ou sans action « Éteindre / Redémarrer / Veille »"
+        );
         if let Some(on_done) = on_done {
             on_done();
         }
@@ -276,7 +259,7 @@ fn request_power(
         }
     });
     let countdown = Duration::from_secs(u64::from(secs));
-    if !power.request_then(rule, mode, countdown, cancel_on_input, Some(done)) {
+    if !power.request_then(&rule, mode, countdown, cancel_on_input, Some(done)) {
         // Refused (another action is pending): the occurrence is lost, a one-off rule is over all the same.
         if let Some(f) = lock(&refused).take() {
             f();
@@ -284,10 +267,11 @@ fn request_power(
     }
 }
 
-/// Queues the files of the rule's folder as jobs pinned to it.
-fn enqueue_folder(ctx: &SchedulerCtx, rule: &Rule, id: i64) {
+/// Queues the files of the rule's folder as jobs pinned to it, created at `now`; `false` if the folder could not
+/// be read.
+fn enqueue_folder(ctx: &SchedulerCtx, rule: &Rule, id: i64, now: DateTime<Utc>) -> bool {
     let Some((folder, recursive)) = rule.trigger.folder() else {
-        return;
+        return false;
     };
     let files = match files_in(folder, recursive, MAX_FILES) {
         Ok(files) => files,
@@ -299,10 +283,9 @@ fn enqueue_folder(ctx: &SchedulerCtx, rule: &Rule, id: i64) {
                     "Plus de 1000 fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier.",
                 );
             }
-            return;
+            return false;
         }
     };
-    let now = Utc::now();
     for file in files {
         let Ok(meta) = std::fs::metadata(&file) else {
             continue;
@@ -315,6 +298,7 @@ fn enqueue_folder(ctx: &SchedulerCtx, rule: &Rule, id: i64) {
         }
     }
     ctx.dispatcher.wake();
+    true
 }
 
 /// One pass over the `AtTime` rules.
@@ -352,11 +336,13 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             continue;
         };
         let Some(t) = due(&rule.trigger, last, now) else {
-            // A one-off folder rule is disabled once its occurrence is past and its jobs are over: a reload
-            // before that would make the dispatcher ignore them (it keeps enabled rules only).
+            // A one-off folder rule is disabled once its occurrence is past, its jobs are over and its power
+            // countdown too: a reload before that would make the dispatcher ignore them (it keeps enabled rules
+            // only), and the countdown ends once its rule is no longer live.
             if date.is_some()
                 && folder.is_some()
                 && next_after(time, days, date.as_deref(), last).is_none()
+                && ctx.power.pending().is_none()
                 && lock(&ctx.store)
                     .active_pinned_jobs(id)
                     .is_ok_and(|n| n == 0)
@@ -371,8 +357,9 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             continue;
         }
         let one_off = date.is_some();
+        let missed = (now - t).to_std().is_ok_and(|late| late > MISSED_TOLERANCE);
         if rule.trigger.is_system() {
-            if (now - t).to_std().is_ok_and(|late| late > MISSED_TOLERANCE) {
+            if missed {
                 tracing::info!(rule = %rule.name, "heure manquée : action système ignorée");
                 if one_off {
                     disable(&ctx.store, &ctx.dispatcher, id);
@@ -386,8 +373,24 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             });
             fire_system(ctx, &rule, false, on_done);
         } else {
-            tracing::info!(rule = %rule.name, "heure atteinte : dossier planifié");
-            enqueue_folder(ctx, &rule, id);
+            // Spec: a missed folder time runs its files once, never its system action.
+            if missed {
+                tracing::info!(rule = %rule.name, "heure manquée : dossier planifié, action système ignorée");
+            } else {
+                tracing::info!(rule = %rule.name, "heure atteinte : dossier planifié");
+            }
+            let at = Utc::now();
+            ctx.dispatcher.set_missed(id, missed.then_some(at));
+            // Nothing to tidy on time still means « then power off »; otherwise the batch's last job asks.
+            if enqueue_folder(ctx, &rule, id, at)
+                && !missed
+                && matches!(rule.actions.last(), Some(Action::Power { .. }))
+                && lock(&ctx.store)
+                    .active_pinned_jobs(id)
+                    .is_ok_and(|n| n == 0)
+            {
+                request_power(&ctx.power, &ctx.dispatcher, id, false, None);
+            }
         }
     }
 }
@@ -422,6 +425,17 @@ pub fn idle_tick(trackers: &mut HashMap<i64, IdleTracker>, sample: &Sample, ctx:
     }
 }
 
+/// Spec: no automatic sleep while an `Idle` rule waits for its quiet period. A tracker that fired waits for new
+/// input: Windows may sleep meanwhile (after waking the PC by itself, it would otherwise stay on).
+pub fn needs_keep_awake(trackers: &HashMap<i64, IdleTracker>, rules: &[Rule]) -> bool {
+    rules.iter().any(|r| {
+        matches!(r.trigger, Trigger::Idle { .. })
+            && r.id
+                .and_then(|id| trackers.get(&id))
+                .is_none_or(IdleTracker::armed)
+    })
+}
+
 fn has_idle_rule(ctx: &SchedulerCtx) -> bool {
     ctx.dispatcher
         .rules()
@@ -430,7 +444,8 @@ fn has_idle_rule(ctx: &SchedulerCtx) -> bool {
 }
 
 /// The loop: schedule pass, then idle pass. Never panics on a store or probe error (logged). Holds a
-/// `KeepAwake` while an `Idle` rule is enabled, so the machine does not sleep before the quiet period ends.
+/// `KeepAwake` while an `Idle` rule waits for its quiet period, or while what it started still runs, so the
+/// machine does not sleep before the quiet period ends.
 pub fn spawn(ctx: Arc<SchedulerCtx>, stop: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut trackers = HashMap::new();
@@ -448,12 +463,17 @@ pub fn spawn(ctx: Arc<SchedulerCtx>, stop: CancellationToken) -> tokio::task::Jo
             if ctx.reloaded.swap(false, Ordering::SeqCst) {
                 trackers.clear();
             }
-            if has_idle_rule(&ctx) {
-                keep_awake.get_or_insert_with(winflow_platform::KeepAwake::new);
+            let idle_rule = has_idle_rule(&ctx);
+            if idle_rule {
                 match winflow_platform::sample() {
                     Ok(sample) => idle_tick(&mut trackers, &sample, &ctx),
                     Err(e) => tracing::warn!("mesure d'inactivité : {e}"),
                 }
+            }
+            // Scripts or a countdown under way: no sleep under them either.
+            let busy = !lock(&ctx.scripting).is_empty() || ctx.power.pending().is_some();
+            if needs_keep_awake(&trackers, &ctx.dispatcher.rules()) || (idle_rule && busy) {
+                keep_awake.get_or_insert_with(winflow_platform::KeepAwake::new);
             } else {
                 keep_awake = None;
             }

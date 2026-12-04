@@ -29,7 +29,7 @@ pub enum Request {
         #[ts(type = "number")]
         run_id: i64,
     },
-    /// Cancels the pending system action (answers `Ok` even if none is pending).
+    /// Cancels the pending system action (answers `Error` « Aucune action système en attente. » if none is).
     CancelPower,
 }
 

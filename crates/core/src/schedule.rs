@@ -130,6 +130,11 @@ impl IdleTracker {
         }
     }
 
+    /// False once it fired, until new keyboard or mouse input.
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+
     /// True exactly once when the machine has been quiet for the whole window.
     pub fn observe(&mut self, s: &Sample) -> bool {
         let mut quiet_since = self.quiet_since.unwrap_or(s.at);

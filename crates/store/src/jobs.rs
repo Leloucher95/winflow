@@ -76,6 +76,8 @@ pub struct Job {
     pub first_started_at: Option<DateTime<Utc>>,
     /// Set by « Exécuter maintenant »: only this rule may process the job.
     pub pinned_rule_id: Option<i64>,
+    /// When the job was enqueued; the jobs of one pinned batch share it.
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +111,7 @@ fn json<T: serde::de::DeserializeOwned>(index: usize, s: &str) -> rusqlite::Resu
     serde_json::from_str(s).map_err(|e| conversion_error(index, e))
 }
 
-pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at, pinned_rule_id";
+pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at, pinned_rule_id, created_at";
 
 fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
     let state: String = r.get(4)?;
@@ -119,6 +121,7 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
     let steps: String = r.get(13)?;
     let produced: String = r.get(14)?;
     let first_started_at: Option<String> = r.get(16)?;
+    let created_at: String = r.get(18)?;
     Ok(Job {
         id: r.get(0)?,
         source_path: PathBuf::from(r.get::<_, String>(1)?),
@@ -140,6 +143,7 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
         last_error: r.get(15)?,
         first_started_at: first_started_at.map(|s| parse_ts(16, &s)).transpose()?,
         pinned_rule_id: r.get(17)?,
+        created_at: parse_ts(18, &created_at)?,
     })
 }
 
@@ -363,6 +367,19 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND state IN ('queued','running')",
             [rule_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Jobs of the pinned batch (`rule_id`, `created_at`) that ended `failed` or `dead`.
+    pub fn failed_pinned_jobs(
+        &self,
+        rule_id: i64,
+        created_at: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND created_at = ?2 AND state IN ('failed','dead')",
+            params![rule_id, ts(created_at)],
             |r| r.get(0),
         )?)
     }

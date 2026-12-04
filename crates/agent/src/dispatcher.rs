@@ -7,11 +7,11 @@ use crate::filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};
 use crate::power::PowerRunner;
 use crate::queue::{instance_id, retry_delay, QueueOpts};
 use crate::stability::{wait_until_stable, StabilityError, StabilityOpts};
-use chrono::{DateTime, Local, Utc};
-use std::collections::HashSet;
+use chrono::{DateTime, Local, SubsecRound, Utc};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -26,7 +26,7 @@ use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
 use winflow_core::script::ScriptRunner;
 use winflow_core::undo::UndoData;
-use winflow_core::{Action, Journal, Rule, StepIntent};
+use winflow_core::{Action, Journal, PowerMode, Rule, StepIntent};
 use winflow_store::{Enqueued, Job, JobEnd, Store, StoreError};
 
 pub const FAILURE_TITLE: &str = "Winflow — échec";
@@ -74,6 +74,10 @@ pub struct Dispatcher {
     waiting: Mutex<Waiting>,
     /// Cancelled on shutdown, once the waiting jobs were given back: their waits end at once.
     stopping: CancellationToken,
+    /// Work begun before this never powers off: no shutdown at boot (spec anti-goal).
+    started: DateTime<Utc>,
+    /// Rules whose last scheduled folder firing was missed: their pinned jobs created up to then never power off.
+    missed: Mutex<HashMap<i64, DateTime<Utc>>>,
 }
 
 #[derive(Default)]
@@ -158,12 +162,38 @@ impl Dispatcher {
             wake: Notify::new(),
             waiting: Mutex::new(Waiting::default()),
             stopping: CancellationToken::new(),
+            // The store keeps milliseconds: a job claimed in this very millisecond is this agent's.
+            started: Utc::now().trunc_subsecs(3),
+            missed: Mutex::default(),
         })
     }
 
-    /// Hands the final `Power` action of file rules to `runner` (set once).
-    pub fn set_power_runner(&self, runner: Arc<PowerRunner>) {
+    /// Hands the final `Power` action of file rules to `runner` (set once), and lets its countdowns end once
+    /// their rule is no longer live.
+    pub fn set_power_runner(self: &Arc<Self>, runner: Arc<PowerRunner>) {
+        // Weak: the runner must not keep the dispatcher alive.
+        let this: Weak<Dispatcher> = Arc::downgrade(self);
+        runner.set_liveness(Arc::new(move |id| {
+            this.upgrade().is_some_and(|d| d.live_power(id).is_some())
+        }));
         let _ = self.power.set(runner);
+    }
+
+    /// Rule `id` as it stands now, with its final `Power` action; `None` once it was deleted, disabled or
+    /// edited without one. Power is always requested from this, never from an older copy of the rule.
+    pub fn live_power(&self, id: i64) -> Option<(Rule, PowerMode, u32)> {
+        let rule = lock(&self.rules).iter().find(|r| r.id == Some(id))?.clone();
+        let (mode, secs) = power_action(&rule)?;
+        Some((rule, mode, secs))
+    }
+
+    /// A scheduled folder firing of rule `id`, whose jobs are created at `at` if it was missed (`None`: on time).
+    pub fn set_missed(&self, id: i64, at: Option<DateTime<Utc>>) {
+        let mut missed = lock(&self.missed);
+        match at {
+            Some(at) => missed.insert(id, at),
+            None => missed.remove(&id),
+        };
     }
 
     /// Sets the runner of `RunScript` steps (once).
@@ -176,6 +206,11 @@ impl Dispatcher {
         let mut rules: Vec<Rule> = rules.into_iter().filter(|r| r.enabled).collect();
         rules.sort_by_key(|r| r.id.unwrap_or(i64::MAX));
         *lock(&self.rules) = rules;
+    }
+
+    /// Drops one rule, under the same lock as `set_rules`: a reload running meanwhile is not undone.
+    pub fn remove_rule(&self, id: i64) {
+        lock(&self.rules).retain(|r| r.id != Some(id));
     }
 
     pub fn rules(&self) -> Vec<Rule> {
@@ -720,18 +755,7 @@ impl Dispatcher {
             now,
         );
         lost_or_log(finished, "historique")?;
-        if let (
-            End::Done,
-            Some(power),
-            Some(Action::Power {
-                mode,
-                countdown_secs,
-            }),
-        ) = (&end, self.power.get(), rule.actions.last())
-        {
-            let countdown = std::time::Duration::from_secs(u64::from(*countdown_secs));
-            power.request(rule, *mode, countdown, false);
-        }
+        self.power_after(job, Some(rule), matches!(end, End::Done));
         if let Some(error) = &report.error {
             self.notifier
                 .notify(FAILURE_TITLE, &format!("{} : {error}", report.rule_name));
@@ -818,7 +842,64 @@ impl Dispatcher {
         let finished =
             lock(&self.store).finish_job(job.id, &self.owner, JobEnd::Ignored, Utc::now());
         lost_or_log(finished, "file d'attente")?;
+        self.power_after(job, None, false);
         Ok(JobResult::Ignored)
+    }
+
+    /// Spec « Actions système »: a finished job requests its rule's final `Power` action — a job done, or for
+    /// pinned jobs (scheduled folder, « Exécuter maintenant ») the end of their batch with no file failed. Never
+    /// for work begun before this agent started, a missed time, or a rule since deleted, disabled or without
+    /// `Power`. `rule` is the job's frozen rule, if one was selected.
+    fn power_after(&self, job: &Job, rule: Option<&Rule>, done: bool) {
+        let Some(power) = self.power.get() else {
+            return;
+        };
+        if rule.is_some_and(|r| power_action(r).is_none()) {
+            return;
+        }
+        let Some((current, mode, secs)) = job
+            .pinned_rule_id
+            .or(rule.and_then(|r| r.id))
+            .and_then(|id| self.live_power(id))
+        else {
+            return;
+        };
+        let begun = match job.pinned_rule_id {
+            None if !done => return,
+            None => job.first_started_at,
+            Some(id) => {
+                let (active, failed) = {
+                    let store = lock(&self.store);
+                    (
+                        store.active_pinned_jobs(id),
+                        store.failed_pinned_jobs(id, job.created_at),
+                    )
+                };
+                if !active.is_ok_and(|n| n == 0) {
+                    // Not the last job of its batch.
+                    return;
+                }
+                if !failed.is_ok_and(|n| n == 0) {
+                    tracing::info!(rule = %current.name, "action système ignorée : un fichier du lot a échoué");
+                    return;
+                }
+                if lock(&self.missed)
+                    .get(&id)
+                    .is_some_and(|at| job.created_at <= *at)
+                {
+                    tracing::info!(rule = %current.name, "heure manquée : action système ignorée");
+                    return;
+                }
+                // The batch, not only this job: one resumed after a restart must not power off at boot.
+                Some(job.created_at)
+            }
+        };
+        if begun.is_some_and(|t| t < self.started) {
+            tracing::info!(rule = %current.name, "action système ignorée : travail commencé avant le démarrage de l'agent");
+            return;
+        }
+        let countdown = std::time::Duration::from_secs(u64::from(secs));
+        power.request(&current, mode, countdown, false);
     }
 
     /// Gives the job back without counting the attempt (the dispatcher is shutting down).
@@ -826,6 +907,17 @@ impl Dispatcher {
         let released = lock(&self.store).release_job(job.id, &self.owner);
         lost_or_log(released, "file d'attente")?;
         Ok(JobResult::Released)
+    }
+}
+
+/// The rule's final `Power` action (spec: `Power` is always the last one).
+fn power_action(rule: &Rule) -> Option<(PowerMode, u32)> {
+    match rule.actions.last()? {
+        Action::Power {
+            mode,
+            countdown_secs,
+        } => Some((*mode, *countdown_secs)),
+        _ => None,
     }
 }
 

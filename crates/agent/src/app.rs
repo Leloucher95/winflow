@@ -56,8 +56,8 @@ impl Agent {
         let rules = lock(&self.store).list_rules()?;
         let folders = watched_folders(&rules);
         scheduler::forget_disabled(&lock(&self.store), &rules);
+        // A pending action whose rule is gone ends at its next countdown second (its liveness check).
         self.dispatcher.set_rules(rules);
-        self.power.cancel_if_rule_gone(&self.dispatcher.rules());
         self.schedule.reloaded.store(true, Ordering::SeqCst);
         // Drop the old watcher before creating the new one.
         watching.1 = None;

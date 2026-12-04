@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use winflow_agent::dispatcher::Dispatcher;
-use winflow_agent::power::{Executor, InputProbe, PowerRunner};
+use winflow_agent::dispatcher::{Dispatcher, JobResult};
+use winflow_agent::power::{Executor, InputProbe, PowerRunner, RULE_GONE};
 use winflow_agent::queue::QueueOpts;
-use winflow_agent::scheduler::{forget_disabled, idle_tick, state_value, tick, SchedulerCtx};
+use winflow_agent::scheduler::{
+    forget_disabled, idle_tick, needs_keep_awake, state_value, tick, SchedulerCtx,
+};
 use winflow_agent::StabilityOpts;
 use winflow_core::schedule::{IdleTracker, Sample};
 use winflow_core::script::ScriptRunner;
@@ -46,7 +48,7 @@ impl ScriptRunner for FakeScript {
         if script == "PANIC" {
             panic!("boom");
         }
-        if script.contains("FAIL") {
+        if script.contains("FAIL") || file.is_some_and(|f| f.to_string_lossy().contains("FAIL")) {
             return Err("Le script a échoué (code 2) : boom".into());
         }
         Ok(())
@@ -93,6 +95,8 @@ fn fx(probe_secs: u64) -> Fx {
     );
     let dir = tempfile::tempdir().unwrap();
     let scripts = Arc::new(FakeScript::default());
+    dispatcher.set_power_runner(power.clone());
+    dispatcher.set_script_runner(scripts.clone());
     Fx {
         scripts: scripts.clone(),
         dir,
@@ -660,4 +664,398 @@ async fn one_off_folder_rule_survives_a_reload_until_its_jobs_finish() {
     assert_eq!(fx.store.lock().unwrap().list_runs(10).unwrap().len(), 1);
     tick(&fx.ctx, at(4, 22, 2, 0));
     assert!(!enabled(&fx));
+}
+
+// --- Final review: power safety -------------------------------------------------------------------------------
+
+fn notify() -> Action {
+    Action::Notify {
+        title: "t".into(),
+        body: "b".into(),
+    }
+}
+
+fn then_power(mut actions: Vec<Action>) -> Vec<Action> {
+    actions.extend(power());
+    actions
+}
+
+fn file_rule(fx: &Fx) -> Trigger {
+    Trigger::FileAppeared {
+        folder: fx.dir.path().to_path_buf(),
+        recursive: false,
+    }
+}
+
+impl Fx {
+    /// Active job ids, ordered by source file name.
+    fn job_ids(&self) -> Vec<i64> {
+        let mut jobs = self.store.lock().unwrap().list_active_jobs().unwrap();
+        jobs.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+        jobs.into_iter().map(|j| j.id).collect()
+    }
+
+    /// Claims job `id` at `at` and runs it to its outcome.
+    async fn run_one_at(&self, id: i64, at: DateTime<Utc>) -> JobResult {
+        let owner = self.ctx.dispatcher.owner().to_string();
+        let job = self
+            .store
+            .lock()
+            .unwrap()
+            .claim_job(id, &owner, at)
+            .unwrap()
+            .unwrap();
+        self.ctx.dispatcher.run_job(job).await
+    }
+
+    async fn run_one(&self, id: i64) -> JobResult {
+        self.run_one_at(id, Utc::now()).await
+    }
+
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        let path = self.dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path
+    }
+
+    fn replace_rule(&self, id: i64, actions: Vec<Action>) {
+        let rule = self.store.lock().unwrap().get_rule(id).unwrap().unwrap();
+        self.store
+            .lock()
+            .unwrap()
+            .save_rule(&Rule { actions, ..rule })
+            .unwrap();
+        let rules = self.store.lock().unwrap().list_rules().unwrap();
+        self.ctx.dispatcher.set_rules(rules);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missed_folder_time_runs_its_files_but_never_powers_off() {
+    let fx = fx(u64::MAX);
+    fx.file("a.txt");
+    let folder = Some(fx.dir.path().to_path_buf());
+    let id = fx.add(at_time("22:00", None, folder), then_power(vec![notify()]));
+    fx.set_last(id, at(3, 21, 0, 0));
+    tick(&fx.ctx, at(4, 8, 0, 0));
+    assert_eq!(fx.jobs(), 1);
+    let results = fx.ctx.dispatcher.drain().await;
+    assert!(matches!(results[0], JobResult::Done(_)), "{results:?}");
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missed_empty_folder_requests_nothing() {
+    let fx = fx(u64::MAX);
+    let folder = Some(fx.dir.path().to_path_buf());
+    let id = fx.add(at_time("22:00", None, folder), then_power(vec![notify()]));
+    fx.set_last(id, at(3, 21, 0, 0));
+    tick(&fx.ctx, at(4, 8, 0, 0));
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_batch_powers_off_after_its_last_file_only() {
+    let fx = fx(u64::MAX);
+    fx.file("a.txt");
+    fx.file("b.txt");
+    let folder = Some(fx.dir.path().to_path_buf());
+    let id = fx.add(at_time("22:00", None, folder), then_power(vec![notify()]));
+    fx.set_last(id, at(4, 21, 59, 0));
+    tick(&fx.ctx, at(4, 22, 0, 5));
+    let ids = fx.job_ids();
+    assert_eq!(ids.len(), 2);
+    assert!(matches!(fx.run_one(ids[0]).await, JobResult::Done(_)));
+    assert!(
+        fx.ctx.power.pending().is_none(),
+        "power requested before the batch is over"
+    );
+    assert!(matches!(fx.run_one(ids[1]).await, JobResult::Done(_)));
+    assert!(fx.ctx.power.pending().is_some());
+    fx.wait_calls(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_batch_whose_last_file_is_ignored_still_powers_off() {
+    let fx = fx(u64::MAX);
+    fx.file("a.txt");
+    let b = fx.file("b.txt");
+    let folder = Some(fx.dir.path().to_path_buf());
+    let id = fx.add(at_time("22:00", None, folder), then_power(vec![notify()]));
+    fx.set_last(id, at(4, 21, 59, 0));
+    tick(&fx.ctx, at(4, 22, 0, 5));
+    let ids = fx.job_ids();
+    assert!(matches!(fx.run_one(ids[0]).await, JobResult::Done(_)));
+    std::fs::remove_file(b).unwrap();
+    assert_eq!(fx.run_one(ids[1]).await, JobResult::Ignored);
+    assert!(fx.ctx.power.pending().is_some());
+    fx.wait_calls(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_file_keeps_the_batch_from_powering_off() {
+    let fx = fx(u64::MAX);
+    fx.file("a-FAIL.txt");
+    fx.file("b.txt");
+    let folder = Some(fx.dir.path().to_path_buf());
+    let id = fx.add(
+        at_time("22:00", None, folder),
+        then_power(vec![script("x")]),
+    );
+    fx.set_last(id, at(4, 21, 59, 0));
+    tick(&fx.ctx, at(4, 22, 0, 5));
+    let ids = fx.job_ids();
+    assert!(matches!(fx.run_one(ids[0]).await, JobResult::Failed(_)));
+    assert!(matches!(fx.run_one(ids[1]).await, JobResult::Done(_)));
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_time_empty_folder_still_powers_off() {
+    let fx = fx(u64::MAX);
+    let folder = Some(fx.dir.path().to_path_buf());
+    let id = fx.add(at_time("22:00", None, folder), then_power(vec![notify()]));
+    fx.set_last(id, at(4, 21, 59, 0));
+    tick(&fx.ctx, at(4, 22, 0, 5));
+    assert!(fx.ctx.power.pending().is_some());
+    fx.wait_calls(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_off_folder_rule_is_not_disabled_during_its_countdown() {
+    let fx = fx(u64::MAX);
+    let folder = Some(fx.dir.path().to_path_buf());
+    let id = fx.add(
+        at_time("22:00", Some("2026-12-04"), folder),
+        vec![
+            notify(),
+            Action::Power {
+                mode: PowerMode::Shutdown,
+                countdown_secs: 600,
+            },
+        ],
+    );
+    fx.set_last(id, at(4, 21, 59, 0));
+    tick(&fx.ctx, at(4, 22, 0, 5));
+    assert!(fx.ctx.power.pending().is_some());
+    // Disabling it now would cancel its own countdown.
+    tick(&fx.ctx, at(4, 22, 0, 30));
+    assert!(fx.ctx.power.pending().is_some());
+    fx.wait_calls(1).await;
+    tick(&fx.ctx, at(4, 22, 1, 0));
+    fx.wait_disabled(id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_job_begun_before_the_agent_started_never_powers_off() {
+    let fx = fx(u64::MAX);
+    fx.add(file_rule(&fx), then_power(vec![notify()]));
+    let file = fx.file("a.txt");
+    let earlier = Utc::now() - chrono::TimeDelta::hours(1);
+    let meta = std::fs::metadata(&file).unwrap();
+    let enqueued = fx
+        .store
+        .lock()
+        .unwrap()
+        .enqueue_job(&file, &winflow_core::paths::fingerprint(&meta), earlier)
+        .unwrap();
+    let winflow_store::Enqueued::New(job) = enqueued else {
+        panic!("{enqueued:?}")
+    };
+    // Claimed by the previous agent, then resumed by this one.
+    let owner = fx.ctx.dispatcher.owner().to_string();
+    fx.store
+        .lock()
+        .unwrap()
+        .claim_job(job, &owner, earlier)
+        .unwrap();
+    fx.store.lock().unwrap().requeue_orphans(earlier).unwrap();
+    assert!(matches!(fx.run_one(job).await, JobResult::Done(_)));
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_enqueued_before_the_agent_started_never_powers_off() {
+    let fx = fx(u64::MAX);
+    let folder = Some(fx.dir.path().to_path_buf());
+    let id = fx.add(at_time("22:00", None, folder), then_power(vec![notify()]));
+    let file = fx.file("a.txt");
+    let earlier = Utc::now() - chrono::TimeDelta::hours(1);
+    let meta = std::fs::metadata(&file).unwrap();
+    let enqueued = fx
+        .store
+        .lock()
+        .unwrap()
+        .enqueue_pinned_job(&file, &winflow_core::paths::fingerprint(&meta), id, earlier)
+        .unwrap();
+    let winflow_store::Enqueued::New(job) = enqueued else {
+        panic!("{enqueued:?}")
+    };
+    // Never claimed before the restart: its first claim is this agent's.
+    assert!(matches!(fx.run_one(job).await, JobResult::Done(_)));
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_rule_edited_during_its_job_loses_power() {
+    let fx = fx(u64::MAX);
+    let id = fx.add(file_rule(&fx), then_power(vec![notify()]));
+    let file = fx.file("a.txt");
+    let meta = std::fs::metadata(&file).unwrap();
+    let enqueued = fx
+        .store
+        .lock()
+        .unwrap()
+        .enqueue_job(&file, &winflow_core::paths::fingerprint(&meta), Utc::now())
+        .unwrap();
+    let winflow_store::Enqueued::New(job) = enqueued else {
+        panic!("{enqueued:?}")
+    };
+    // The job froze the rule with its power action...
+    let owner = fx.ctx.dispatcher.owner().to_string();
+    let claimed = fx
+        .store
+        .lock()
+        .unwrap()
+        .claim_job(job, &owner, Utc::now())
+        .unwrap()
+        .unwrap();
+    let frozen = fx.ctx.dispatcher.rules()[0].clone();
+    fx.store
+        .lock()
+        .unwrap()
+        .freeze_rule(job, &owner, &frozen, Utc::now())
+        .unwrap();
+    // ...then the user removed it before the job ended.
+    fx.replace_rule(id, vec![notify()]);
+    let claimed = winflow_store::Job {
+        rule_snapshot: Some(frozen),
+        ..claimed
+    };
+    assert!(matches!(
+        fx.ctx.dispatcher.run_job(claimed).await,
+        JobResult::Done(_)
+    ));
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn power_removed_during_scripts_is_not_requested() {
+    let fx = fx(u64::MAX);
+    let tx = fx.gate();
+    let id = fx.add(
+        at_time("22:00", None, None),
+        then_power(vec![script("BLOCK")]),
+    );
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    fx.wait_ran(1).await;
+    fx.replace_rule(id, vec![script("BLOCK")]);
+    tx.send(()).unwrap();
+    fx.wait_runs(1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn power_mode_changed_during_scripts_uses_the_current_one() {
+    let fx = fx(u64::MAX);
+    let tx = fx.gate();
+    let id = fx.add(
+        at_time("22:00", None, None),
+        then_power(vec![script("BLOCK")]),
+    );
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    fx.wait_ran(1).await;
+    fx.replace_rule(
+        id,
+        vec![
+            script("BLOCK"),
+            Action::Power {
+                mode: PowerMode::Sleep,
+                countdown_secs: 600,
+            },
+        ],
+    );
+    tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fx.ctx.power.pending().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fx.ctx.power.pending().unwrap().mode, PowerMode::Sleep);
+    fx.ctx.power.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn countdown_ends_when_its_rule_is_removed() {
+    let fx = fx(u64::MAX);
+    let id = fx.add(
+        at_time("22:00", None, None),
+        vec![Action::Power {
+            mode: PowerMode::Shutdown,
+            countdown_secs: 600,
+        }],
+    );
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    assert!(fx.ctx.power.pending().is_some());
+    fx.ctx.dispatcher.set_rules(vec![]);
+    let runs = fx.wait_runs(1).await;
+    assert_eq!(runs[0].error.as_deref(), Some(RULE_GONE));
+    assert!(fx.ctx.power.pending().is_none());
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_rule_keeps_the_others() {
+    let fx = fx(u64::MAX);
+    let a = fx.add(at_time("22:00", None, None), power());
+    let b = fx.add(at_time("23:00", None, None), power());
+    fx.ctx.dispatcher.remove_rule(a);
+    let ids: Vec<_> = fx.ctx.dispatcher.rules().iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![Some(b)]);
+}
+
+#[test]
+fn keep_awake_only_while_an_idle_tracker_is_armed() {
+    let idle = Rule {
+        id: Some(1),
+        name: "Inactif".into(),
+        enabled: true,
+        trigger: Trigger::Idle {
+            minutes: 5,
+            max_network_kib_per_s: None,
+            max_cpu_percent: None,
+        },
+        match_mode: MatchMode::All,
+        conditions: vec![],
+        actions: power(),
+    };
+    let mut trackers: HashMap<i64, IdleTracker> = HashMap::new();
+    // No tracker yet: it starts armed.
+    assert!(needs_keep_awake(&trackers, std::slice::from_ref(&idle)));
+    assert!(!needs_keep_awake(&trackers, &[]));
+    let t0 = Utc::now();
+    let quiet = |secs: i64, input_idle_secs: u64| Sample {
+        at: t0 + chrono::TimeDelta::seconds(secs),
+        input_idle_secs,
+        net_bytes: 0,
+        cpu_busy: 0,
+        cpu_total: 0,
+    };
+    let tracker = trackers.entry(1).or_insert(IdleTracker::new(5, None, None));
+    tracker.observe(&quiet(0, 1000));
+    assert!(tracker.observe(&quiet(301, 1000)));
+    // Fired: waiting for the user to come back, Windows may sleep.
+    assert!(!needs_keep_awake(&trackers, std::slice::from_ref(&idle)));
+    trackers.get_mut(&1).unwrap().observe(&quiet(316, 0));
+    assert!(needs_keep_awake(&trackers, std::slice::from_ref(&idle)));
 }

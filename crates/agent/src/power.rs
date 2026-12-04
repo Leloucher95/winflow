@@ -5,7 +5,7 @@ use chrono::{Local, SecondsFormat};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use winflow_core::engine::{RunReport, RunStatus, StepRecord};
@@ -14,7 +14,12 @@ use winflow_core::{PowerMode, Rule};
 use winflow_ipc::PendingPower;
 use winflow_store::Store;
 
+/// Banner, tray menu or input.
 pub const CANCELLED: &str = "Annulé par l'utilisateur";
+pub const STOPPED: &str = "Annulé : arrêt de l'agent";
+pub const RULE_GONE: &str = "Annulé : règle supprimée ou désactivée";
+/// Whether rule `id` still asks for its power action (enabled, still ending with `Power`).
+pub type Liveness = Arc<dyn Fn(i64) -> bool + Send + Sync>;
 
 pub type Executor = Arc<dyn Fn(PowerMode) -> io::Result<()> + Send + Sync>;
 /// Seconds since the last keyboard or mouse input.
@@ -41,7 +46,6 @@ pub static TRAY_LINK: TrayLink = TrayLink {
 
 struct Pending {
     id: u64,
-    rule_id: Option<i64>,
     info: PendingPower,
     token: CancellationToken,
 }
@@ -57,6 +61,8 @@ struct Inner {
     next_id: AtomicU64,
     /// The agent's shutdown: cancels the pending action and refuses new ones.
     stop: CancellationToken,
+    /// Checked every countdown second; unset: every rule is live.
+    is_live: OnceLock<Liveness>,
 }
 
 pub struct PowerRunner {
@@ -106,6 +112,7 @@ impl PowerRunner {
                 state: Mutex::new(None),
                 next_id: AtomicU64::new(0),
                 stop,
+                is_live: OnceLock::new(),
             }),
             handle: tokio::runtime::Handle::current(),
         }
@@ -151,7 +158,6 @@ impl PowerRunner {
             TRAY_LINK.cancel_requested.store(false, Ordering::SeqCst);
             *state = Some(Pending {
                 id,
-                rule_id: rule.id,
                 info: PendingPower {
                     mode,
                     at: at.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -173,7 +179,7 @@ impl PowerRunner {
         self.handle.spawn(async move {
             let started_at = Local::now();
             let outcome = runner
-                .countdown(id, mode, secs, cancel_on_input, token)
+                .countdown(id, rule_id, mode, secs, cancel_on_input, token)
                 .await;
             let (status, error) = match outcome {
                 Ok(()) => (RunStatus::Success, None),
@@ -220,16 +226,24 @@ impl PowerRunner {
     async fn countdown(
         &self,
         id: u64,
+        rule_id: Option<i64>,
         mode: PowerMode,
         secs: u64,
         cancel_on_input: bool,
         token: CancellationToken,
     ) -> Result<(), String> {
         let mut elapsed = 0;
+        // What the history says if it ends cancelled; an outside `cancel` is the user's.
+        let mut why = CANCELLED;
+        let live = || match (rule_id, self.inner.is_live.get()) {
+            (Some(rule), Some(is_live)) => is_live(rule),
+            _ => true,
+        };
         while elapsed < secs && !token.is_cancelled() {
             tokio::select! {
                 _ = token.cancelled() => {}
                 _ = self.inner.stop.cancelled() => {
+                    why = STOPPED;
                     self.cancel_own(id);
                 }
                 _ = tokio::time::sleep(self.inner.tick) => {
@@ -237,13 +251,17 @@ impl PowerRunner {
                     let by_tray = TRAY_LINK.cancel_requested.swap(false, Ordering::SeqCst);
                     // Input newer than the start of the countdown: the user is back.
                     let by_input = cancel_on_input && (self.inner.input_probe)() < elapsed;
-                    if by_tray || by_input {
+                    if !live() {
+                        why = RULE_GONE;
+                        self.cancel_own(id);
+                    } else if by_tray || by_input {
                         self.cancel_own(id);
                     }
                 }
             }
         }
-        if self.inner.stop.is_cancelled() {
+        if self.inner.stop.is_cancelled() && !token.is_cancelled() {
+            why = STOPPED;
             self.cancel_own(id);
         }
         // `cancel` holds the lock while it cancels, and a click is read under it: from here on the decision is final.
@@ -258,7 +276,7 @@ impl PowerRunner {
             }
         };
         if !fire {
-            return Err(CANCELLED.into());
+            return Err(why.into());
         }
         let executor = self.inner.executor.clone();
         match tokio::task::spawn_blocking(move || executor(mode)).await {
@@ -279,17 +297,6 @@ impl PowerRunner {
         }
     }
 
-    /// Cancels the pending action if its rule is no longer among the enabled `rules` (a reload).
-    pub fn cancel_if_rule_gone(&self, rules: &[Rule]) {
-        let gone = lock(&self.inner.state).as_ref().is_some_and(|p| {
-            p.rule_id
-                .is_some_and(|id| !rules.iter().any(|r| r.id == Some(id)))
-        });
-        if gone {
-            self.cancel();
-        }
-    }
-
     /// Cancels the pending action; `false` if none.
     pub fn cancel(&self) -> bool {
         let mut state = lock(&self.inner.state);
@@ -301,6 +308,11 @@ impl PowerRunner {
             }
             None => false,
         }
+    }
+
+    /// Sets the check that cancels a countdown whose rule was deleted, disabled or lost its `Power` (once).
+    pub fn set_liveness(&self, is_live: Liveness) {
+        let _ = self.inner.is_live.set(is_live);
     }
 
     /// Seconds since the last keyboard or mouse input (0 if unreadable).

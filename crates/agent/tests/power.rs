@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use winflow_agent::power::TRAY_LINK;
-use winflow_agent::power::{probe_from, Executor, InputProbe, PowerRunner, CANCELLED};
+use winflow_agent::power::{
+    probe_from, Executor, InputProbe, PowerRunner, CANCELLED, RULE_GONE, STOPPED,
+};
 use winflow_core::testing::RecordingNotifier;
 use winflow_core::{Action, MatchMode, PowerMode, Rule, Trigger};
 use winflow_store::{RunRow, Store};
@@ -196,7 +198,8 @@ async fn stop_cancels_pending_and_refuses_new() {
     fx.stop.cancel();
     let rows = runs(&fx, 1).await;
     assert_eq!(fx.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(rows[0].error.as_deref(), Some(CANCELLED));
+    assert_eq!(rows[0].error.as_deref(), Some(STOPPED));
+    assert_eq!(STOPPED, "Annulé : arrêt de l'agent");
     assert!(fx.runner.pending().is_none());
     assert!(!fx
         .runner
@@ -237,19 +240,29 @@ fn failing_input_probe_counts_as_input() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn reload_without_the_rule_cancels() {
+async fn countdown_ends_once_its_rule_is_no_longer_live() {
     let _serial = SERIAL.lock().await;
     let fx = fx(u64::MAX, false);
     let rule = fx.rule();
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let seen = live.clone();
+    let id = rule.id.unwrap();
+    fx.runner.set_liveness(Arc::new(move |rule_id| {
+        assert_eq!(rule_id, id);
+        seen.load(Ordering::SeqCst)
+    }));
     fx.runner.request(
         &rule,
         PowerMode::Shutdown,
         Duration::from_secs(10_000),
         false,
     );
-    fx.runner.cancel_if_rule_gone(&[rule]);
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(fx.runner.pending().is_some());
-    fx.runner.cancel_if_rule_gone(&[]);
+    live.store(false, Ordering::SeqCst);
+    let rows = runs(&fx, 1).await;
+    assert_eq!(rows[0].error.as_deref(), Some(RULE_GONE));
+    assert_eq!(RULE_GONE, "Annulé : règle supprimée ou désactivée");
     assert!(fx.runner.pending().is_none());
-    assert_eq!(runs(&fx, 1).await[0].error.as_deref(), Some(CANCELLED));
+    assert_eq!(fx.calls.load(Ordering::SeqCst), 0);
 }
