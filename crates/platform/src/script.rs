@@ -13,9 +13,6 @@ use winflow_core::script::ScriptRunner;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// Prepended to every script so PowerShell 5.1 writes UTF-8 whatever the console code page is. It shares
-/// the script's first line, so PowerShell's line numbers stay the user's.
-const UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ";
 /// How long the readers get, once PowerShell is gone, to hand back what a surviving child still holds open.
 const READER_GRACE: Duration = Duration::from_secs(2);
 const EXCERPT_CHARS: usize = 500;
@@ -88,8 +85,7 @@ impl Drain {
     }
 }
 
-/// UTF-8 (what the prelude makes PowerShell write). Parse errors come out before the prelude runs, in the
-/// OEM code page: bytes that are not valid UTF-8 are decoded as such.
+/// PowerShell 5.1 writes in the console's OEM code page; valid UTF-8 (PowerShell 7, ASCII) is kept as is.
 fn decode(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
@@ -129,7 +125,6 @@ impl ScriptRunner for PowerShellRunner {
         ));
         // UTF-8 with BOM: PowerShell 5.1 reads a BOM-less file as ANSI and mangles accents.
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(UTF8_PRELUDE.as_bytes());
         bytes.extend_from_slice(script.as_bytes());
         fs::write(&path, bytes).map_err(|e| format!("Impossible de préparer le script : {e}"))?;
         let _temp = TempScript(path.clone());
@@ -327,6 +322,34 @@ mod tests {
             r.purge_stale();
             assert!(!d.path().join("tmp/winflow-script-1-0.ps1").exists());
             assert!(d.path().join("tmp/autre.txt").exists());
+        }
+
+        #[test]
+        fn accented_stderr_survives() {
+            let d = tempfile::tempdir().unwrap();
+            let err = runner(d.path())
+                .run(
+                    "[Console]::Error.WriteLine(\"Échec é\"); exit 2",
+                    None,
+                    "r",
+                    Duration::from_secs(60),
+                )
+                .unwrap_err();
+            assert_eq!(err, "Le script a échoué (code 2) : Échec é");
+        }
+
+        #[test]
+        fn param_first_line_runs() {
+            let d = tempfile::tempdir().unwrap();
+            runner(d.path())
+                .run(
+                    "param()
+Write-Output ok",
+                    None,
+                    "r",
+                    Duration::from_secs(60),
+                )
+                .unwrap();
         }
 
         #[test]
