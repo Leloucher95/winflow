@@ -201,3 +201,26 @@ fn idle_tracker_rearms_only_after_input() {
     }
     assert_eq!(fired, 2);
 }
+
+#[test]
+fn due_returns_latest_missed_occurrence() {
+    let t = at_time("08:00");
+    // Slept three days; today's 08:00 was missed by 5 min.
+    let got = due(&t, local(2026, 12, 1, 9, 0), local(2026, 12, 4, 8, 5));
+    assert_eq!(got, Some(local(2026, 12, 4, 8, 0)));
+    // Inclusive on `now`.
+    let got = due(&t, local(2026, 12, 3, 9, 0), local(2026, 12, 4, 8, 0));
+    assert_eq!(got, Some(local(2026, 12, 4, 8, 0)));
+}
+
+#[test]
+fn idle_tracker_survives_decreasing_counters() {
+    let t0 = Utc::now();
+    let mut t = IdleTracker::new(5, Some(100), Some(50));
+    for (i, s) in (0..=120).step_by(30).enumerate() {
+        let mut x = quiet(t0, s);
+        x.net_bytes = 10_000 - i as u64 * 1000;
+        x.cpu_busy = 100 - i as u64 * 10;
+        assert!(!t.observe(&x));
+    }
+}

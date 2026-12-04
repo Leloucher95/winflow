@@ -61,7 +61,7 @@ fn next_after_in<Tz: TimeZone>(
 }
 
 /// The first occurrence strictly after `after`; `None` if a one-off `date` has passed
-/// or `time`/`date` are malformed.
+/// or `time`/`date` are malformed. `days` is ignored when `date` is set.
 pub fn next_after(
     time: &str,
     days: &[Day],
@@ -71,7 +71,7 @@ pub fn next_after(
     next_after_in(time, days, date, after)
 }
 
-/// The occurrence of an `AtTime` trigger in `(last, now]`, if any.
+/// The latest occurrence of an `AtTime` trigger in `(last, now]`, if any.
 pub fn due(
     trigger: &Trigger,
     last: DateTime<Local>,
@@ -83,7 +83,19 @@ pub fn due(
     else {
         return None;
     };
-    next_after(time, days, date.as_deref(), last).filter(|t| *t <= now)
+    // The latest occurrence wins: after a long sleep only the freshest one is relevant.
+    let mut latest = None;
+    let mut from = last;
+    for _ in 0..1000 {
+        match next_after(time, days, date.as_deref(), from) {
+            Some(t) if t <= now => {
+                latest = Some(t);
+                from = t;
+            }
+            _ => break,
+        }
+    }
+    latest
 }
 
 /// Cumulative counters taken by the platform layer.
@@ -96,6 +108,7 @@ pub struct Sample {
     pub cpu_total: u64,
 }
 
+#[derive(Debug)]
 pub struct IdleTracker {
     window: i64,
     max_kib_per_s: Option<u32>,
@@ -123,7 +136,7 @@ impl IdleTracker {
         if let Some(p) = self.prev {
             let dt = (s.at - p.at).num_seconds();
             if dt > 0 {
-                let input = s.input_idle_secs < dt as u64;
+                let input = s.input_idle_secs + 1 < dt as u64;
                 let net_kib_s = s.net_bytes.saturating_sub(p.net_bytes) as f64 / 1024.0 / dt as f64;
                 let dtotal = s.cpu_total.saturating_sub(p.cpu_total);
                 let cpu = if dtotal == 0 {
@@ -141,10 +154,12 @@ impl IdleTracker {
                 }
             }
         }
+        // A backward clock must not leave quiet_since in the future.
+        let quiet_since = quiet_since.min(s.at);
         self.prev = Some(*s);
         self.quiet_since = Some(quiet_since);
         let fire = self.armed
-            && s.input_idle_secs as i64 >= self.window
+            && s.input_idle_secs >= self.window as u64
             && (s.at - quiet_since).num_seconds() >= self.window;
         if fire {
             self.armed = false;
