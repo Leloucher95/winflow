@@ -5,6 +5,7 @@ use crate::catchup::{catch_up, CatchUp};
 use crate::dispatcher::Dispatcher;
 use crate::queue::QueueOpts;
 use crate::stability::StabilityOpts;
+use crate::undo::undo_run;
 use crate::watcher::{start_watching, watched_folders, WatchHandle};
 use anyhow::Context;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -71,7 +72,7 @@ impl Agent {
         }
     }
 
-    fn handle(&self, request: Request) -> Response {
+    async fn handle(&self, request: Request) -> Response {
         match request {
             Request::Ping => Response::Pong,
             Request::Status => Response::Status(self.status()),
@@ -81,6 +82,19 @@ impl Agent {
                     message: e.to_string(),
                 },
             },
+            Request::UndoRun { run_id } => {
+                let (store, dispatcher) = (self.store.clone(), self.dispatcher.clone());
+                // File work off the async threads: Ping and Status keep answering.
+                match tokio::task::spawn_blocking(move || undo_run(&store, &dispatcher, run_id))
+                    .await
+                {
+                    Ok(Ok(())) => Response::Ok,
+                    Ok(Err(message)) => Response::Error { message },
+                    Err(e) => Response::Error {
+                        message: format!("Annulation impossible : {e}"),
+                    },
+                }
+            }
         }
     }
 }
@@ -142,7 +156,7 @@ pub async fn run(
     let handler_agent = agent.clone();
     let handler = move |request: Request| {
         let agent = handler_agent.clone();
-        async move { agent.handle(request) }
+        async move { agent.handle(request).await }
     };
     let mut serving = tokio::spawn(serve(server, handler, stop_serving.clone()));
     tracing::info!(socket = %config.socket_name, "agent à l'écoute");

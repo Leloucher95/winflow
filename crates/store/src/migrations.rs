@@ -55,6 +55,8 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX runs_job_id ON runs(job_id);",
     // 3 — jobs pinned to one rule (« Exécuter maintenant »)
     "ALTER TABLE jobs ADD COLUMN pinned_rule_id INTEGER;",
+    // 4 — undo data (JSON) and undone timestamp on runs
+    "ALTER TABLE runs ADD COLUMN undo TEXT; ALTER TABLE runs ADD COLUMN undone_at TEXT;",
 ];
 
 /// Applies the missing migrations, each in its own `BEGIN IMMEDIATE` transaction that re-reads `user_version`:

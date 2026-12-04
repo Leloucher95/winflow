@@ -198,11 +198,12 @@ async fn still_writing_schedules_a_retry() {
         None,
         fx.notifier.clone(),
         StabilityOpts {
-            poll: Duration::from_millis(50),
-            stable_polls: 2,
+            poll: Duration::from_millis(100),
+            // A quiet 400 ms is needed to call the file stable: a writer stalled by a busy CI runner stays "growing".
+            stable_polls: 4,
             timeout: Duration::from_secs(2),
             // Still growing when the cap is reached.
-            max_wait: Duration::from_millis(300),
+            max_wait: Duration::from_millis(600),
         },
         queue_opts(),
     );
@@ -212,23 +213,26 @@ async fn still_writing_schedules_a_retry() {
         vec![mv(&fx.p("out"))],
     )]);
     let file = fx.write("in/big.bin");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = {
-        let file = file.clone();
+        let (file, stop) = (file.clone(), stop.clone());
+        // Keeps growing until the dispatcher has given up, not for a fixed time that a slow runner could outlast.
         std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            while start.elapsed() < Duration::from_millis(700) {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut f = std::fs::OpenOptions::new()
                     .append(true)
                     .open(&file)
                     .unwrap();
                 f.write_all(&[0; 1024]).unwrap();
                 drop(f);
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(10));
             }
         })
     };
-    assert!(d.handle_path(file.clone()).await.is_none());
+    let handled = d.handle_path(file.clone()).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     writer.join().unwrap();
+    assert!(handled.is_none());
     let jobs = fx.store.lock().unwrap().list_active_jobs().unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "queued");
@@ -463,4 +467,65 @@ async fn pinned_still_writing_is_attributed_to_the_pinned_rule() {
     assert_eq!(runs[0].rule_id, b.id);
     assert_eq!(runs[0].rule_name, "B");
     assert!(file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_restored_file_is_not_reprocessed() {
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.rule("R", vec![], vec![mv(&fx.p("out"))])]);
+    let src = fx.write("in/a.zip");
+    d.handle_path(src.clone()).await.unwrap();
+    let id = fx.store.lock().unwrap().list_runs(10).unwrap()[0].id;
+    winflow_agent::undo::undo_run(&fx.store, &d, id).unwrap();
+    assert!(src.exists() && !fx.p("out/a.zip").exists());
+    assert_eq!(d.enqueue_path(&src), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_refuses_a_run_that_is_not_its_jobs_latest() {
+    use winflow_core::engine::{RunReport, RunStatus, StepRecord};
+    use winflow_store::{Enqueued, JobEnd};
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![]);
+    let (src, dst) = (fx.p("in/a.zip"), fx.p("out/a.zip"));
+    let report = |status| RunReport {
+        rule_id: None,
+        rule_name: "R".into(),
+        source: src.clone(),
+        final_path: Some(dst.clone()),
+        status,
+        error: None,
+        steps: vec![StepRecord {
+            action: "move".into(),
+            input: src.clone(),
+            output: Some(dst.clone()),
+            error: None,
+        }],
+        produced: vec![],
+        started_at: chrono::Local::now(),
+        finished_at: chrono::Local::now(),
+        undo: Some(Default::default()),
+    };
+    let now = chrono::Utc::now();
+    let old = {
+        let store = fx.store.lock().unwrap();
+        let Enqueued::New(job) = store.enqueue_job(&src, "f", now).unwrap() else {
+            panic!("not enqueued")
+        };
+        store.claim_job(job, "w", now).unwrap().unwrap();
+        let old = store
+            .finish_job(job, "w", JobEnd::Failed(&report(RunStatus::Failed)), now)
+            .unwrap()
+            .unwrap();
+        store.retry_job(job, now).unwrap();
+        store.claim_job(job, "w", now).unwrap().unwrap();
+        store
+            .finish_job(job, "w", JobEnd::Done(&report(RunStatus::Success)), now)
+            .unwrap();
+        old
+    };
+    assert_eq!(
+        winflow_agent::undo::undo_run(&fx.store, &d, old),
+        Err("Cette exécution ne peut pas être annulée.".into())
+    );
 }

@@ -15,6 +15,14 @@ startedAt: string, finishedAt: string,
  */
 jobId: number | null, 
 /**
- * The job still exists, is `failed` or `dead`, and this is its most recent run (spec §6.6.8).
+ * The job still exists, is `failed` or `dead`, this is its most recent run (spec §6.6.8), not undone.
  */
-canRetry: boolean, };
+canRetry: boolean, 
+/**
+ * Has undo data, not undone yet, something to reverse, and no later run of its job.
+ */
+canUndo: boolean, 
+/**
+ * RFC 3339, UTC; set once the run has been undone.
+ */
+undoneAt: string | null, };

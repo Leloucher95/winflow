@@ -589,27 +589,27 @@ pub fn copy_then_remove(src: &Path, dst: &Path) -> io::Result<()> {
 /// Copies `src` into a file that must not exist yet (`AlreadyExists` otherwise); keeps the modification time.
 /// The copy is flushed to the disk (`sync_all`) before returning: every caller then links it to a final name
 /// or deletes a source, and after a power cut the file system may keep that link or deletion yet lose bytes
-/// that were never flushed (spec §6.2, §6.6.1). A failed copy or flush leaves no file behind.
+/// that were never flushed (spec §6.2, §6.6.1). The data is flushed *before* the modification time is set:
+/// a copy showing the source's size and time must hold its bytes, since a resumed undo trusts exactly that.
+/// A failed copy or flush leaves no file behind.
 pub fn copy_no_clobber(src: &Path, dst: &Path) -> io::Result<()> {
     let mut from = fs::File::open(src)?;
     let mut to = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dst)?;
-    if let Err(e) = io::copy(&mut from, &mut to) {
+    let copied = io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
+    let result = copied.and_then(|()| {
+        if let Ok(modified) = from.metadata().and_then(|m| m.modified()) {
+            let _ = to.set_modified(modified);
+        }
+        to.sync_all()
+    });
+    if result.is_err() {
         drop(to);
         let _ = fs::remove_file(dst);
-        return Err(e);
     }
-    if let Ok(modified) = from.metadata().and_then(|m| m.modified()) {
-        let _ = to.set_modified(modified);
-    }
-    if let Err(e) = to.sync_all() {
-        drop(to);
-        let _ = fs::remove_file(dst);
-        return Err(e);
-    }
-    Ok(())
+    result
 }
 
 struct NameParts<'p> {

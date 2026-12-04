@@ -171,7 +171,8 @@ async fn reload_picks_up_new_rule() {
 
     std::fs::write(inp.join("x.txt"), "x").unwrap();
     let moved = out.join("x.txt");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Generous: watcher + stability + move on a loaded CI runner (5 s was flaky there).
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !moved.exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -556,6 +557,89 @@ async fn heartbeat_writes_last_alive() {
     assert!(
         age >= chrono::TimeDelta::zero() && age < chrono::TimeDelta::seconds(1),
         "last_alive_at is {age} old"
+    );
+    stop(token, agent).await;
+}
+
+/// Moves `in/a.zip` to `out/a.zip` through a real agent; returns the id of the run.
+async fn moved_by_agent(d: &Path, inp: &Path, out: &Path) -> i64 {
+    std::fs::write(inp.join("a.zip"), "zip").unwrap();
+    wait_until("moved and recorded", || {
+        out.join("a.zip").exists() && success_runs(d) == 1
+    })
+    .await;
+    db(d).list_runs(10).unwrap()[0].id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_run_restores_and_marks_undone() {
+    let (d, inp, out) = sorting_setup();
+    let cfg = config(d.path());
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_until_watching(&cfg.socket_name).await;
+    let id = moved_by_agent(d.path(), &inp, &out).await;
+    assert!(db(d.path()).list_runs(10).unwrap()[0].can_undo);
+
+    let answer = request_on(&cfg.socket_name, &Request::UndoRun { run_id: id }).await;
+    assert!(matches!(answer, Ok(Response::Ok)), "{answer:?}");
+    assert!(inp.join("a.zip").exists());
+    assert!(!out.join("a.zip").exists());
+    let row = db(d.path()).list_runs(10).unwrap().remove(0);
+    assert!(row.undone_at.is_some() && !row.can_undo);
+
+    // The restored file is not picked up again by the watcher (loop guard).
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(db(d.path()).list_runs(10).unwrap().len(), 1);
+    assert!(inp.join("a.zip").exists());
+
+    // A second undo is refused.
+    let again = request_on(&cfg.socket_name, &Request::UndoRun { run_id: id }).await;
+    assert!(
+        matches!(&again, Ok(Response::Error { message }) if message == "Exécution déjà annulée."),
+        "{again:?}"
+    );
+    stop(token, agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_refused_while_job_active() {
+    let (d, inp, out) = sorting_setup();
+    let cfg = config(d.path());
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_until_watching(&cfg.socket_name).await;
+    let id = moved_by_agent(d.path(), &inp, &out).await;
+    // A job on the file the undo would touch, claimed by another owner: the agent never finishes it.
+    let store = db(d.path());
+    let job = match store
+        .enqueue_job(&out.join("a.zip"), "fp", Utc::now())
+        .unwrap()
+    {
+        winflow_store::Enqueued::New(id) => id,
+        other => panic!("{other:?}"),
+    };
+    store
+        .claim_job(job, "other-owner", Utc::now())
+        .unwrap()
+        .unwrap();
+    let answer = request_on(&cfg.socket_name, &Request::UndoRun { run_id: id }).await;
+    assert!(
+        matches!(&answer, Ok(Response::Error { message }) if message == "Un traitement est en cours sur ce fichier."),
+        "{answer:?}"
+    );
+    assert!(out.join("a.zip").exists());
+    stop(token, agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_unknown_run_is_refused() {
+    let (d, _inp, _out) = sorting_setup();
+    let cfg = config(d.path());
+    let (token, agent) = spawn_agent(cfg.clone());
+    wait_for_pong(&cfg.socket_name).await;
+    let answer = request_on(&cfg.socket_name, &Request::UndoRun { run_id: 999 }).await;
+    assert!(
+        matches!(&answer, Ok(Response::Error { message }) if message == "Cette exécution ne peut pas être annulée."),
+        "{answer:?}"
     );
     stop(token, agent).await;
 }

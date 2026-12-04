@@ -59,7 +59,7 @@ fn migrates_a_v1_database() {
     let runs = store.list_runs(10).unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].job_id, None);
-    assert_eq!(user_version(&db), 3);
+    assert_eq!(user_version(&db), 4);
     store
         .enqueue_job(Path::new("x.pdf"), "1:2:3", t0())
         .unwrap();
@@ -94,7 +94,7 @@ fn concurrent_opens_migrate_a_v1_database_once() {
         for opener in openers {
             opener.join().unwrap().unwrap();
         }
-        assert_eq!(user_version(&db), 3);
+        assert_eq!(user_version(&db), 4);
     }
 }
 
@@ -454,6 +454,7 @@ fn report(status: RunStatus, error: Option<&str>) -> RunReport {
         produced: vec![],
         started_at: t,
         finished_at: t,
+        undo: None,
     }
 }
 
@@ -616,6 +617,46 @@ fn can_retry_only_on_latest_run_of_job() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows.iter().filter(|r| r.can_retry).count(), 1);
     assert!(rows.iter().find(|r| r.can_retry).unwrap().error.as_deref() == Some("e2"));
+}
+
+#[test]
+fn undone_run_cannot_be_retried() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    let run = store
+        .finish_job(id, "w", JobEnd::Dead(&failed_report()), t0())
+        .unwrap()
+        .unwrap();
+    assert!(store.list_runs(10).unwrap()[0].can_retry);
+    store.mark_run_undone(run, t0()).unwrap();
+    assert!(!store.list_runs(10).unwrap()[0].can_retry);
+}
+
+#[test]
+fn only_the_latest_run_of_a_job_can_be_undone() {
+    let store = Store::open_in_memory().unwrap();
+    let mut first = failed_report();
+    first.undo = Some(winflow_core::undo::UndoData::default());
+    let id = running(&store, "a.txt");
+    let old = store
+        .finish_job(id, "w", JobEnd::Failed(&first), t0())
+        .unwrap()
+        .unwrap();
+    assert!(store.list_runs(10).unwrap()[0].can_undo);
+    assert!(store.run_undo(old).unwrap().is_some());
+    store.retry_job(id, t0()).unwrap();
+    store.claim_job(id, "w", t0()).unwrap().unwrap();
+    let mut second = report(RunStatus::Success, None);
+    second.undo = Some(winflow_core::undo::UndoData::default());
+    let new = store
+        .finish_job(id, "w", JobEnd::Done(&second), t0())
+        .unwrap()
+        .unwrap();
+    let rows = store.list_runs(10).unwrap();
+    assert!(!rows.iter().find(|r| r.id == old).unwrap().can_undo);
+    assert!(rows.iter().find(|r| r.id == new).unwrap().can_undo);
+    assert!(store.run_undo(old).unwrap().is_none());
+    assert!(store.run_undo(new).unwrap().is_some());
 }
 
 /// The run of a « Réessayer » is dated by its own first claim, so it sorts as a new run (spec §6.6.8).
@@ -1019,7 +1060,7 @@ fn migrates_a_v2_database() {
     drop(Store::open(&db).unwrap());
     {
         let c = Connection::open(&db).unwrap();
-        c.execute_batch("ALTER TABLE jobs DROP COLUMN pinned_rule_id;")
+        c.execute_batch("ALTER TABLE jobs DROP COLUMN pinned_rule_id; ALTER TABLE runs DROP COLUMN undo; ALTER TABLE runs DROP COLUMN undone_at;")
             .ok();
         c.execute_batch("PRAGMA user_version = 2;").unwrap();
         c.execute(
@@ -1031,8 +1072,28 @@ fn migrates_a_v2_database() {
     }
     assert_eq!(user_version(&db), 2);
     let store = Store::open(&db).unwrap();
-    assert_eq!(user_version(&db), 3);
+    assert_eq!(user_version(&db), 4);
     let jobs = store.claim_due_jobs("w", t0(), 10).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].pinned_rule_id, None);
+}
+
+#[test]
+fn migrates_a_v3_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("winflow.db");
+    v1_database(&db);
+    drop(Store::open(&db).unwrap());
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("ALTER TABLE runs DROP COLUMN undo; ALTER TABLE runs DROP COLUMN undone_at; PRAGMA user_version = 3;")
+            .ok();
+    }
+    assert_eq!(user_version(&db), 3);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(user_version(&db), 4);
+    let runs = store.list_runs(10).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(!runs[0].can_undo);
+    assert_eq!(runs[0].undone_at, None);
 }

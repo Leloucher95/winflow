@@ -23,7 +23,7 @@ async fn handler(req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong,
         Request::Status => Response::Status(status()),
-        Request::Reload => Response::Ok,
+        Request::Reload | Request::UndoRun { .. } => Response::Ok,
     }
 }
 
@@ -52,6 +52,10 @@ fn wire_format() {
         serde_json::to_string(&Request::Reload).unwrap(),
         r#"{"type":"reload"}"#
     );
+    let undo = Request::UndoRun { run_id: 7 };
+    let json = serde_json::to_string(&undo).unwrap();
+    assert_eq!(json, r#"{"type":"undoRun","runId":7}"#);
+    assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), undo);
     assert_eq!(
         serde_json::to_string(&Response::Pong).unwrap(),
         r#"{"type":"pong"}"#

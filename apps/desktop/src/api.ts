@@ -24,6 +24,8 @@ export const listJobs = () => invoke<JobRow[]>("list_jobs");
 
 export const retryJob = (jobId: number) => invoke<void>("retry_job", { jobId });
 
+export const undoRun = (runId: number) => invoke<void>("undo_run", { runId });
+
 export const agentStatus = () => invoke<AgentStatus | null>("agent_status");
 
 export const startAgent = () => invoke<void>("start_agent");

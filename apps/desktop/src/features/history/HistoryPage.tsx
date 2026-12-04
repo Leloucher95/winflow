@@ -1,5 +1,15 @@
 import { Fragment, useRef, useState } from "react";
-import { listJobs, listRuns, retryJob } from "../../api";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { listJobs, listRuns, retryJob, undoRun } from "../../api";
 import type { JobRow } from "../../bindings/JobRow";
 import type { RunRow } from "../../bindings/RunRow";
 import { stepLabel } from "../../lib/kinds";
@@ -24,6 +34,11 @@ export function HistoryPage() {
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [open, setOpen] = useState<number | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
+  // The run stays set after the dialog closes, so its title never shows « » while fading out.
+  const [toUndo, setToUndo] = useState<RunRow | null>(null);
+  const [undoOpen, setUndoOpen] = useState(false);
+  const [undoing, setUndoing] = useState(false);
+  const [undoError, setUndoError] = useState<{ id: number; message: string } | null>(null);
 
   const refresh = async () => {
     try {
@@ -54,6 +69,20 @@ export function HistoryPage() {
     await refresh();
     retrying.current = null;
     setRetryingId(null);
+  };
+
+  const confirmUndo = async () => {
+    if (!toUndo || undoing) return;
+    setUndoing(true);
+    try {
+      await undoRun(toUndo.id);
+      setUndoError(null);
+    } catch (e) {
+      setUndoError({ id: toUndo.id, message: String(e) });
+    }
+    setUndoOpen(false);
+    setUndoing(false);
+    await refresh();
   };
 
   if (error) return <p className="text-sm text-destructive">{error}</p>;
@@ -108,6 +137,23 @@ export function HistoryPage() {
                         Réessayer
                       </button>
                     )}
+                    {run.undoneAt && (
+                      <span className="ml-2 rounded bg-muted px-2 py-0.5 text-muted-foreground">Annulée</span>
+                    )}
+                    {run.canUndo && (
+                      <button
+                        type="button"
+                        disabled={undoing}
+                        className="ml-2 rounded border px-2 py-0.5 hover:bg-muted disabled:opacity-50"
+                        onClick={() => {
+                          setToUndo(run);
+                          setUndoOpen(true);
+                        }}
+                      >
+                        Annuler
+                      </button>
+                    )}
+                    {undoError?.id === run.id && <p className="text-destructive">{undoError.message}</p>}
                   </td>
                 </tr>
                 {open === run.id && (
@@ -131,6 +177,28 @@ export function HistoryPage() {
           </tbody>
         </table>
       )}
+      <AlertDialog open={undoOpen} onOpenChange={(o) => !o && !undoing && setUndoOpen(false)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Annuler l'exécution de « {toUndo && fileName(toUndo.sourcePath)} » ?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Les fichiers déplacés ou renommés reprennent leur place ; les copies et PDF créés partent à la Corbeille.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={undoing}>Ne rien faire</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={undoing}
+              onClick={(e) => {
+                e.preventDefault(); // stays open until undoRun answers
+                void confirmUndo();
+              }}
+            >
+              Annuler l'exécution
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   );
 }

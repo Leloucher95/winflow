@@ -1,6 +1,7 @@
 use chrono::{Duration, Local, TimeZone};
 use std::path::PathBuf;
 use winflow_core::engine::{RunReport, RunStatus, StepRecord};
+use winflow_core::undo::UndoData;
 use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
 use winflow_store::*;
 
@@ -41,6 +42,7 @@ fn report(rule_id: Option<i64>, minutes: i64, status: RunStatus) -> RunReport {
         produced: vec![],
         started_at: t,
         finished_at: t,
+        undo: None,
     }
 }
 
@@ -58,7 +60,7 @@ fn open_file_db_is_wal_and_idempotent() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(mode, "wal");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[test]
@@ -212,4 +214,96 @@ fn data_dir_prefers_env() {
     assert_eq!(data_dir_from(Some("X".into())), PathBuf::from("X"));
     assert!(data_dir_from(None).ends_with("Winflow"));
     assert_eq!(default_db_path().file_name().unwrap(), "winflow.db");
+}
+
+fn undo_data() -> UndoData {
+    UndoData {
+        produced: vec![],
+        fingerprints: vec![(PathBuf::from("b.pdf"), "f".into())],
+    }
+}
+
+#[test]
+fn run_undo_round_trip() {
+    let s = Store::open_in_memory().unwrap();
+    let mut r = report(None, 0, RunStatus::Success);
+    r.undo = Some(undo_data());
+    let id = s.insert_run(&r).unwrap();
+    let (steps, data, undone) = s.run_undo(id).unwrap().unwrap();
+    assert_eq!(steps, r.steps);
+    assert_eq!(data, undo_data());
+    assert_eq!(undone, None);
+    let row = &s.list_runs(10).unwrap()[0];
+    assert!(row.can_undo);
+    assert_eq!(row.undone_at, None);
+}
+
+#[test]
+fn old_runs_are_not_undoable() {
+    let s = Store::open_in_memory().unwrap();
+    let id = s.insert_run(&report(None, 0, RunStatus::Success)).unwrap();
+    assert!(s.run_undo(id).unwrap().is_none());
+    assert!(s.run_undo(id + 99).unwrap().is_none());
+    assert!(!s.list_runs(10).unwrap()[0].can_undo);
+}
+
+#[test]
+fn mark_run_undone_hides_the_button() {
+    let s = Store::open_in_memory().unwrap();
+    let mut r = report(None, 0, RunStatus::Success);
+    r.undo = Some(undo_data());
+    let id = s.insert_run(&r).unwrap();
+    let now = chrono::Utc.with_ymd_and_hms(2026, 3, 5, 11, 0, 0).unwrap();
+    s.mark_run_undone(id, now).unwrap();
+    let row = &s.list_runs(10).unwrap()[0];
+    assert!(!row.can_undo);
+    assert!(row.undone_at.is_some());
+    assert!(s.run_undo(id).unwrap().unwrap().2.is_some());
+}
+
+#[test]
+fn mark_run_undone_keeps_the_first_timestamp() {
+    let s = Store::open_in_memory().unwrap();
+    let mut r = report(None, 0, RunStatus::Success);
+    r.undo = Some(undo_data());
+    let id = s.insert_run(&r).unwrap();
+    let t1 = chrono::Utc.with_ymd_and_hms(2026, 3, 5, 11, 0, 0).unwrap();
+    s.mark_run_undone(id, t1).unwrap();
+    let first = s.run_undo(id).unwrap().unwrap().2;
+    s.mark_run_undone(id, t1 + chrono::Duration::hours(1))
+        .unwrap();
+    assert_eq!(s.run_undo(id).unwrap().unwrap().2, first);
+}
+
+#[test]
+fn malformed_undo_json_only_disables_its_row() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("w.db");
+    let s = Store::open(&path).unwrap();
+    let mut r = report(None, 0, RunStatus::Success);
+    r.undo = Some(undo_data());
+    let good = s.insert_run(&r).unwrap();
+    let bad = s.insert_run(&r).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE runs SET undo = '{oops' WHERE id = ?1", [bad])
+        .unwrap();
+    let rows = s.list_runs(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().find(|r| r.id == good).unwrap().can_undo);
+    assert!(!rows.iter().find(|r| r.id == bad).unwrap().can_undo);
+}
+
+#[test]
+fn active_job_detected() {
+    let s = Store::open_in_memory().unwrap();
+    let t = chrono::Utc.with_ymd_and_hms(2026, 3, 5, 10, 0, 0).unwrap();
+    assert!(!s.has_active_job_on(&[PathBuf::from("a.pdf")]).unwrap());
+    s.enqueue_job(std::path::Path::new("a.pdf"), "f", t)
+        .unwrap();
+    assert!(s
+        .has_active_job_on(&[PathBuf::from("x.pdf"), PathBuf::from("a.pdf")])
+        .unwrap());
+    assert!(!s.has_active_job_on(&[PathBuf::from("x.pdf")]).unwrap());
+    assert!(!s.has_active_job_on(&[]).unwrap());
 }
