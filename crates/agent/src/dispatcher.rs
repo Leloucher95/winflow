@@ -163,12 +163,12 @@ impl Dispatcher {
         lock(&self.rules).clone()
     }
 
-    /// The `owner` this instance writes on the jobs it claims.
     /// Tells the loop guard that Winflow itself writes `path` (an undo restoring a file).
     pub fn record_write(&self, path: &Path) {
         lock(&self.recent).record(path);
     }
 
+    /// The `owner` this instance writes on the jobs it claims.
     pub fn owner(&self) -> &str {
         &self.owner
     }

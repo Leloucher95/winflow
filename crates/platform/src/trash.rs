@@ -4,7 +4,14 @@ use std::io;
 use std::path::Path;
 
 /// Sends the file to the Recycle Bin (Windows); deletes it elsewhere. `path` must be absolute.
+/// Windows may delete permanently when the file cannot be recycled (no Recycle Bin on that drive, too large).
 pub fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chemin relatif refusé",
+        ));
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -46,6 +53,12 @@ pub fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_path_is_refused() {
+        let e = move_to_recycle_bin(Path::new("x.txt")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn removes_a_file() {

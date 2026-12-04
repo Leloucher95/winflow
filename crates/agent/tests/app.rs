@@ -607,9 +607,18 @@ async fn undo_refused_while_job_active() {
     let (token, agent) = spawn_agent(cfg.clone());
     wait_until_watching(&cfg.socket_name).await;
     let id = moved_by_agent(d.path(), &inp, &out).await;
-    // A queued job on the file the undo would touch.
-    db(d.path())
+    // A job on the file the undo would touch, claimed by another owner: the agent never finishes it.
+    let store = db(d.path());
+    let job = match store
         .enqueue_job(&out.join("a.zip"), "fp", Utc::now())
+        .unwrap()
+    {
+        winflow_store::Enqueued::New(id) => id,
+        other => panic!("{other:?}"),
+    };
+    store
+        .claim_job(job, "other-owner", Utc::now())
+        .unwrap()
         .unwrap();
     let answer = request_on(&cfg.socket_name, &Request::UndoRun { run_id: id }).await;
     assert!(

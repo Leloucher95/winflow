@@ -25,6 +25,7 @@ pub enum Request {
     Reload,
     #[serde(rename_all = "camelCase")]
     UndoRun {
+        #[ts(type = "number")]
         run_id: i64,
     },
 }
