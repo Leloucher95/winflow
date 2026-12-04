@@ -119,6 +119,19 @@ impl PowerRunner {
         countdown: Duration,
         cancel_on_input: bool,
     ) -> bool {
+        self.request_then(rule, mode, countdown, cancel_on_input, None)
+    }
+
+    /// [`request`](Self::request); `on_done` runs once the action is over (executed, failed or cancelled), after
+    /// its history entry is written. Not called when the request is refused.
+    pub fn request_then(
+        &self,
+        rule: &Rule,
+        mode: PowerMode,
+        countdown: Duration,
+        cancel_on_input: bool,
+        on_done: Option<Box<dyn FnOnce() + Send>>,
+    ) -> bool {
         let inner = self.inner.clone();
         let token = CancellationToken::new();
         let secs = countdown.as_secs();
@@ -195,6 +208,9 @@ impl PowerRunner {
             }
             if let Err(e) = inserted {
                 tracing::error!("historique : {e}");
+            }
+            if let Some(on_done) = on_done {
+                on_done();
             }
         });
         true

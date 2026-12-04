@@ -5,12 +5,14 @@ use crate::catchup::{catch_up, CatchUp};
 use crate::dispatcher::Dispatcher;
 use crate::power::{probe_from, Executor, InputProbe, PowerRunner};
 use crate::queue::QueueOpts;
+use crate::scheduler::{self, SchedulerCtx};
 use crate::stability::StabilityOpts;
 use crate::undo::undo_run;
 use crate::watcher::{start_watching, watched_folders, WatchHandle};
 use anyhow::Context;
 use chrono::{DateTime, TimeDelta, Utc};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -35,6 +37,7 @@ struct Agent {
     store: Arc<Mutex<Store>>,
     dispatcher: Arc<Dispatcher>,
     power: Arc<PowerRunner>,
+    schedule: Arc<SchedulerCtx>,
     events: UnboundedSender<PathBuf>,
     watching: Mutex<(Vec<PathBuf>, Option<WatchHandle>)>,
     started_at: String,
@@ -53,6 +56,7 @@ impl Agent {
         let folders = watched_folders(&rules);
         self.dispatcher.set_rules(rules);
         self.power.cancel_if_rule_gone(&self.dispatcher.rules());
+        self.schedule.reloaded.store(true, Ordering::SeqCst);
         // Drop the old watcher before creating the new one.
         watching.1 = None;
         let handle = start_watching(&folders, self.events.clone())?;
@@ -175,11 +179,17 @@ pub async fn run_with_power(
         stop.clone(),
     ));
     dispatcher.set_power_runner(power.clone());
+    let schedule = Arc::new(SchedulerCtx::new(
+        store.clone(),
+        dispatcher.clone(),
+        power.clone(),
+    ));
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let agent = Arc::new(Agent {
         store: store.clone(),
         dispatcher: dispatcher.clone(),
         power,
+        schedule: schedule.clone(),
         events,
         watching: Mutex::new((vec![], None)),
         started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -248,6 +258,7 @@ pub async fn run_with_power(
     };
 
     let scheduler = dispatcher.spawn_scheduler(stop.clone());
+    let timers = scheduler::spawn(schedule, stop.clone());
     let heartbeat = caught_up.then(|| spawn_heartbeat(store.clone(), queue, stop.clone()));
     tracing::info!("agent démarré");
     // Until the shutdown request, or until the IPC server fails.
@@ -266,6 +277,9 @@ pub async fn run_with_power(
     lock(&agent.watching).1 = None;
     if let Err(e) = scheduler.await {
         tracing::error!("file d'attente : {e}");
+    }
+    if let Err(e) = timers.await {
+        tracing::error!("planificateur : {e}");
     }
     if let Some(heartbeat) = heartbeat {
         if let Err(e) = heartbeat.await {

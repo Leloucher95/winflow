@@ -6,6 +6,7 @@ pub mod dispatcher;
 pub mod filter;
 pub mod power;
 pub mod queue;
+pub mod scheduler;
 pub mod stability;
 #[cfg(windows)]
 pub mod tray;

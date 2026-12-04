@@ -358,6 +358,25 @@ impl Store {
         Ok(value.map(|s| parse_ts(0, &s)).transpose()?)
     }
 
+    /// A free-form value of the agent (the scheduler keeps `schedule:{rule id}` here).
+    pub fn agent_value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM agent_state WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_agent_value(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO agent_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn set_last_alive(&self, at: DateTime<Utc>) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO agent_state (key, value) VALUES ('last_alive_at', ?1)
