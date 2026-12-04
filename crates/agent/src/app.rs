@@ -3,6 +3,7 @@
 
 use crate::catchup::{catch_up, CatchUp};
 use crate::dispatcher::Dispatcher;
+use crate::power::{Executor, InputProbe, PowerRunner};
 use crate::queue::QueueOpts;
 use crate::stability::StabilityOpts;
 use crate::undo::undo_run;
@@ -33,6 +34,7 @@ pub struct AgentConfig {
 struct Agent {
     store: Arc<Mutex<Store>>,
     dispatcher: Arc<Dispatcher>,
+    power: Arc<PowerRunner>,
     events: UnboundedSender<PathBuf>,
     watching: Mutex<(Vec<PathBuf>, Option<WatchHandle>)>,
     started_at: String,
@@ -69,6 +71,7 @@ impl Agent {
             started_at: self.started_at.clone(),
             active_rules: self.dispatcher.rules().len(),
             watched_folders: lock(&self.watching).0.clone(),
+            pending_power: self.power.pending(),
         }
     }
 
@@ -76,6 +79,10 @@ impl Agent {
         match request {
             Request::Ping => Response::Pong,
             Request::Status => Response::Status(self.status()),
+            Request::CancelPower => {
+                self.power.cancel();
+                Response::Ok
+            }
             Request::Reload => match self.reload() {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error {
@@ -99,11 +106,27 @@ impl Agent {
     }
 }
 
-/// Runs until `shutdown` is cancelled. Returns immediately (Ok) if another agent already answers on the socket.
+/// [`run_with_power`] with the real power call and input probe.
 pub async fn run(
     config: AgentConfig,
     converter: Option<Arc<dyn PdfConverter>>,
     notifier: Arc<dyn Notifier>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    let executor: Executor = Arc::new(winflow_platform::power);
+    let probe: InputProbe =
+        Arc::new(|| winflow_platform::sample().map_or(u64::MAX, |s| s.input_idle_secs));
+    run_with_power(config, converter, notifier, executor, probe, shutdown).await
+}
+
+/// Runs until `shutdown` is cancelled. Returns immediately (Ok) if another agent already answers on the socket.
+/// `executor` and `input_probe` are what the system actions use: tests give fakes.
+pub async fn run_with_power(
+    config: AgentConfig,
+    converter: Option<Arc<dyn PdfConverter>>,
+    notifier: Arc<dyn Notifier>,
+    executor: Executor,
+    input_probe: InputProbe,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     if let Ok(Response::Pong) = request_on(&config.socket_name, &Request::Ping).await {
@@ -133,14 +156,22 @@ pub async fn run(
     let dispatcher = Dispatcher::new(
         store.clone(),
         converter,
-        notifier,
+        notifier.clone(),
         config.stability.clone(),
         queue.clone(),
     );
+    let power = Arc::new(PowerRunner::new(
+        executor,
+        notifier,
+        store.clone(),
+        input_probe,
+    ));
+    dispatcher.set_power_runner(power.clone());
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let agent = Arc::new(Agent {
         store: store.clone(),
         dispatcher: dispatcher.clone(),
+        power,
         events,
         watching: Mutex::new((vec![], None)),
         started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),

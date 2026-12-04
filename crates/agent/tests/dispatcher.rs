@@ -572,3 +572,50 @@ async fn pinned_job_accepts_scheduled_folder_rule() {
     assert!(matches!(&results[0], JobResult::Done(r) if r.rule_id == scheduled.id));
     assert!(fx.p("x/a.txt").exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_rule_power_runs_after_job_success() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use winflow_agent::power::{Executor, InputProbe, PowerRunner};
+    use winflow_core::PowerMode;
+
+    let fx = Fx::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    // Fake executor and a 5 ms "second": the real power call is never reachable here.
+    let executor: Executor = Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let probe: InputProbe = Arc::new(|| u64::MAX);
+    let runner = Arc::new(PowerRunner::with_tick(
+        executor,
+        fx.notifier.clone(),
+        fx.store.clone(),
+        probe,
+        Duration::from_millis(5),
+    ));
+    let d = fx.dispatcher(vec![fx.rule(
+        "Ranger puis éteindre",
+        vec![],
+        vec![
+            mv(&fx.p("out")),
+            Action::Power {
+                mode: PowerMode::Shutdown,
+                countdown_secs: 30,
+            },
+        ],
+    )]);
+    d.set_power_runner(runner.clone());
+    let report = d.handle_path(fx.write("in/a.txt")).await.unwrap();
+    assert!(fx.p("out/a.txt").exists());
+    assert!(runner.pending().is_some());
+    // The file run, then the system run once the countdown is over.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while fx.runs() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fx.runs(), 2);
+    assert_eq!(report.rule_name, "Ranger puis éteindre");
+}

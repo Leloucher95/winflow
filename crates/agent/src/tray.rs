@@ -1,8 +1,10 @@
 //! Winflow icon in the Windows notification area (spec §8): shows that the agent runs, opens the app,
 //! quits the agent. Runs on its own thread with a Win32 message loop; the process exits with `main`.
 
+use crate::power::TRAY_LINK;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
@@ -57,9 +59,15 @@ pub fn spawn(shutdown: CancellationToken) {
 
 fn run(shutdown: CancellationToken) -> Result<(), Box<dyn std::error::Error>> {
     let open = MenuItem::new("Ouvrir Winflow", true, None);
+    let cancel_power = MenuItem::new("Annuler l'action programmée", false, None);
     let quit = MenuItem::new("Quitter l'agent", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit])?;
+    menu.append_items(&[
+        &open,
+        &cancel_power,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ])?;
 
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -70,10 +78,16 @@ fn run(shutdown: CancellationToken) -> Result<(), Box<dyn std::error::Error>> {
     // Must stay alive (and on this thread) for the icon to stay visible.
     let _tray = builder.build()?;
 
-    let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
+    let (open_id, quit_id, cancel_id) = (
+        open.id().clone(),
+        quit.id().clone(),
+        cancel_power.id().clone(),
+    );
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == open_id {
             open_desktop();
+        } else if event.id == cancel_id {
+            TRAY_LINK.cancel_requested.store(true, Ordering::SeqCst);
         } else if event.id == quit_id {
             tracing::info!("arrêt demandé depuis l'icône de notification");
             shutdown.cancel();
@@ -90,22 +104,31 @@ fn run(shutdown: CancellationToken) -> Result<(), Box<dyn std::error::Error>> {
     }));
     tracing::info!("icône de notification prête");
 
-    message_loop();
+    message_loop(|| cancel_power.set_enabled(TRAY_LINK.pending.load(Ordering::SeqCst)));
     Ok(())
 }
 
-/// Plain Win32 message pump: the tray icon's hidden window receives its events through it.
-fn message_loop() {
+/// Win32 message pump: the tray icon's hidden window receives its events through it. `refresh` runs at
+/// least every 250 ms (the pending-action menu item follows the runner).
+fn message_loop(refresh: impl Fn()) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+        DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG,
+        PM_REMOVE, QS_ALLINPUT, WM_QUIT,
     };
     // SAFETY: standard Win32 message loop on the thread that owns the tray window; `msg` is a
-    // zero-initialised plain C struct that GetMessageW fills in.
+    // zero-initialised plain C struct that PeekMessageW fills in.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        loop {
+            refresh();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    return;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 250, QS_ALLINPUT);
         }
     }
 }

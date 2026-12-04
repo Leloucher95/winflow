@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
+use winflow_core::PowerMode;
 
 pub const SOCKET_NAME: &str = "winflow-agent";
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -28,6 +29,8 @@ pub enum Request {
         #[ts(type = "number")]
         run_id: i64,
     },
+    /// Cancels the pending system action (answers `Ok` even if none is pending).
+    CancelPower,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -55,6 +58,18 @@ pub struct AgentStatus {
     #[ts(type = "number")]
     pub active_rules: usize,
     pub watched_folders: Vec<PathBuf>,
+    pub pending_power: Option<PendingPower>,
+}
+
+/// The system action whose countdown is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PendingPower {
+    pub mode: PowerMode,
+    /// RFC 3339: when the action runs.
+    pub at: String,
+    pub rule_name: String,
 }
 
 #[derive(Debug)]

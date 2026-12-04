@@ -24,6 +24,7 @@ const running: AgentStatus = {
   startedAt: "2026-03-05T10:00:00Z",
   activeRules: 2,
   watchedFolders: ["C:\\in"],
+  pendingPower: null,
 };
 
 test("banner_shows_stopped_agent_and_starts_it", async () => {

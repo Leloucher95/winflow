@@ -4,6 +4,7 @@ pub mod app;
 pub mod catchup;
 pub mod dispatcher;
 pub mod filter;
+pub mod power;
 pub mod queue;
 pub mod stability;
 #[cfg(windows)]

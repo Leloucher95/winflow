@@ -4,13 +4,14 @@
 //! waiting ones back on shutdown.
 
 use crate::filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};
+use crate::power::PowerRunner;
 use crate::queue::{instance_id, retry_delay, QueueOpts};
 use crate::stability::{wait_until_stable, StabilityError, StabilityOpts};
 use chrono::{DateTime, Local, Utc};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -24,7 +25,7 @@ use winflow_core::engine::{
 use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
 use winflow_core::undo::UndoData;
-use winflow_core::{Journal, Rule, StepIntent};
+use winflow_core::{Action, Journal, Rule, StepIntent};
 use winflow_store::{Enqueued, Job, JobEnd, Store, StoreError};
 
 pub const FAILURE_TITLE: &str = "Winflow — échec";
@@ -56,6 +57,8 @@ pub struct Dispatcher {
     store: Arc<Mutex<Store>>,
     converter: Option<Arc<dyn PdfConverter>>,
     notifier: Arc<dyn Notifier>,
+    /// Takes over a rule's final `Power` action once its job is done; absent in tests that ignore it.
+    power: OnceLock<Arc<PowerRunner>>,
     stability: StabilityOpts,
     queue: QueueOpts,
     /// This instance's `owner` on the jobs it claims.
@@ -141,6 +144,7 @@ impl Dispatcher {
             store,
             converter,
             notifier,
+            power: OnceLock::new(),
             stability,
             runs: Semaphore::new(queue.max_runs),
             queue,
@@ -151,6 +155,11 @@ impl Dispatcher {
             waiting: Mutex::new(Waiting::default()),
             stopping: CancellationToken::new(),
         })
+    }
+
+    /// Hands the final `Power` action of file rules to `runner` (set once).
+    pub fn set_power_runner(&self, runner: Arc<PowerRunner>) {
+        let _ = self.power.set(runner);
     }
 
     /// Keeps the enabled rules only, ordered by increasing id ("the first rule wins").
@@ -700,6 +709,18 @@ impl Dispatcher {
             now,
         );
         lost_or_log(finished, "historique")?;
+        if let (
+            End::Done,
+            Some(power),
+            Some(Action::Power {
+                mode,
+                countdown_secs,
+            }),
+        ) = (&end, self.power.get(), rule.actions.last())
+        {
+            let countdown = std::time::Duration::from_secs(u64::from(*countdown_secs));
+            power.request(rule, *mode, countdown, false);
+        }
         if let Some(error) = &report.error {
             self.notifier
                 .notify(FAILURE_TITLE, &format!("{} : {error}", report.rule_name));
