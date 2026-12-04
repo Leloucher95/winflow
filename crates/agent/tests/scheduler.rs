@@ -23,6 +23,8 @@ fn at(d: u32, h: u32, m: u32, s: u32) -> DateTime<Local> {
 #[derive(Default)]
 struct FakeScript {
     ran: Mutex<Vec<(String, Option<std::path::PathBuf>)>>,
+    /// `BLOCK` waits for a message on it; `PANIC` panics.
+    gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl ScriptRunner for FakeScript {
@@ -37,6 +39,13 @@ impl ScriptRunner for FakeScript {
             .lock()
             .unwrap()
             .push((script.into(), file.map(Into::into)));
+        if script == "BLOCK" {
+            let gate = self.gate.lock().unwrap().take().unwrap();
+            gate.recv().ok();
+        }
+        if script == "PANIC" {
+            panic!("boom");
+        }
         if script.contains("FAIL") {
             return Err("Le script a échoué (code 2) : boom".into());
         }
@@ -251,6 +260,151 @@ async fn system_rule_script_failure_blocks_power() {
             .unwrap()
             .enabled
     );
+}
+
+impl Fx {
+    /// Makes the next `BLOCK` script wait; returns the key that releases it.
+    fn gate(&self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.scripts.gate.lock().unwrap() = Some(rx);
+        tx
+    }
+
+    async fn wait_ran(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.scripts.ran.lock().unwrap().len() < n && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_disabled(&self, id: i64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self
+            .store
+            .lock()
+            .unwrap()
+            .get_rule(id)
+            .unwrap()
+            .unwrap()
+            .enabled
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !self
+                .store
+                .lock()
+                .unwrap()
+                .get_rule(id)
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rule_removed_while_scripts_run_stops_everything() {
+    let fx = fx(u64::MAX);
+    let tx = fx.gate();
+    let mut actions = vec![script("BLOCK"), script("second")];
+    actions.extend(power());
+    let id = fx.add(at_time("22:00", Some("2026-12-04"), None), actions);
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    fx.wait_ran(1).await;
+    fx.ctx.dispatcher.set_rules(vec![]);
+    tx.send(()).unwrap();
+    // on_done ran (the one-off rule is disabled), without a countdown nor the second script.
+    fx.wait_disabled(id).await;
+    fx.wait_calls(0).await;
+    assert!(fx.ctx.power.pending().is_none());
+    assert_eq!(fx.scripts.ran.lock().unwrap().len(), 1);
+    let runs = fx.wait_runs(1).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].steps.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panicking_script_is_a_failed_run_and_calls_on_done() {
+    let fx = fx(u64::MAX);
+    let mut actions = vec![script("PANIC")];
+    actions.extend(power());
+    let id = fx.add(at_time("22:00", Some("2026-12-04"), None), actions);
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    fx.wait_disabled(id).await;
+    let runs = fx.wait_runs(1).await;
+    assert_eq!(runs[0].status, "failed");
+    fx.wait_calls(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn system_rule_with_scripts_and_no_power_records_and_finishes() {
+    let fx = fx(u64::MAX);
+    let id = fx.add(
+        at_time("22:00", Some("2026-12-04"), None),
+        vec![script("a")],
+    );
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    fx.wait_disabled(id).await;
+    let runs = fx.wait_runs(1).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "success");
+    assert!(fx.ctx.power.pending().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_firing_while_scripts_run_is_skipped() {
+    let fx = fx(u64::MAX);
+    let tx = fx.gate();
+    let mut actions = vec![script("BLOCK")];
+    actions.extend(power());
+    let id = fx.add(at_time("22:00", None, None), actions);
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    fx.wait_ran(1).await;
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 20));
+    tx.send(()).unwrap();
+    fx.wait_calls(1).await;
+    assert_eq!(fx.scripts.ran.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_rule_skips_power_when_the_user_came_back_during_scripts() {
+    // The probe reports input just now: it is after the scripts started.
+    let fx = fx(0);
+    let mut actions = vec![script("a")];
+    actions.extend(power());
+    fx.add(
+        Trigger::Idle {
+            minutes: 5,
+            max_network_kib_per_s: None,
+            max_cpu_percent: None,
+        },
+        actions,
+    );
+    let mut trackers: HashMap<i64, IdleTracker> = HashMap::new();
+    let t0 = Utc::now();
+    let sample = |secs: i64| Sample {
+        at: t0 + chrono::TimeDelta::seconds(secs),
+        input_idle_secs: 1000,
+        net_bytes: 0,
+        cpu_busy: 0,
+        cpu_total: 0,
+    };
+    idle_tick(&mut trackers, &sample(0), &fx.ctx);
+    idle_tick(&mut trackers, &sample(301), &fx.ctx);
+    let runs = fx.wait_runs(1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fx.ctx.power.pending().is_none());
+    let runs2 = fx.store.lock().unwrap().list_runs(10).unwrap();
+    assert_eq!((runs.len(), runs2.len()), (1, 1));
+    assert_eq!(runs2[0].steps[0].action, "runScript");
+    fx.wait_calls(0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

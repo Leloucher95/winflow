@@ -303,6 +303,11 @@ impl PowerRunner {
         }
     }
 
+    /// Seconds since the last keyboard or mouse input (0 if unreadable).
+    pub fn input_idle_secs(&self) -> u64 {
+        (self.inner.input_probe)()
+    }
+
     pub fn pending(&self) -> Option<PendingPower> {
         lock(&self.inner.state).as_ref().map(|p| p.info.clone())
     }

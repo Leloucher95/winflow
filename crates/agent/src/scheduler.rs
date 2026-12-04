@@ -146,27 +146,43 @@ fn fire_system(
         }
         return;
     }
-    let (rule, runner, store, power, scripting) = (
+    let (rule, runner, store, power, scripting, dispatcher) = (
         rule.clone(),
         ctx.script.clone(),
         ctx.store.clone(),
         ctx.power.clone(),
         ctx.scripting.clone(),
+        ctx.dispatcher.clone(),
     );
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
         let started_at = Local::now();
+        // Disabled or deleted meanwhile: nothing more runs.
+        let gone = || !dispatcher.rules().iter().any(|r| r.id == rule.id);
         let mut steps = vec![];
         let mut failure = None;
         for (script, timeout_secs) in &scripts {
-            let result = runner.run(
-                script,
-                None,
-                &rule.name,
-                Duration::from_secs(u64::from(*timeout_secs)),
-            );
-            failure = result.clone().err();
+            if gone() {
+                break;
+            }
+            // A panic in the runner is a failed script, not a lost `on_done`.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runner.run(
+                    script,
+                    None,
+                    &rule.name,
+                    Duration::from_secs(u64::from(*timeout_secs)),
+                )
+            }))
+            .unwrap_or_else(|_| Err("Le script a échoué : erreur interne.".into()));
+            failure = result.err();
             steps.push(StepRecord {
-                action: "runScript".into(),
+                action: Action::RunScript {
+                    script: String::new(),
+                    timeout_secs: 0,
+                }
+                .kind()
+                .into(),
                 input: PathBuf::new(),
                 output: None,
                 error: failure.clone(),
@@ -175,41 +191,59 @@ fn fire_system(
                 break;
             }
         }
-        let report = RunReport {
-            rule_id: rule.id,
-            rule_name: rule.name.clone(),
-            source: PathBuf::new(),
-            final_path: None,
-            status: if failure.is_some() {
-                RunStatus::Failed
-            } else {
-                RunStatus::Success
-            },
-            error: failure.clone(),
-            steps,
-            produced: vec![],
-            started_at,
-            finished_at: Local::now(),
-            undo: None,
-        };
-        let mut inserted = lock(&store).insert_run(&report);
-        if inserted.is_err() {
-            // The rule may be gone (foreign key): keep the record without it.
-            inserted = lock(&store).insert_run(&RunReport {
-                rule_id: None,
-                ..report
-            });
-        }
-        if let Err(e) = inserted {
-            tracing::error!("historique : {e}");
+        if !steps.is_empty() {
+            let report = RunReport {
+                rule_id: rule.id,
+                rule_name: rule.name.clone(),
+                source: PathBuf::new(),
+                final_path: None,
+                status: if failure.is_some() {
+                    RunStatus::Failed
+                } else {
+                    RunStatus::Success
+                },
+                error: failure.clone(),
+                steps,
+                produced: vec![],
+                started_at,
+                finished_at: Local::now(),
+                undo: None,
+            };
+            let mut inserted = lock(&store).insert_run(&report);
+            if inserted.is_err() {
+                // The rule may be gone (foreign key): keep the record without it.
+                inserted = lock(&store).insert_run(&RunReport {
+                    rule_id: None,
+                    ..report
+                });
+            }
+            if let Err(e) = inserted {
+                tracing::error!("historique : {e}");
+            }
         }
         lock(&scripting).remove(&id);
-        if failure.is_some() {
-            if let Some(on_done) = on_done {
-                on_done();
-            }
+        let skip = if failure.is_some() {
+            None
+        } else if gone() {
+            Some("règle supprimée ou désactivée pendant les scripts")
+        } else if cancel_on_input && power.input_idle_secs() <= started.elapsed().as_secs() {
+            Some("activité de l'utilisateur pendant les scripts")
         } else {
-            request_power(&power, &rule, cancel_on_input, on_done);
+            None
+        };
+        match skip {
+            Some(why) => {
+                tracing::info!(rule = %rule.name, "action système ignorée : {why}");
+                if let Some(on_done) = on_done {
+                    on_done();
+                }
+            }
+            None if failure.is_some() => {
+                if let Some(on_done) = on_done {
+                    on_done();
+                }
+            }
+            None => request_power(&power, &rule, cancel_on_input, on_done),
         }
     });
 }
