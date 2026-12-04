@@ -391,3 +391,82 @@ fn case_only_rename_plans_nothing() {
     let ops = plan(&steps, &UndoData::default());
     assert_eq!(ops.is_empty(), cfg!(windows));
 }
+
+/// Ops of `a.zip → a.cbz → out/a.cbz` plus a copy into `bak/x.txt`: restore, restore, trash.
+fn chain_with_copy(dir: &Path) -> (Vec<UndoOp>, UndoData, [PathBuf; 4]) {
+    let (a, b, c, bak) = (
+        dir.join("in/a.zip"),
+        dir.join("in/a.cbz"),
+        dir.join("out/a.cbz"),
+        dir.join("bak/x.txt"),
+    );
+    write(&c, "content");
+    write(&bak, "copy");
+    let steps = vec![step("rename", &a, &b), step("move", &b, &c)];
+    let data = UndoData::capture(Some(&c), &[b.clone(), c.clone(), bak.clone()]);
+    let ops = plan(&steps, &data);
+    assert_eq!(ops.len(), 3);
+    (ops, data, [a, b, c, bak])
+}
+
+#[test]
+fn interrupted_undo_resumes_after_a_done_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ops, data, [a, b, c, bak]) = chain_with_copy(dir.path());
+    // Both restores were done; the trash failed.
+    fs::create_dir_all(a.parent().unwrap()).unwrap();
+    fs::rename(&c, &a).unwrap();
+    check(&ops, &data).unwrap();
+    apply(&ops, &real_trash, &|_| {}).unwrap();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "content");
+    assert!(!b.exists() && !c.exists() && !bak.exists());
+}
+
+#[test]
+fn interrupted_undo_resumes_mid_chain_before_a_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ops, data, [a, b, c, bak]) = chain_with_copy(dir.path());
+    fs::create_dir_all(b.parent().unwrap()).unwrap();
+    fs::rename(&c, &b).unwrap();
+    check(&ops, &data).unwrap();
+    apply(&ops, &real_trash, &|_| {}).unwrap();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "content");
+    assert!(!b.exists() && !c.exists() && !bak.exists());
+}
+
+#[test]
+fn chain_with_a_lost_file_is_still_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ops, data, [a, _, c, bak]) = chain_with_copy(dir.path());
+    fs::remove_file(&c).unwrap();
+    let err = check(&ops, &data).unwrap_err();
+    assert!(
+        err.starts_with("Le fichier a été modifié ou déplacé depuis : "),
+        "{err}"
+    );
+    // At the end of the chain, but changed.
+    write(&a, "other");
+    let err = check(&ops, &data).unwrap_err();
+    assert!(
+        err.starts_with("Le fichier a été modifié ou déplacé depuis : "),
+        "{err}"
+    );
+    assert!(bak.exists());
+}
+
+#[test]
+fn source_and_target_naming_the_same_file_is_not_a_partial_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("a.txt");
+    let to = dir.path().join("sub/../a.txt");
+    write(&from, "only copy");
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let data = UndoData::capture(Some(&from), std::slice::from_ref(&from));
+    let ops = vec![UndoOp::Restore {
+        from: from.clone(),
+        to: to.clone(),
+    }];
+    assert!(check(&ops, &data).is_err());
+    assert!(apply(&ops, &real_trash, &|_| {}).is_err());
+    assert_eq!(fs::read_to_string(&from).unwrap(), "only copy");
+}

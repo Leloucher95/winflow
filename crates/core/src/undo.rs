@@ -96,6 +96,27 @@ fn same_content(a: &str, b: &str) -> bool {
     a.rsplit_once(':').map(|(c, _)| c) == b.rsplit_once(':').map(|(c, _)| c)
 }
 
+/// Two names of one file (`..`, a short name, a junction): removing one would remove the only copy.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// The first of `later` ops to name `path` is a Restore moving it on.
+fn moved_on_later(later: &[UndoOp], path: &Path) -> bool {
+    let key = path_key(path);
+    let names = |p: &Path| path_key(p) == key;
+    later.iter().find_map(|op| match op {
+        UndoOp::Restore { from, .. } if names(from) => Some(true),
+        UndoOp::Restore { to, .. } if names(to) => Some(false),
+        UndoOp::Trash { path, requires }
+            if names(path) || requires.as_deref().is_some_and(names) =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }) == Some(true)
+}
+
 /// Fingerprint on disk of a path no earlier op still to do changes.
 fn disk_fingerprint(virt: &HashMap<String, bool>, p: &Path) -> Option<String> {
     if virt.contains_key(&path_key(p)) {
@@ -145,7 +166,7 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
         }
     };
 
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
         match op {
             UndoOp::Restore { from, to } => {
                 let (from_fp, to_fp) = (disk_fingerprint(&virt, from), disk_fingerprint(&virt, to));
@@ -158,6 +179,17 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
                             found.insert(path_key(to), t);
                             continue;
                         }
+                        // Moved on by the next op of the chain too: that op checks the file where it is now
+                        // (size and modification time survive renames and moves).
+                        (Some(want), None)
+                            if !virt.contains_key(&path_key(from))
+                                && !virt.contains_key(&path_key(to))
+                                && !to.exists()
+                                && moved_on_later(&ops[i + 1..], to) =>
+                        {
+                            found.insert(path_key(to), want);
+                            continue;
+                        }
                         _ => return Err(modified(from)),
                     }
                 }
@@ -165,7 +197,7 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
                 if present(&virt, to) {
                     // Linked or copied, but `from` was not removed: that removal is all that is left.
                     match (from_fp, to_fp) {
-                        (Some(f), Some(t)) if same_content(&f, &t) => {
+                        (Some(f), Some(t)) if same_content(&f, &t) && !same_file(from, to) => {
                             virt.insert(path_key(from), false);
                             found.insert(path_key(to), t);
                             continue;
@@ -208,7 +240,7 @@ pub fn apply(
 ) -> Result<(), (usize, String)> {
     for (done, op) in ops.iter().enumerate() {
         let result = match op {
-            UndoOp::Restore { from, to } => restore(from, to, on_target),
+            UndoOp::Restore { from, to } => restore(from, to, &ops[done + 1..], on_target),
             UndoOp::Trash { path, .. } if path.exists() => trash(path),
             UndoOp::Trash { .. } => Ok(()),
         };
@@ -219,12 +251,20 @@ pub fn apply(
 
 /// Moves `from` back to exactly `to` without ever overwriting (`actions::move_file`: the copy across volumes
 /// is flushed before `from` goes, and keeps the modification time).
-fn restore(from: &Path, to: &Path, on_target: &dyn Fn(&Path)) -> io::Result<()> {
-    match (std::fs::metadata(from), std::fs::metadata(to)) {
+fn restore(from: &Path, to: &Path, later: &[UndoOp], on_target: &dyn Fn(&Path)) -> io::Result<()> {
+    let gone = |r: &io::Result<std::fs::Metadata>| matches!(r, Err(e) if e.kind() == io::ErrorKind::NotFound);
+    let (f, t) = (std::fs::metadata(from), std::fs::metadata(to));
+    // Done by an interrupted undo, which also moved the file on (`check` vouched for it).
+    if gone(&f) && gone(&t) && moved_on_later(later, to) {
+        return Ok(());
+    }
+    match (f, t) {
         // Done by an interrupted undo (`check` vouched for `to`).
         (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         // Linked or copied, `from` not removed yet.
-        (Ok(f), Ok(t)) if same_content(&fingerprint(&f), &fingerprint(&t)) => {
+        (Ok(f), Ok(t))
+            if same_content(&fingerprint(&f), &fingerprint(&t)) && !same_file(from, to) =>
+        {
             return std::fs::remove_file(from)
         }
         _ => {}
