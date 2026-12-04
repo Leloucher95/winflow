@@ -594,6 +594,7 @@ async fn file_rule_power_runs_after_job_success() {
         fx.store.clone(),
         probe,
         Duration::from_millis(5),
+        tokio_util::sync::CancellationToken::new(),
     ));
     let d = fx.dispatcher(vec![fx.rule(
         "Ranger puis éteindre",

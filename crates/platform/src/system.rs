@@ -29,6 +29,18 @@ pub fn sample() -> io::Result<Sample> {
     }
 }
 
+/// Seconds since the last keyboard or mouse input (`u64::MAX` off Windows).
+pub fn input_idle_secs() -> io::Result<u64> {
+    #[cfg(windows)]
+    {
+        win::idle_secs()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(u64::MAX)
+    }
+}
+
 /// Performs the power action now. Shutdown/restart never use `/f`: apps may still veto.
 pub fn power(mode: PowerMode) -> io::Result<()> {
     #[cfg(windows)]

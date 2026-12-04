@@ -3,7 +3,7 @@
 
 use crate::catchup::{catch_up, CatchUp};
 use crate::dispatcher::Dispatcher;
-use crate::power::{Executor, InputProbe, PowerRunner};
+use crate::power::{probe_from, Executor, InputProbe, PowerRunner};
 use crate::queue::QueueOpts;
 use crate::stability::StabilityOpts;
 use crate::undo::undo_run;
@@ -52,6 +52,7 @@ impl Agent {
         let rules = lock(&self.store).list_rules()?;
         let folders = watched_folders(&rules);
         self.dispatcher.set_rules(rules);
+        self.power.cancel_if_rule_gone(&self.dispatcher.rules());
         // Drop the old watcher before creating the new one.
         watching.1 = None;
         let handle = start_watching(&folders, self.events.clone())?;
@@ -80,8 +81,13 @@ impl Agent {
             Request::Ping => Response::Pong,
             Request::Status => Response::Status(self.status()),
             Request::CancelPower => {
-                self.power.cancel();
-                Response::Ok
+                if self.power.cancel() {
+                    Response::Ok
+                } else {
+                    Response::Error {
+                        message: "Aucune action système en attente.".into(),
+                    }
+                }
             }
             Request::Reload => match self.reload() {
                 Ok(()) => Response::Ok,
@@ -114,8 +120,7 @@ pub async fn run(
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let executor: Executor = Arc::new(winflow_platform::power);
-    let probe: InputProbe =
-        Arc::new(|| winflow_platform::sample().map_or(u64::MAX, |s| s.input_idle_secs));
+    let probe = probe_from(winflow_platform::input_idle_secs);
     run_with_power(config, converter, notifier, executor, probe, shutdown).await
 }
 
@@ -160,11 +165,14 @@ pub async fn run_with_power(
         config.stability.clone(),
         queue.clone(),
     );
+    // `stop` (the shutdown request) also cancels the pending system action and refuses new ones.
+    let stop = shutdown.child_token();
     let power = Arc::new(PowerRunner::new(
         executor,
         notifier,
         store.clone(),
         input_probe,
+        stop.clone(),
     ));
     dispatcher.set_power_runner(power.clone());
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
@@ -181,7 +189,6 @@ pub async fn run_with_power(
     // `Ping` goes unanswered) quits at once instead of requeuing this one's jobs. `Reload` works at any time;
     // the rules are loaded below anyway. `stop` (the shutdown request) ends the catch-up, the watcher, the
     // claims and the heartbeat; `stop_serving` ends the IPC server, only once the running chains are over.
-    let stop = shutdown.child_token();
     let stop_serving = CancellationToken::new();
     let server = listen_on(&config.socket_name)?;
     let handler_agent = agent.clone();

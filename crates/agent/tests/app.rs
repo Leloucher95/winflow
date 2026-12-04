@@ -49,10 +49,16 @@ fn spawn_agent(
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
     let token = CancellationToken::new();
-    let handle = tokio::spawn(run(
+    // No test can reach the real power call.
+    let executor: winflow_agent::power::Executor =
+        Arc::new(|_| panic!("the real power call must never run in tests"));
+    let probe: winflow_agent::power::InputProbe = Arc::new(|| u64::MAX);
+    let handle = tokio::spawn(winflow_agent::app::run_with_power(
         cfg,
         Some(Arc::new(FakeConverter::default())),
         Arc::new(RecordingNotifier::default()),
+        executor,
+        probe,
         token.clone(),
     ));
     (token, handle)
@@ -700,6 +706,11 @@ async fn cancel_over_ipc() {
 
     let answer = request_on(&cfg.socket_name, &Request::CancelPower).await;
     assert_eq!(answer.unwrap(), Response::Ok);
+    // Nothing pending any more.
+    assert!(matches!(
+        request_on(&cfg.socket_name, &Request::CancelPower).await,
+        Ok(Response::Error { .. })
+    ));
     match request_on(&cfg.socket_name, &Request::Status)
         .await
         .unwrap()

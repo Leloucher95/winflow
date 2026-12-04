@@ -9,6 +9,6 @@ pub mod trash;
 
 pub use autostart::{is_autostart_enabled, set_autostart};
 pub use convert::detect_converter;
-pub use system::{power, sample, KeepAwake};
+pub use system::{input_idle_secs, power, sample, KeepAwake};
 pub use toast::ToastNotifier;
 pub use trash::move_to_recycle_bin;

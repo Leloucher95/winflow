@@ -4,7 +4,7 @@
 use chrono::{Local, SecondsFormat};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +20,12 @@ pub type Executor = Arc<dyn Fn(PowerMode) -> io::Result<()> + Send + Sync>;
 /// Seconds since the last keyboard or mouse input.
 pub type InputProbe = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// A probe that cannot read the input state counts as input just now (0 s): the failure cancels an idle action
+/// instead of letting it run.
+pub fn probe_from(read: impl Fn() -> io::Result<u64> + Send + Sync + 'static) -> InputProbe {
+    Arc::new(move || read().unwrap_or(0))
+}
+
 /// What the tray thread and the runner tell each other (the menu item lives on the tray thread).
 pub struct TrayLink {
     /// A countdown is running: the menu item is enabled.
@@ -34,6 +40,8 @@ pub static TRAY_LINK: TrayLink = TrayLink {
 };
 
 struct Pending {
+    id: u64,
+    rule_id: Option<i64>,
     info: PendingPower,
     token: CancellationToken,
 }
@@ -46,6 +54,9 @@ struct Inner {
     /// One nominal second; tests shorten it.
     tick: Duration,
     state: Mutex<Option<Pending>>,
+    next_id: AtomicU64,
+    /// The agent's shutdown: cancels the pending action and refuses new ones.
+    stop: CancellationToken,
 }
 
 pub struct PowerRunner {
@@ -64,6 +75,7 @@ impl PowerRunner {
         notifier: Arc<dyn Notifier>,
         store: Arc<Mutex<Store>>,
         input_probe: InputProbe,
+        stop: CancellationToken,
     ) -> PowerRunner {
         PowerRunner::with_tick(
             executor,
@@ -71,6 +83,7 @@ impl PowerRunner {
             store,
             input_probe,
             Duration::from_secs(1),
+            stop,
         )
     }
 
@@ -81,6 +94,7 @@ impl PowerRunner {
         store: Arc<Mutex<Store>>,
         input_probe: InputProbe,
         tick: Duration,
+        stop: CancellationToken,
     ) -> PowerRunner {
         PowerRunner {
             inner: Arc::new(Inner {
@@ -90,6 +104,8 @@ impl PowerRunner {
                 input_probe,
                 tick,
                 state: Mutex::new(None),
+                next_id: AtomicU64::new(0),
+                stop,
             }),
             handle: tokio::runtime::Handle::current(),
         }
@@ -106,14 +122,23 @@ impl PowerRunner {
         let inner = self.inner.clone();
         let token = CancellationToken::new();
         let secs = countdown.as_secs();
+        let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
         {
             let mut state = lock(&inner.state);
+            if inner.stop.is_cancelled() {
+                tracing::warn!(rule = %rule.name, "action système ignorée : l'agent s'arrête");
+                return false;
+            }
             if state.is_some() {
                 tracing::warn!(rule = %rule.name, "action système ignorée : une autre est en attente");
                 return false;
             }
             let at = Local::now() + countdown;
+            // A click made while nothing was pending must not cancel this one.
+            TRAY_LINK.cancel_requested.store(false, Ordering::SeqCst);
             *state = Some(Pending {
+                id,
+                rule_id: rule.id,
                 info: PendingPower {
                     mode,
                     at: at.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -134,7 +159,9 @@ impl PowerRunner {
         };
         self.handle.spawn(async move {
             let started_at = Local::now();
-            let outcome = runner.countdown(mode, secs, cancel_on_input, token).await;
+            let outcome = runner
+                .countdown(id, mode, secs, cancel_on_input, token)
+                .await;
             let (status, error) = match outcome {
                 Ok(()) => (RunStatus::Success, None),
                 Err(e) => (RunStatus::Failed, Some(e)),
@@ -157,7 +184,16 @@ impl PowerRunner {
                 finished_at: Local::now(),
                 undo: None,
             };
-            if let Err(e) = lock(&runner.inner.store).insert_run(&report) {
+            let mut inserted = lock(&runner.inner.store).insert_run(&report);
+            if inserted.is_err() {
+                // The rule may be gone (foreign key): keep the record without it.
+                let orphan = RunReport {
+                    rule_id: None,
+                    ..report
+                };
+                inserted = lock(&runner.inner.store).insert_run(&orphan);
+            }
+            if let Err(e) = inserted {
                 tracing::error!("historique : {e}");
             }
         });
@@ -167,6 +203,7 @@ impl PowerRunner {
     /// Waits for the end of the countdown, then executes. `Err` carries the text for the history.
     async fn countdown(
         &self,
+        id: u64,
         mode: PowerMode,
         secs: u64,
         cancel_on_input: bool,
@@ -176,18 +213,24 @@ impl PowerRunner {
         while elapsed < secs && !token.is_cancelled() {
             tokio::select! {
                 _ = token.cancelled() => {}
+                _ = self.inner.stop.cancelled() => {
+                    self.cancel_own(id);
+                }
                 _ = tokio::time::sleep(self.inner.tick) => {
                     elapsed += 1;
                     let by_tray = TRAY_LINK.cancel_requested.swap(false, Ordering::SeqCst);
                     // Input newer than the start of the countdown: the user is back.
                     let by_input = cancel_on_input && (self.inner.input_probe)() < elapsed;
                     if by_tray || by_input {
-                        self.cancel();
+                        self.cancel_own(id);
                     }
                 }
             }
         }
-        // `cancel` holds the lock while it cancels: from here on the decision is final.
+        if self.inner.stop.is_cancelled() {
+            self.cancel_own(id);
+        }
+        // `cancel` holds the lock while it cancels, and a click is read under it: from here on the decision is final.
         let fire = {
             let mut state = lock(&self.inner.state);
             if token.is_cancelled() {
@@ -195,7 +238,7 @@ impl PowerRunner {
             } else {
                 *state = None;
                 TRAY_LINK.pending.store(false, Ordering::SeqCst);
-                true
+                !TRAY_LINK.cancel_requested.swap(false, Ordering::SeqCst)
             }
         };
         if !fire {
@@ -206,6 +249,28 @@ impl PowerRunner {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e.to_string()),
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Cancels request `id` if it is still the pending one.
+    fn cancel_own(&self, id: u64) {
+        let mut state = lock(&self.inner.state);
+        if state.as_ref().is_some_and(|p| p.id == id) {
+            if let Some(p) = state.take() {
+                p.token.cancel();
+            }
+            TRAY_LINK.pending.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Cancels the pending action if its rule is no longer among the enabled `rules` (a reload).
+    pub fn cancel_if_rule_gone(&self, rules: &[Rule]) {
+        let gone = lock(&self.inner.state).as_ref().is_some_and(|p| {
+            p.rule_id
+                .is_some_and(|id| !rules.iter().any(|r| r.id == Some(id)))
+        });
+        if gone {
+            self.cancel();
         }
     }
 

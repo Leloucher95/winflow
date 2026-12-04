@@ -1,20 +1,27 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use winflow_agent::power::{Executor, InputProbe, PowerRunner, CANCELLED};
+use tokio_util::sync::CancellationToken;
+use winflow_agent::power::TRAY_LINK;
+use winflow_agent::power::{probe_from, Executor, InputProbe, PowerRunner, CANCELLED};
 use winflow_core::testing::RecordingNotifier;
 use winflow_core::{Action, MatchMode, PowerMode, Rule, Trigger};
 use winflow_store::{RunRow, Store};
+
+/// `TRAY_LINK` is process-wide: tests that read or set it run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Fx {
     runner: PowerRunner,
     calls: Arc<AtomicUsize>,
     store: Arc<Mutex<Store>>,
     notifier: Arc<RecordingNotifier>,
+    stop: CancellationToken,
 }
 
 /// A fake executor (never the real power call) and a 5 ms "second".
 fn fx(idle_secs: u64, fail: bool) -> Fx {
+    let stop = CancellationToken::new();
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
     let executor: Executor = Arc::new(move |_| {
@@ -34,12 +41,14 @@ fn fx(idle_secs: u64, fail: bool) -> Fx {
         store.clone(),
         probe,
         Duration::from_millis(5),
+        stop.clone(),
     );
     Fx {
         runner,
         calls,
         store,
         notifier,
+        stop,
     }
 }
 
@@ -88,6 +97,7 @@ async fn runs(fx: &Fx, n: usize) -> Vec<RunRow> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn power_runs_after_countdown() {
+    let _serial = SERIAL.lock().await;
     let fx = fx(u64::MAX, false);
     assert!(fx.runner.request(
         &fx.rule(),
@@ -114,6 +124,7 @@ async fn power_runs_after_countdown() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn executor_error_is_recorded() {
+    let _serial = SERIAL.lock().await;
     let fx = fx(u64::MAX, true);
     fx.runner
         .request(&fx.rule(), PowerMode::Sleep, Duration::from_secs(1), false);
@@ -124,6 +135,7 @@ async fn executor_error_is_recorded() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_power_is_cancelled_by_input() {
+    let _serial = SERIAL.lock().await;
     let fx = fx(0, false);
     fx.runner
         .request(&fx.rule(), PowerMode::Sleep, Duration::from_secs(3), true);
@@ -136,6 +148,7 @@ async fn idle_power_is_cancelled_by_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_cancel_records_a_failed_run() {
+    let _serial = SERIAL.lock().await;
     let fx = fx(u64::MAX, false);
     // A long countdown: only the cancel can end it.
     fx.runner.request(
@@ -154,6 +167,7 @@ async fn manual_cancel_records_a_failed_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn second_request_ignored_while_pending() {
+    let _serial = SERIAL.lock().await;
     let fx = fx(u64::MAX, false);
     assert!(fx.runner.request(
         &fx.rule(),
@@ -167,4 +181,75 @@ async fn second_request_ignored_while_pending() {
     assert_eq!(fx.runner.pending().unwrap().mode, PowerMode::Shutdown);
     fx.runner.cancel();
     assert_eq!(fx.notifier.calls().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_cancels_pending_and_refuses_new() {
+    let _serial = SERIAL.lock().await;
+    let fx = fx(u64::MAX, false);
+    fx.runner.request(
+        &fx.rule(),
+        PowerMode::Shutdown,
+        Duration::from_secs(10_000),
+        false,
+    );
+    fx.stop.cancel();
+    let rows = runs(&fx, 1).await;
+    assert_eq!(fx.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rows[0].error.as_deref(), Some(CANCELLED));
+    assert!(fx.runner.pending().is_none());
+    assert!(!fx
+        .runner
+        .request(&fx.rule(), PowerMode::Sleep, Duration::from_secs(1), false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_tray_click_does_not_cancel_the_next_action() {
+    let _serial = SERIAL.lock().await;
+    let fx = fx(u64::MAX, false);
+    TRAY_LINK.cancel_requested.store(true, Ordering::SeqCst);
+    fx.runner.request(
+        &fx.rule(),
+        PowerMode::Shutdown,
+        Duration::from_secs(3),
+        false,
+    );
+    let rows = runs(&fx, 1).await;
+    assert_eq!(fx.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rows[0].status, "success");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_idle_does_not_cancel_an_idle_action() {
+    let _serial = SERIAL.lock().await;
+    let fx = fx(10_000, false);
+    fx.runner
+        .request(&fx.rule(), PowerMode::Sleep, Duration::from_secs(3), true);
+    runs(&fx, 1).await;
+    assert_eq!(fx.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn failing_input_probe_counts_as_input() {
+    let probe = probe_from(|| Err(std::io::Error::other("sonde")));
+    assert_eq!(probe(), 0);
+    assert_eq!(probe_from(|| Ok(42))(), 42);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_without_the_rule_cancels() {
+    let _serial = SERIAL.lock().await;
+    let fx = fx(u64::MAX, false);
+    let rule = fx.rule();
+    fx.runner.request(
+        &rule,
+        PowerMode::Shutdown,
+        Duration::from_secs(10_000),
+        false,
+    );
+    fx.runner.cancel_if_rule_gone(&[rule]);
+    assert!(fx.runner.pending().is_some());
+    fx.runner.cancel_if_rule_gone(&[]);
+    assert!(fx.runner.pending().is_none());
+    assert_eq!(runs(&fx, 1).await[0].error.as_deref(), Some(CANCELLED));
 }
