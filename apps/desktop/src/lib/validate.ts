@@ -39,10 +39,15 @@ export function validateRule(rule: Rule): string[] {
   if (rule.actions.length === 0) errors.push("Ajoutez au moins une action.");
   if (isSystemTrigger(t)) {
     for (const a of rule.actions) {
-      if (a.type !== "power") {
+      if (a.type !== "power" && a.type !== "runScript") {
         errors.push(`Cette règle ne porte sur aucun fichier : l'action « ${actionKind(a).label} » n'est pas possible.`);
       }
     }
+  }
+  for (const a of rule.actions) {
+    if (a.type !== "runScript") continue;
+    if (a.script.trim() === "") errors.push("Le script est vide.");
+    if (!(a.timeoutSecs >= 1 && a.timeoutSecs <= 3600)) errors.push("Délai du script : entre 1 et 3600 secondes.");
   }
   rule.actions.forEach((a, i) => {
     if (a.type !== "power") return;

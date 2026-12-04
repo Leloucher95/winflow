@@ -120,6 +120,7 @@ pub enum Action {
     ChangeExtension { extension: String },          // minuscules, sans point : "cbz"
     Notify       { title: String, body: String },  // gabarits autorisés
     Power        { mode: PowerMode, countdown_secs: u32 }, // Shutdown | Restart | Sleep | Hibernate ; dernière action, 30 à 600 s
+    RunScript    { script: String, timeout_secs: u32 },    // source PowerShell, délai de 1 à 3600 s (300 par défaut)
 }
 ```
 
@@ -240,6 +241,7 @@ Concurrence : au plus **4** exécutions simultanées (sémaphore Tokio) et au pl
 | `ConvertToPdf` | Convertit vers un dossier temporaire puis place `{stem}.pdf` à côté de la source. Supprime la source si `keep_source == false`. | Le PDF |
 | `ChangeExtension` | Dans le même dossier, même nom : `nom.zip` → `nom.cbz` (`unique_destination` en cas de collision). Déplacement comme `Rename`, rien n'est copié ni recompressé. Extension déjà identique (casse ignorée) : aucune opération, note « Extension inchangée ». Fichier sans extension : l'extension est ajoutée. Reprise après plantage : comme `Rename`. | Le nouveau chemin |
 | `Notify` | Toast Windows avec `title`/`body` rendus comme gabarits. | Inchangé |
+| `RunScript` | Exécute le script avec vos droits dans un `powershell.exe` caché (`-NoProfile -NonInteractive -ExecutionPolicy Bypass -File`, fichier temporaire UTF-8 avec BOM dans `{data_dir}	mp`, supprimé ensuite). Variables `WINFLOW_FILE` (règles sur fichier seulement) et `WINFLOW_RULE`. Jamais exécuté en simulation, jamais rejoué après un arrêt de l'agent ; un run qui contient un script réussi n'est pas annulable. Dans une règle système (`AtTime` sans dossier, `Idle`), les scripts s'exécutent dans l'ordre sur leur propre fil, avant l'action `Power` ; le premier échec arrête la suite et empêche l'extinction. | Inchangé |
 
 **Invariant absolu : Winflow n'écrase jamais un fichier existant.** Toute collision est résolue par `unique_destination` : `nom.ext`, puis `nom (1).ext`, `nom (2).ext`… Le fichier est ensuite posé par une opération qui échoue si le nom a été pris entre-temps (lien physique puis suppression, ou copie en création exclusive), et Winflow passe alors au numéro suivant. Le nom du PDF est choisi après la conversion.
 
@@ -490,7 +492,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 ## 13. Roadmap après v1
 
 1. ✅ Fait : **Déclencheurs planifiés et d'inactivité, action « Éteindre / redémarrer / veille »** (`AtTime`, `Idle`, `Power` ; §5, §8). Bannière « {libellé} à HH:MM:SS » avec `Annuler`.
-2. Action « Exécuter un script » (PowerShell) avec avertissement explicite.
+2. ✅ Fait : **Action « Exécuter un script »** (PowerShell) avec avertissement explicite (`RunScript`, §6.2).
 3. Classement intelligent : OCR + extraction (fournisseur, date, montant) pour nommer les factures.
 4. Éditeur graphique React Flow avec branchements (préparé dès la v1, voir §14).
 5. Connecteurs HTTP / webhooks.
@@ -586,5 +588,5 @@ Galerie des extensions validées, dépôt de paquets, file de modération, gesti
 ### 15.8 Prérequis et questions ouvertes
 
 - Prérequis déjà prévus : `definition` versionné (§14.3.1), registre `kinds` pour les résumés (§14.3.3), simulation (§6.5). Les paramètres de dossiers sont à concevoir avec le modèle de graphe.
-- L'action « Exécuter un script » (§13.2) ne doit **pas** être livrée avant ce modèle de confiance ; si elle l'est, elle sera exclue du partage libre.
+- L'action « Exécuter un script » (§13.2) est livrée avant ce modèle de confiance : une règle qui en contient une sera **exclue du partage** (spec : une règle avec script ne pourra pas être partagée).
 - À trancher plus tard : hébergement et coût du site ; responsabilité sur les contenus partagés librement (hébergés ou simplement échangés par fichier) ; licence des workflows partagés ; volume de relecture que l'administrateur peut absorber seul ; protection des données des comptes déposants.

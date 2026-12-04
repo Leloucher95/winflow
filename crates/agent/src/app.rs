@@ -185,14 +185,15 @@ pub async fn run_with_power(
     std::fs::create_dir_all(&tmp_dir)
         .with_context(|| format!("création de {}", tmp_dir.display()))?;
     // Scripts left by a crash, before any job is requeued.
-    let script_runner = PowerShellRunner::new(tmp_dir);
+    let script_runner = Arc::new(PowerShellRunner::new(tmp_dir));
     script_runner.purge_stale();
-    dispatcher.set_script_runner(Arc::new(script_runner));
+    dispatcher.set_script_runner(script_runner.clone());
     let schedule = Arc::new(SchedulerCtx::new(
         store.clone(),
         dispatcher.clone(),
         power.clone(),
         notifier.clone(),
+        script_runner,
     ));
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let agent = Arc::new(Agent {

@@ -10,6 +10,7 @@ use winflow_agent::queue::QueueOpts;
 use winflow_agent::scheduler::{forget_disabled, idle_tick, state_value, tick, SchedulerCtx};
 use winflow_agent::StabilityOpts;
 use winflow_core::schedule::{IdleTracker, Sample};
+use winflow_core::script::ScriptRunner;
 use winflow_core::testing::RecordingNotifier;
 use winflow_core::{Action, MatchMode, PowerMode, Rule, Trigger};
 use winflow_store::Store;
@@ -18,7 +19,33 @@ fn at(d: u32, h: u32, m: u32, s: u32) -> DateTime<Local> {
     Local.with_ymd_and_hms(2026, 12, d, h, m, s).unwrap()
 }
 
+/// Records the scripts it is given; a script containing `FAIL` fails.
+#[derive(Default)]
+struct FakeScript {
+    ran: Mutex<Vec<(String, Option<std::path::PathBuf>)>>,
+}
+
+impl ScriptRunner for FakeScript {
+    fn run(
+        &self,
+        script: &str,
+        file: Option<&std::path::Path>,
+        _rule_name: &str,
+        _timeout: Duration,
+    ) -> Result<(), String> {
+        self.ran
+            .lock()
+            .unwrap()
+            .push((script.into(), file.map(Into::into)));
+        if script.contains("FAIL") {
+            return Err("Le script a échoué (code 2) : boom".into());
+        }
+        Ok(())
+    }
+}
+
 struct Fx {
+    scripts: Arc<FakeScript>,
     dir: tempfile::TempDir,
     store: Arc<Mutex<Store>>,
     calls: Arc<AtomicUsize>,
@@ -56,12 +83,14 @@ fn fx(probe_secs: u64) -> Fx {
         QueueOpts::default(),
     );
     let dir = tempfile::tempdir().unwrap();
+    let scripts = Arc::new(FakeScript::default());
     Fx {
+        scripts: scripts.clone(),
         dir,
         store: store.clone(),
         calls,
         notifier: notifier.clone(),
-        ctx: SchedulerCtx::new(store, dispatcher, power, notifier),
+        ctx: SchedulerCtx::new(store, dispatcher, power, notifier, scripts),
     }
 }
 
@@ -133,6 +162,95 @@ fn power() -> Vec<Action> {
         mode: PowerMode::Shutdown,
         countdown_secs: 30,
     }]
+}
+
+fn script(s: &str) -> Action {
+    Action::RunScript {
+        script: s.into(),
+        timeout_secs: 5,
+    }
+}
+
+impl Fx {
+    async fn wait_runs(&self, n: usize) -> Vec<winflow_store::RunRow> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let runs = self.store.lock().unwrap().list_runs(10).unwrap();
+            if runs.len() >= n || Instant::now() > deadline {
+                return runs;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn system_rule_runs_scripts_then_power() {
+    let fx = fx(u64::MAX);
+    let mut actions = vec![script("one"), script("two")];
+    actions.extend(power());
+    let id = fx.add(at_time("22:00", None, None), actions);
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    fx.wait_calls(1).await;
+    let ran = fx.scripts.ran.lock().unwrap().clone();
+    assert_eq!(
+        ran,
+        vec![("one".to_string(), None), ("two".to_string(), None)]
+    );
+    // Scripts as their own run, then the power run.
+    let runs = fx.wait_runs(2).await;
+    assert_eq!(runs.len(), 2);
+    let scripts = runs
+        .iter()
+        .find(|r| r.steps[0].action == "runScript")
+        .unwrap();
+    assert_eq!(scripts.status, "success");
+    assert_eq!(scripts.steps.len(), 2);
+    assert_eq!(scripts.source_path, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn system_rule_script_failure_blocks_power() {
+    let fx = fx(u64::MAX);
+    let mut actions = vec![script("FAIL"), script("never")];
+    actions.extend(power());
+    let id = fx.add(at_time("22:00", Some("2026-12-04"), None), actions);
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    let runs = fx.wait_runs(1).await;
+    fx.wait_calls(0).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "failed");
+    assert_eq!(
+        runs[0].error.as_deref(),
+        Some("Le script a échoué (code 2) : boom")
+    );
+    assert_eq!(fx.scripts.ran.lock().unwrap().len(), 1);
+    assert!(fx.ctx.power.pending().is_none());
+    // The one-off rule is over all the same.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fx
+        .store
+        .lock()
+        .unwrap()
+        .get_rule(id)
+        .unwrap()
+        .unwrap()
+        .enabled
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !fx.store
+            .lock()
+            .unwrap()
+            .get_rule(id)
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

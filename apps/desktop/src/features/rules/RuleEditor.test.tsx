@@ -126,3 +126,19 @@ test("déclencheur système : la section conditions est absente", async () => {
   await user.selectOptions(screen.getByLabelText("Déclencheur"), "Quand le PC est inactif");
   expect(screen.queryByLabelText("Ajouter une condition")).not.toBeInTheDocument();
 });
+
+test("ajouter « Exécuter un script » affiche l'avertissement et la zone de script ; un script vide est refusé", async () => {
+  const user = userEvent.setup();
+  render(<RuleEditor initial={validBase()} onDone={() => {}} onCancel={() => {}} />);
+  await user.selectOptions(screen.getByLabelText("Ajouter une action"), "Exécuter un script");
+  expect(
+    screen.getByText(
+      "Un script s'exécute avec vos droits et peut tout faire sur ce PC. N'ajoutez que des scripts que vous comprenez. Une règle qui contient un script ne pourra pas être partagée.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.getByLabelText("Script PowerShell").tagName).toBe("TEXTAREA");
+  expect(screen.getByLabelText("Délai maximal (s)")).toHaveValue(300);
+  await user.click(screen.getByRole("button", { name: "Enregistrer" }));
+  expect(await screen.findByText("Le script est vide.")).toBeInTheDocument();
+  expect(mocked.saveRule).not.toHaveBeenCalled();
+});

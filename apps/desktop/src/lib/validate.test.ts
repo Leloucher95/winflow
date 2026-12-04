@@ -89,3 +89,14 @@ test("déclencheurs système : messages de la spec", () => {
     validateRule({ ...at({ folder: "C:\\in" }), actions: [{ type: "convertToPdf", keepSource: true }] }),
   ).toEqual([]);
 });
+
+test("script : vide ou délai hors bornes, et permis sans fichier", () => {
+  const base = { ...emptyRule(), name: "R", trigger: { type: "idle" as const, minutes: 10, maxNetworkKibPerS: null, maxCpuPercent: null } };
+  const script = (s: string, t: number) => ({ type: "runScript" as const, script: s, timeoutSecs: t });
+  expect(validateRule({ ...base, actions: [script("Get-Date", 300)] })).toEqual([]);
+  expect(validateRule({ ...base, actions: [script("  ", 0)] })).toEqual([
+    "Le script est vide.",
+    "Délai du script : entre 1 et 3600 secondes.",
+  ]);
+  expect(validateRule({ ...base, actions: [script("x", 3601)] })).toEqual(["Délai du script : entre 1 et 3600 secondes."]);
+});

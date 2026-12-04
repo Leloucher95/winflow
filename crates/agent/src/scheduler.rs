@@ -5,15 +5,18 @@
 use crate::dispatcher::Dispatcher;
 use crate::power::PowerRunner;
 use chrono::{DateTime, Local, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+use winflow_core::engine::{RunReport, RunStatus, StepRecord};
 use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
 use winflow_core::scan::{files_in, ScanError};
 use winflow_core::schedule::{due, next_after, IdleTracker, Sample, MISSED_TOLERANCE};
+use winflow_core::script::ScriptRunner;
 use winflow_core::{Action, Rule, Trigger};
 use winflow_store::Store;
 
@@ -27,8 +30,11 @@ pub struct SchedulerCtx {
     pub dispatcher: Arc<Dispatcher>,
     pub power: Arc<PowerRunner>,
     pub notifier: Arc<dyn Notifier>,
+    pub script: Arc<dyn ScriptRunner>,
     /// Set by a reload: the idle trackers start over (their parameters may have changed).
     pub reloaded: AtomicBool,
+    /// Rules whose scripts are running (a script may take an hour: the same rule must not start twice).
+    scripting: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl SchedulerCtx {
@@ -37,13 +43,16 @@ impl SchedulerCtx {
         dispatcher: Arc<Dispatcher>,
         power: Arc<PowerRunner>,
         notifier: Arc<dyn Notifier>,
+        script: Arc<dyn ScriptRunner>,
     ) -> SchedulerCtx {
         SchedulerCtx {
             store,
             dispatcher,
             power,
             notifier,
+            script,
             reloaded: AtomicBool::new(false),
+            scripting: Arc::default(),
         }
     }
 }
@@ -107,15 +116,119 @@ fn power_action(rule: &Rule) -> Option<(winflow_core::PowerMode, u32)> {
     })
 }
 
-/// Asks the runner for the rule's power action. `on_done` runs when it is over, or at once if refused.
-fn request_power(
+/// A system rule fires: its scripts first (on their own thread, they may take long), then its power action.
+/// `on_done` runs exactly once, whatever happens.
+fn fire_system(
     ctx: &SchedulerCtx,
     rule: &Rule,
     cancel_on_input: bool,
     on_done: Option<Box<dyn FnOnce() + Send>>,
 ) {
+    let scripts: Vec<(String, u32)> = rule
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::RunScript {
+                script,
+                timeout_secs,
+            } => Some((script.clone(), *timeout_secs)),
+            _ => None,
+        })
+        .collect();
+    if scripts.is_empty() {
+        return request_power(&ctx.power, rule, cancel_on_input, on_done);
+    }
+    let id = rule.id.unwrap_or_default();
+    if !lock(&ctx.scripting).insert(id) {
+        tracing::warn!(rule = %rule.name, "scripts encore en cours : déclenchement ignoré");
+        if let Some(on_done) = on_done {
+            on_done();
+        }
+        return;
+    }
+    let (rule, runner, store, power, scripting) = (
+        rule.clone(),
+        ctx.script.clone(),
+        ctx.store.clone(),
+        ctx.power.clone(),
+        ctx.scripting.clone(),
+    );
+    std::thread::spawn(move || {
+        let started_at = Local::now();
+        let mut steps = vec![];
+        let mut failure = None;
+        for (script, timeout_secs) in &scripts {
+            let result = runner.run(
+                script,
+                None,
+                &rule.name,
+                Duration::from_secs(u64::from(*timeout_secs)),
+            );
+            failure = result.clone().err();
+            steps.push(StepRecord {
+                action: "runScript".into(),
+                input: PathBuf::new(),
+                output: None,
+                error: failure.clone(),
+            });
+            if failure.is_some() {
+                break;
+            }
+        }
+        let report = RunReport {
+            rule_id: rule.id,
+            rule_name: rule.name.clone(),
+            source: PathBuf::new(),
+            final_path: None,
+            status: if failure.is_some() {
+                RunStatus::Failed
+            } else {
+                RunStatus::Success
+            },
+            error: failure.clone(),
+            steps,
+            produced: vec![],
+            started_at,
+            finished_at: Local::now(),
+            undo: None,
+        };
+        let mut inserted = lock(&store).insert_run(&report);
+        if inserted.is_err() {
+            // The rule may be gone (foreign key): keep the record without it.
+            inserted = lock(&store).insert_run(&RunReport {
+                rule_id: None,
+                ..report
+            });
+        }
+        if let Err(e) = inserted {
+            tracing::error!("historique : {e}");
+        }
+        lock(&scripting).remove(&id);
+        if failure.is_some() {
+            if let Some(on_done) = on_done {
+                on_done();
+            }
+        } else {
+            request_power(&power, &rule, cancel_on_input, on_done);
+        }
+    });
+}
+
+/// Asks the runner for the rule's power action. `on_done` runs when it is over, or at once if refused.
+fn request_power(
+    power: &PowerRunner,
+    rule: &Rule,
+    cancel_on_input: bool,
+    on_done: Option<Box<dyn FnOnce() + Send>>,
+) {
     let Some((mode, secs)) = power_action(rule) else {
-        tracing::warn!(rule = %rule.name, "règle système sans action « Éteindre / Redémarrer / Veille » : rien à faire");
+        if !rule
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::RunScript { .. }))
+        {
+            tracing::warn!(rule = %rule.name, "règle système sans action « Éteindre / Redémarrer / Veille » : rien à faire");
+        }
         if let Some(on_done) = on_done {
             on_done();
         }
@@ -129,10 +242,7 @@ fn request_power(
         }
     });
     let countdown = Duration::from_secs(u64::from(secs));
-    if !ctx
-        .power
-        .request_then(rule, mode, countdown, cancel_on_input, Some(done))
-    {
+    if !power.request_then(rule, mode, countdown, cancel_on_input, Some(done)) {
         // Refused (another action is pending): the occurrence is lost, a one-off rule is over all the same.
         if let Some(f) = lock(&refused).take() {
             f();
@@ -240,7 +350,7 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
                 let (store, dispatcher) = (ctx.store.clone(), ctx.dispatcher.clone());
                 Box::new(move || disable(&store, &dispatcher, id)) as Box<dyn FnOnce() + Send>
             });
-            request_power(ctx, &rule, false, on_done);
+            fire_system(ctx, &rule, false, on_done);
         } else {
             tracing::info!(rule = %rule.name, "heure atteinte : dossier planifié");
             enqueue_folder(ctx, &rule, id);
@@ -273,7 +383,7 @@ pub fn idle_tick(trackers: &mut HashMap<i64, IdleTracker>, sample: &Sample, ctx:
         });
         if tracker.observe(sample) {
             tracing::info!(rule = %rule.name, "machine inactive : action système");
-            request_power(ctx, &rule, true, None);
+            fire_system(ctx, &rule, true, None);
         }
     }
 }

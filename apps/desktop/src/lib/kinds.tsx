@@ -11,6 +11,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
 import { TemplatePreview } from "@/features/rules/TemplatePreview";
 import { ACTION_DEFAULTS, CONDITION_DEFAULTS, type ActionType, type ConditionType } from "./defaults";
 
@@ -177,6 +178,43 @@ function PowerForm({ value, onChange }: FormProps<Extract<Action, { type: "power
   );
 }
 
+export const SCRIPT_WARNING =
+  "Un script s'exécute avec vos droits et peut tout faire sur ce PC. N'ajoutez que des scripts que vous comprenez. Une règle qui contient un script ne pourra pas être partagée.";
+
+function ScriptForm({ value, onChange }: FormProps<Extract<Action, { type: "runScript" }>>) {
+  const scriptId = useId();
+  const secsId = useId();
+  return (
+    <div className="flex flex-col gap-2">
+      <p role="note" className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-sm">
+        {SCRIPT_WARNING}
+      </p>
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={scriptId}>Script PowerShell</Label>
+        <Textarea
+          id={scriptId}
+          className="font-mono"
+          rows={8}
+          spellCheck={false}
+          value={value.script}
+          onChange={(e) => onChange({ ...value, script: e.target.value })}
+        />
+      </div>
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={secsId}>Délai maximal (s)</Label>
+        <Input
+          id={secsId}
+          type="number"
+          min={1}
+          max={3600}
+          value={value.timeoutSecs}
+          onChange={(e) => onChange({ ...value, timeoutSecs: Number(e.target.value) })}
+        />
+      </div>
+    </div>
+  );
+}
+
 export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   rename: {
     stepLabel: "Renommer",
@@ -250,9 +288,7 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
     label: "Exécuter un script",
     create: ACTION_DEFAULTS.runScript,
     summary: (a) => `Exécuter un script (${a.script.split(/\r?\n/).length} ligne(s))`,
-    Form: ({ value, onChange }) => (
-      <TextField label="Script PowerShell" value={value.script} onChange={(script) => onChange({ ...value, script })} />
-    ),
+    Form: ScriptForm,
   },
 };
 
