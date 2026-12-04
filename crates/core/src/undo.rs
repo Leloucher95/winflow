@@ -96,6 +96,31 @@ fn same_content(a: &str, b: &str) -> bool {
     a.rsplit_once(':').map(|(c, _)| c) == b.rsplit_once(':').map(|(c, _)| c)
 }
 
+/// Byte-for-byte equal. Guards the only branch that deletes a file: size and time can match by chance
+/// (two small files written in the same millisecond).
+fn identical(a: &Path, b: &Path) -> bool {
+    use std::io::BufRead;
+    let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (mut a, mut b) = (io::BufReader::new(a), io::BufReader::new(b));
+    loop {
+        let n = match (a.fill_buf(), b.fill_buf()) {
+            (Ok(x), Ok(y)) if x.is_empty() || y.is_empty() => return x.is_empty() && y.is_empty(),
+            (Ok(x), Ok(y)) => {
+                let n = x.len().min(y.len());
+                if x[..n] != y[..n] {
+                    return false;
+                }
+                n
+            }
+            _ => return false,
+        };
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
 /// Two names of one file (`..`, a short name, a junction): removing one would remove the only copy.
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
@@ -197,7 +222,11 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
                 if present(&virt, to) {
                     // Linked or copied, but `from` was not removed: that removal is all that is left.
                     match (from_fp, to_fp) {
-                        (Some(f), Some(t)) if same_content(&f, &t) && !same_file(from, to) => {
+                        (Some(f), Some(t))
+                            if same_content(&f, &t)
+                                && !same_file(from, to)
+                                && identical(from, to) =>
+                        {
                             virt.insert(path_key(from), false);
                             found.insert(path_key(to), t);
                             continue;
@@ -263,7 +292,9 @@ fn restore(from: &Path, to: &Path, later: &[UndoOp], on_target: &dyn Fn(&Path)) 
         (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         // Linked or copied, `from` not removed yet.
         (Ok(f), Ok(t))
-            if same_content(&fingerprint(&f), &fingerprint(&t)) && !same_file(from, to) =>
+            if same_content(&fingerprint(&f), &fingerprint(&t))
+                && !same_file(from, to)
+                && identical(from, to) =>
         {
             return std::fs::remove_file(from)
         }

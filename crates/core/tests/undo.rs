@@ -101,11 +101,24 @@ fn undo_refuses_occupied_origin() {
     let steps = vec![step("rename", &a, &b)];
     let data = UndoData::capture(Some(&b), std::slice::from_ref(&b));
     write(&a, "new");
-    let err = check(&plan(&steps, &data), &data).unwrap_err();
+    // Worst case on purpose: same size and same modification time as the file to restore, other bytes.
+    let mtime = fs::metadata(&b).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&a)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let ops = plan(&steps, &data);
+    let err = check(&ops, &data).unwrap_err();
     assert!(
         err.starts_with("L'emplacement d'origine est occupé : "),
         "{err}"
     );
+    // Even without the check, apply must not delete either file.
+    assert!(apply(&ops, &real_trash, &|_| {}).is_err());
+    assert_eq!(fs::read_to_string(&a).unwrap(), "new");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "one");
 }
 
 #[test]
