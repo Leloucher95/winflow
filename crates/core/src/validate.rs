@@ -104,7 +104,7 @@ impl Rule {
                     errors.push(ERR_BAD_TIME.to_string());
                 }
                 if let Some(date) = date {
-                    if NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+                    if date.len() != 10 || NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
                         errors.push(ERR_BAD_DATE.to_string());
                     }
                 }

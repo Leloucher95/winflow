@@ -294,6 +294,15 @@ fn validate_rejects_bad_date() {
 }
 
 #[test]
+fn validate_rejects_unpadded_date() {
+    let r = with_trigger(at_time("22:00", Some("2026-1-1")), vec![power(60)]);
+    assert_eq!(
+        errors(&r),
+        vec!["Date invalide : utilisez AAAA-MM-JJ.".to_string()]
+    );
+}
+
+#[test]
 fn at_time_folder_must_be_absolute() {
     let t = Trigger::AtTime {
         time: "22:00".into(),

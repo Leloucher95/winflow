@@ -11,6 +11,7 @@ pub mod notifier;
 pub mod paths;
 pub mod reconcile;
 pub mod scan;
+pub mod schedule;
 pub mod simulate;
 pub mod template;
 pub mod testing;
