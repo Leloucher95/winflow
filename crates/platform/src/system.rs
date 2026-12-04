@@ -8,7 +8,7 @@ use winflow_core::schedule::Sample;
 pub fn sample() -> io::Result<Sample> {
     #[cfg(windows)]
     {
-        let (cpu_busy, cpu_total) = win::cpu();
+        let (cpu_busy, cpu_total) = win::cpu()?;
         Ok(Sample {
             at: chrono::Utc::now(),
             input_idle_secs: win::idle_secs()?,
@@ -38,6 +38,7 @@ pub fn power(mode: PowerMode) -> io::Result<()> {
             PowerMode::Shutdown => "/s",
             PowerMode::Restart => "/r",
             PowerMode::Sleep | PowerMode::Hibernate => {
+                win::enable_shutdown_privilege()?;
                 // SAFETY: plain FFI call, no pointers.
                 let ok = unsafe { SetSuspendState(mode == PowerMode::Hibernate, false, false) };
                 return if ok {
@@ -58,8 +59,8 @@ pub fn power(mode: PowerMode) -> io::Result<()> {
         } else {
             Err(io::Error::other(format!(
                 "shutdown.exe : {} {}",
-                String::from_utf8_lossy(&out.stdout).trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                win::oem_to_string(&out.stdout).trim(),
+                win::oem_to_string(&out.stderr).trim()
             )))
         }
     }
@@ -77,6 +78,7 @@ pub struct KeepAwake {
 }
 
 impl KeepAwake {
+    #[must_use]
     pub fn new() -> Self {
         #[cfg(windows)]
         {
@@ -86,7 +88,9 @@ impl KeepAwake {
             let (stop, rx) = std::sync::mpsc::channel::<()>();
             let thread = std::thread::spawn(move || {
                 // SAFETY: plain FFI calls, no pointers.
-                unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+                if unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } == 0 {
+                    tracing::warn!("SetThreadExecutionState a échoué : l'ordinateur pourra se mettre en veille");
+                }
                 let _ = rx.recv(); // returns on drop of the sender too
                 unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
             });
@@ -125,7 +129,7 @@ mod win {
     use std::io;
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -156,12 +160,19 @@ mod win {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
         let mut total = 0u64;
-        // SAFETY: `NumEntries` rows follow the header in the returned block.
+        // SAFETY: `NumEntries` rows follow the header in the returned block; no reference to the
+        // header is formed (the declared array has length 1).
         unsafe {
-            let t = &*table;
-            let rows = std::slice::from_raw_parts(t.Table.as_ptr(), t.NumEntries as usize);
-            for r in rows {
-                if r.OperStatus == IfOperStatusUp && r.Type != IF_TYPE_SOFTWARE_LOOPBACK {
+            let rows = std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>();
+            for i in 0..(*table).NumEntries as usize {
+                let r = &*rows.add(i);
+                // bit0 HardwareInterface, bit1 FilterInterface: skip NDIS filter/virtual layers.
+                let flags = r.InterfaceAndOperStatusFlags._bitfield;
+                if flags & 1 != 0
+                    && flags & 2 == 0
+                    && r.OperStatus == IfOperStatusUp
+                    && r.Type != IF_TYPE_SOFTWARE_LOOPBACK
+                {
                     total = total.saturating_add(r.InOctets).saturating_add(r.OutOctets);
                 }
             }
@@ -175,7 +186,7 @@ mod win {
     }
 
     /// (busy, total); kernel time includes idle.
-    pub fn cpu() -> (u64, u64) {
+    pub fn cpu() -> io::Result<(u64, u64)> {
         let z = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
@@ -183,10 +194,94 @@ mod win {
         let (mut idle, mut kernel, mut user) = (z, z, z);
         // SAFETY: three valid out pointers.
         if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
-            return (0, 0);
+            return Err(io::Error::last_os_error());
         }
         let total = ft(kernel) + ft(user);
-        (total.saturating_sub(ft(idle)), total)
+        Ok((total.saturating_sub(ft(idle)), total))
+    }
+
+    /// Enables SeShutdownPrivilege in the process token (disabled by default), required by SetSuspendState.
+    pub fn enable_shutdown_privilege() -> io::Result<()> {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
+        };
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
+            SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: valid out pointer; the token is closed on every path below.
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let name: Vec<u16> = "SeShutdownPrivilege\0".encode_utf16().collect();
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        let result = unsafe {
+            if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                let tp = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                if AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &tp,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    Err(io::Error::last_os_error())
+                } else if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+                    Err(io::Error::other("privilège d'arrêt non accordé"))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        unsafe { CloseHandle(token) };
+        result
+    }
+
+    /// Decodes console output (OEM code page); lossy UTF-8 if the conversion fails.
+    pub fn oem_to_string(b: &[u8]) -> String {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+        if b.is_empty() {
+            return String::new();
+        }
+        // SAFETY: the first call sizes the buffer, the second fills exactly that many units.
+        unsafe {
+            let n = MultiByteToWideChar(
+                CP_OEMCP,
+                0,
+                b.as_ptr(),
+                b.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            );
+            if n <= 0 {
+                return String::from_utf8_lossy(b).into_owned();
+            }
+            let mut w = vec![0u16; n as usize];
+            MultiByteToWideChar(CP_OEMCP, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), n);
+            String::from_utf16_lossy(&w)
+        }
     }
 }
 
@@ -202,6 +297,11 @@ mod tests {
         assert!(b.cpu_total > a.cpu_total);
         assert!(b.net_bytes >= a.net_bytes);
         assert!(b.at > a.at);
+    }
+
+    #[test]
+    fn shutdown_privilege_can_be_enabled() {
+        win::enable_shutdown_privilege().unwrap();
     }
 
     #[test]
