@@ -27,6 +27,8 @@ const failed: RunRow = {
   finalPath: null,
   jobId: null,
   canRetry: false,
+  canUndo: false,
+  undoneAt: null,
   status: "failed",
   error: "Aucun convertisseur trouvé : installez Word ou LibreOffice",
   steps: [

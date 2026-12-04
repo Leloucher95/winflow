@@ -17,4 +17,12 @@ jobId: number | null,
 /**
  * The job still exists, is `failed` or `dead`, and this is its most recent run (spec §6.6.8).
  */
-canRetry: boolean, };
+canRetry: boolean, 
+/**
+ * Has undo data, not undone yet, and something to reverse.
+ */
+canUndo: boolean, 
+/**
+ * RFC 3339, UTC; set once the run has been undone.
+ */
+undoneAt: string | null, };

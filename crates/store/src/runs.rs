@@ -3,10 +3,13 @@
 use crate::jobs::ts;
 use crate::{Store, StoreError};
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use ts_rs::TS;
 use winflow_core::engine::{RunReport, RunStatus, StepRecord};
+use winflow_core::paths::path_key;
+use winflow_core::undo::{self, UndoData};
 
 pub const MAX_RUNS: u32 = 1000;
 
@@ -33,6 +36,10 @@ pub struct RunRow {
     pub job_id: Option<i64>,
     /// The job still exists, is `failed` or `dead`, and this is its most recent run (spec §6.6.8).
     pub can_retry: bool,
+    /// Has undo data, not undone yet, and something to reverse.
+    pub can_undo: bool,
+    /// RFC 3339, UTC; set once the run has been undone.
+    pub undone_at: Option<String>,
 }
 
 /// Inserts a run and prunes the history, inside the caller's transaction.
@@ -50,8 +57,8 @@ pub(crate) fn insert_run_in(
     };
     let started = started_at.unwrap_or_else(|| report.started_at.with_timezone(&Utc));
     tx.execute(
-        "INSERT INTO runs (rule_id, rule_name, source_path, final_path, status, error, steps, started_at, finished_at, job_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO runs (rule_id, rule_name, source_path, final_path, status, error, steps, started_at, finished_at, job_id, undo)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             report.rule_id,
             report.rule_name,
@@ -63,6 +70,7 @@ pub(crate) fn insert_run_in(
             ts(started),
             ts(report.finished_at.with_timezone(&Utc)),
             job_id,
+            report.undo.as_ref().map(serde_json::to_string).transpose()?,
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -85,6 +93,7 @@ impl Store {
     pub fn list_runs(&self, limit: u32) -> Result<Vec<RunRow>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, rule_id, rule_name, source_path, final_path, status, error, steps, started_at, finished_at, job_id,
+                    undo, undone_at,
                     EXISTS (SELECT 1 FROM jobs j
                             WHERE j.id = runs.job_id AND j.state IN ('failed','dead')
                               AND runs.id = (SELECT MAX(r2.id) FROM runs r2 WHERE r2.job_id = runs.job_id))
@@ -105,17 +114,70 @@ impl Store {
                         started_at: r.get(8)?,
                         finished_at: r.get(9)?,
                         job_id: r.get(10)?,
-                        can_retry: r.get(11)?,
+                        can_retry: r.get(13)?,
+                        can_undo: false,
+                        undone_at: r.get(12)?,
                     },
                     r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(11)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter()
-            .map(|(mut row, steps)| {
+            .map(|(mut row, steps, undo)| {
                 row.steps = serde_json::from_str(&steps)?;
+                if let (Some(undo), None) = (undo, &row.undone_at) {
+                    let data: UndoData = serde_json::from_str(&undo)?;
+                    row.can_undo = !undo::plan(&row.steps, &data).is_empty();
+                }
                 Ok(row)
             })
             .collect()
+    }
+
+    /// Steps, undo data and `undone_at` of a run; `None` when it does not exist or predates undo.
+    #[allow(clippy::type_complexity)]
+    pub fn run_undo(
+        &self,
+        run_id: i64,
+    ) -> Result<Option<(Vec<StepRecord>, UndoData, Option<String>)>, StoreError> {
+        let row: Option<(String, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT steps, undo, undone_at FROM runs WHERE id = ?1",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((steps, Some(undo), undone_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some((
+            serde_json::from_str(&steps)?,
+            serde_json::from_str(&undo)?,
+            undone_at,
+        )))
+    }
+
+    pub fn mark_run_undone(&self, run_id: i64, now: DateTime<Utc>) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE runs SET undone_at = ?1 WHERE id = ?2",
+            params![ts(now), run_id],
+        )?;
+        Ok(())
+    }
+
+    /// A queued or running job targets one of `paths` (by its source key or its current path).
+    pub fn has_active_job_on(&self, paths: &[PathBuf]) -> Result<bool, StoreError> {
+        let keys: Vec<String> = paths.iter().map(|p| path_key(p)).collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT path_key, current_path FROM jobs WHERE state IN ('queued','running')",
+        )?;
+        let jobs = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(jobs.iter().any(|(k, cur)| {
+            keys.contains(k) || keys.contains(&path_key(std::path::Path::new(cur)))
+        }))
     }
 }

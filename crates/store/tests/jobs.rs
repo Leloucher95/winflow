@@ -59,7 +59,7 @@ fn migrates_a_v1_database() {
     let runs = store.list_runs(10).unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].job_id, None);
-    assert_eq!(user_version(&db), 3);
+    assert_eq!(user_version(&db), 4);
     store
         .enqueue_job(Path::new("x.pdf"), "1:2:3", t0())
         .unwrap();
@@ -94,7 +94,7 @@ fn concurrent_opens_migrate_a_v1_database_once() {
         for opener in openers {
             opener.join().unwrap().unwrap();
         }
-        assert_eq!(user_version(&db), 3);
+        assert_eq!(user_version(&db), 4);
     }
 }
 
@@ -1020,7 +1020,7 @@ fn migrates_a_v2_database() {
     drop(Store::open(&db).unwrap());
     {
         let c = Connection::open(&db).unwrap();
-        c.execute_batch("ALTER TABLE jobs DROP COLUMN pinned_rule_id;")
+        c.execute_batch("ALTER TABLE jobs DROP COLUMN pinned_rule_id; ALTER TABLE runs DROP COLUMN undo; ALTER TABLE runs DROP COLUMN undone_at;")
             .ok();
         c.execute_batch("PRAGMA user_version = 2;").unwrap();
         c.execute(
@@ -1032,8 +1032,28 @@ fn migrates_a_v2_database() {
     }
     assert_eq!(user_version(&db), 2);
     let store = Store::open(&db).unwrap();
-    assert_eq!(user_version(&db), 3);
+    assert_eq!(user_version(&db), 4);
     let jobs = store.claim_due_jobs("w", t0(), 10).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].pinned_rule_id, None);
+}
+
+#[test]
+fn migrates_a_v3_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("winflow.db");
+    v1_database(&db);
+    drop(Store::open(&db).unwrap());
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("ALTER TABLE runs DROP COLUMN undo; ALTER TABLE runs DROP COLUMN undone_at; PRAGMA user_version = 3;")
+            .ok();
+    }
+    assert_eq!(user_version(&db), 3);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(user_version(&db), 4);
+    let runs = store.list_runs(10).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(!runs[0].can_undo);
+    assert_eq!(runs[0].undone_at, None);
 }
