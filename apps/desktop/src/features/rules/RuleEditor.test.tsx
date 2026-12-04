@@ -142,3 +142,17 @@ test("ajouter « Exécuter un script » affiche l'avertissement et la zone de sc
   expect(await screen.findByText("Le script est vide.")).toBeInTheDocument();
   expect(mocked.saveRule).not.toHaveBeenCalled();
 });
+
+test("règle système : les conditions masquées ne sont pas enregistrées", async () => {
+  const user = userEvent.setup();
+  const initial: Rule = {
+    ...validBase(),
+    trigger: { type: "idle", minutes: 30, maxNetworkKibPerS: null, maxCpuPercent: null },
+    conditions: [{ type: "nameGlob", pattern: "[" }],
+    actions: [{ type: "power", mode: "shutdown", countdownSecs: 60 }],
+  };
+  render(<RuleEditor initial={initial} onDone={() => {}} onCancel={() => {}} />);
+  await user.click(screen.getByRole("button", { name: "Enregistrer" }));
+  await waitFor(() => expect(mocked.saveRule).toHaveBeenCalled());
+  expect(mocked.saveRule.mock.calls[0][0].conditions).toEqual([]);
+});

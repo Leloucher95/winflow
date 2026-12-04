@@ -40,7 +40,8 @@ export function RuleEditor({
     if (problems.length > 0) return;
     setSaving(true);
     try {
-      onDone(await saveRule(rule));
+      // A system rule has no file to match: its hidden conditions are not saved.
+      onDone(await saveRule(isSystemTrigger(rule.trigger) ? { ...rule, conditions: [] } : rule));
     } catch (e) {
       setErrors(String(e).split("\n"));
     } finally {

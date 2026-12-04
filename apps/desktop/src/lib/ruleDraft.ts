@@ -4,7 +4,7 @@ import type { Condition } from "../bindings/Condition";
 import type { MatchMode } from "../bindings/MatchMode";
 import type { Rule } from "../bindings/Rule";
 import type { Trigger } from "../bindings/Trigger";
-import { ACTION_DEFAULTS, CONDITION_DEFAULTS, isSystemTrigger, type ActionType, type ConditionType } from "./defaults";
+import { ACTION_DEFAULTS, CONDITION_DEFAULTS, type ActionType, type ConditionType } from "./defaults";
 
 export type RuleDraftAction =
   | { type: "setName"; name: string }
@@ -35,10 +35,8 @@ export function ruleDraftReducer(rule: Rule, action: RuleDraftAction): Rule {
     case "setEnabled":
       return { ...rule, enabled: action.enabled };
     case "setTrigger":
-      // A system trigger hides the conditions: none may stay behind to block the save.
-      return isSystemTrigger(action.trigger)
-        ? { ...rule, trigger: action.trigger, conditions: [] }
-        : { ...rule, trigger: action.trigger };
+      // Conditions stay in the draft (erasing an « À une heure » folder must not lose them); the save strips them.
+      return { ...rule, trigger: action.trigger };
     case "setMatchMode":
       return { ...rule, matchMode: action.matchMode };
     case "addCondition":
