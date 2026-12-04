@@ -172,3 +172,129 @@ fn notify_and_noop_steps_plan_nothing() {
     ];
     assert!(plan(&steps, &UndoData::default()).is_empty());
 }
+
+#[test]
+fn apply_restore_never_overwrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.txt"), dir.path().join("to.txt"));
+    write(&from, "from");
+    write(&to, "to");
+    let ops = vec![UndoOp::Restore {
+        from: from.clone(),
+        to: to.clone(),
+    }];
+    assert!(apply(&ops, &real_trash, &|_| {}).is_err());
+    assert_eq!(fs::read_to_string(&from).unwrap(), "from");
+    assert_eq!(fs::read_to_string(&to).unwrap(), "to");
+}
+
+#[test]
+fn check_refuses_unlisted_from_not_made_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let (zip, cbz, out) = (
+        dir.path().join("in/a.zip"),
+        dir.path().join("in/a.cbz"),
+        dir.path().join("out/a.cbz"),
+    );
+    write(&out, "content");
+    let data = UndoData::capture(Some(&out), &[cbz.clone(), out.clone()]);
+    // Wrong order: in/a.cbz is not on disk yet when it is restored.
+    let ops = vec![
+        UndoOp::Restore {
+            from: cbz.clone(),
+            to: zip.clone(),
+        },
+        UndoOp::Restore {
+            from: out.clone(),
+            to: cbz.clone(),
+        },
+    ];
+    let err = check(&ops, &data).unwrap_err();
+    assert!(
+        err.starts_with("Le fichier a été modifié ou déplacé depuis : "),
+        "{err}"
+    );
+    assert!(out.exists() && !zip.exists() && !cbz.exists());
+}
+
+#[test]
+fn undo_refuses_changed_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (x, bak) = (dir.path().join("in/x.txt"), dir.path().join("bak/x.txt"));
+    write(&x, "x");
+    write(&bak, "x");
+    let steps = vec![step("copy", &x, &x)];
+    let data = UndoData::capture(Some(&x), std::slice::from_ref(&bak));
+    write(&bak, "edited by the user");
+    let err = check(&plan(&steps, &data), &data).unwrap_err();
+    assert!(
+        err.starts_with("Le fichier a été modifié ou déplacé depuis : "),
+        "{err}"
+    );
+    assert!(bak.exists());
+}
+
+#[test]
+fn check_accepts_target_freed_by_earlier_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let (x, y, z) = (
+        dir.path().join("x.txt"),
+        dir.path().join("y.txt"),
+        dir.path().join("z.txt"),
+    );
+    write(&x, "x");
+    write(&y, "y");
+    let data = UndoData::capture(None, &[x.clone(), y.clone()]);
+    let ops = vec![
+        UndoOp::Restore {
+            from: y.clone(),
+            to: z.clone(),
+        },
+        UndoOp::Restore {
+            from: x.clone(),
+            to: y.clone(),
+        },
+    ];
+    check(&ops, &data).unwrap();
+    apply(&ops, &real_trash, &|_| {}).unwrap();
+    assert_eq!(fs::read_to_string(&z).unwrap(), "y");
+    assert_eq!(fs::read_to_string(&y).unwrap(), "x");
+}
+
+#[test]
+fn apply_announces_each_restore_target_before_moving() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c) = (
+        dir.path().join("a.txt"),
+        dir.path().join("b.txt"),
+        dir.path().join("sub/c.txt"),
+    );
+    write(&a, "a");
+    write(&b, "b");
+    let ops = vec![
+        UndoOp::Restore {
+            from: a.clone(),
+            to: c.clone(),
+        },
+        UndoOp::Restore {
+            from: b.clone(),
+            to: a.clone(),
+        },
+    ];
+    let seen = RefCell::new(Vec::<(PathBuf, bool)>::new());
+    let on_target = |p: &Path| seen.borrow_mut().push((p.into(), p.exists()));
+    apply(&ops, &real_trash, &on_target).unwrap();
+    // Reported before the move: c did not exist yet, a was still occupied.
+    assert_eq!(*seen.borrow(), vec![(c, false), (a, false)]);
+}
+
+#[test]
+fn case_only_rename_plans_nothing() {
+    let steps = vec![step(
+        "rename",
+        Path::new("C:/in/a.zip"),
+        Path::new("C:/in/A.zip"),
+    )];
+    let ops = plan(&steps, &UndoData::default());
+    assert_eq!(ops.is_empty(), cfg!(windows));
+}

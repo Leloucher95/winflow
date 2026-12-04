@@ -56,7 +56,11 @@ pub enum UndoOp {
 pub fn plan(steps: &[StepRecord], data: &UndoData) -> Vec<UndoOp> {
     let mut ops = Vec::new();
     for step in steps.iter().rev().filter(|s| s.error.is_none()) {
-        let Some(output) = step.output.as_ref().filter(|o| **o != step.input) else {
+        let Some(output) = step
+            .output
+            .as_ref()
+            .filter(|o| path_key(o) != path_key(&step.input))
+        else {
             continue;
         };
         match step.action.as_str() {
