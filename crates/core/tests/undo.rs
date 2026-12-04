@@ -284,8 +284,101 @@ fn apply_announces_each_restore_target_before_moving() {
     let seen = RefCell::new(Vec::<(PathBuf, bool)>::new());
     let on_target = |p: &Path| seen.borrow_mut().push((p.into(), p.exists()));
     apply(&ops, &real_trash, &on_target).unwrap();
-    // Reported before the move: c did not exist yet, a was still occupied.
-    assert_eq!(*seen.borrow(), vec![(c, false), (a, false)]);
+    // Reported before the move (not there yet) and again once in place (a slow copy outlasts the guard).
+    assert_eq!(
+        *seen.borrow(),
+        vec![(c.clone(), false), (c, true), (a.clone(), false), (a, true)]
+    );
+}
+
+/// Ops of the run `a.zip → a.cbz → out/a.cbz`, its undo data, and the three paths.
+fn chain(dir: &Path) -> (Vec<UndoOp>, UndoData, PathBuf, PathBuf, PathBuf) {
+    let (a, b, c) = (
+        dir.join("in/a.zip"),
+        dir.join("in/a.cbz"),
+        dir.join("out/a.cbz"),
+    );
+    write(&c, "content");
+    let steps = vec![step("rename", &a, &b), step("move", &b, &c)];
+    let data = UndoData::capture(Some(&c), &[b.clone(), c.clone()]);
+    (plan(&steps, &data), data, a, b, c)
+}
+
+#[test]
+fn interrupted_undo_resumes_after_a_done_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ops, data, a, b, c) = chain(dir.path());
+    // The first op (c → b) was done by an undo that stopped before the second.
+    fs::create_dir_all(b.parent().unwrap()).unwrap();
+    fs::rename(&c, &b).unwrap();
+    check(&ops, &data).unwrap();
+    apply(&ops, &real_trash, &|_| {}).unwrap();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "content");
+    assert!(!b.exists() && !c.exists());
+}
+
+#[test]
+fn interrupted_undo_finishes_a_restore_whose_source_was_not_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("out/a.cbz"), dir.path().join("in/a.cbz"));
+    write(&from, "content");
+    let data = UndoData::capture(Some(&from), std::slice::from_ref(&from));
+    let ops = vec![UndoOp::Restore {
+        from: from.clone(),
+        to: to.clone(),
+    }];
+    // Linked into place, then the unlink of `from` failed.
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::hard_link(&from, &to).unwrap();
+    check(&ops, &data).unwrap();
+    apply(&ops, &real_trash, &|_| {}).unwrap();
+    assert!(!from.exists());
+    assert_eq!(fs::read_to_string(&to).unwrap(), "content");
+}
+
+#[test]
+fn trash_of_a_missing_file_is_already_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let bak = dir.path().join("bak/x.txt");
+    write(&bak, "x");
+    let data = UndoData::capture(None, std::slice::from_ref(&bak));
+    let ops = vec![UndoOp::Trash {
+        path: bak.clone(),
+        requires: None,
+    }];
+    fs::remove_file(&bak).unwrap();
+    check(&ops, &data).unwrap();
+    let trash = |_: &Path| -> io::Result<()> { panic!("nothing left to trash") };
+    apply(&ops, &trash, &|_| {}).unwrap();
+}
+
+/// A restore that cannot hard link (here: the source has used up its NTFS links) copies, keeping the
+/// modification time.
+#[cfg(windows)]
+#[test]
+fn restore_by_copy_keeps_modification_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.txt"), dir.path().join("to.txt"));
+    write(&from, "content");
+    let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&from)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let links = dir.path().join("links");
+    fs::create_dir(&links).unwrap();
+    let exhausted = (0..2000).any(|i| fs::hard_link(&from, links.join(i.to_string())).is_err());
+    assert!(exhausted, "hard links never ran out");
+    let ops = vec![UndoOp::Restore {
+        from: from.clone(),
+        to: to.clone(),
+    }];
+    apply(&ops, &real_trash, &|_| {}).unwrap();
+    assert!(!from.exists());
+    assert_eq!(fs::read_to_string(&to).unwrap(), "content");
+    assert_eq!(fs::metadata(&to).unwrap().modified().unwrap(), mtime);
 }
 
 #[test]

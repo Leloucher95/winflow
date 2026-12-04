@@ -91,14 +91,39 @@ pub fn plan(steps: &[StepRecord], data: &UndoData) -> Vec<UndoOp> {
     ops
 }
 
+/// Same length and modification time: what a link or a copy keeps (a copy gets a new creation time).
+fn same_content(a: &str, b: &str) -> bool {
+    a.rsplit_once(':').map(|(c, _)| c) == b.rsplit_once(':').map(|(c, _)| c)
+}
+
+/// Fingerprint on disk of a path no earlier op still to do changes.
+fn disk_fingerprint(virt: &HashMap<String, bool>, p: &Path) -> Option<String> {
+    if virt.contains_key(&path_key(p)) {
+        return None;
+    }
+    std::fs::metadata(p).ok().map(|m| fingerprint(&m))
+}
+
 /// Simulates `ops` in order over the disk without touching it; the first problem refuses the whole undo.
+/// Ops an interrupted undo already did (fully or but for removing the source) are accepted, so it can resume.
 pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
-    // Paths whose presence an earlier op changed, by `path_key`.
+    // Paths whose presence an earlier op still to do changes, by `path_key`.
     let mut virt: HashMap<String, bool> = HashMap::new();
+    // Fingerprints of paths an op already done put in place, by `path_key`.
+    let mut found: HashMap<String, String> = HashMap::new();
     let present = |virt: &HashMap<String, bool>, p: &Path| {
         virt.get(&path_key(p))
             .copied()
             .unwrap_or_else(|| p.exists())
+    };
+    let expected = |found: &HashMap<String, String>, p: &Path| {
+        let key = path_key(p);
+        found.get(&key).cloned().or_else(|| {
+            data.fingerprints
+                .iter()
+                .find(|(f, _)| path_key(f) == key)
+                .map(|(_, fp)| fp.clone())
+        })
     };
     let modified = |p: &Path| {
         format!(
@@ -107,14 +132,15 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
         )
     };
     // A listed path must be unchanged on disk; an unlisted one must have been made present by an earlier op.
-    let intact = |virt: &HashMap<String, bool>, p: &Path| -> Result<(), String> {
+    let intact = |virt: &HashMap<String, bool>,
+                  found: &HashMap<String, String>,
+                  p: &Path|
+     -> Result<(), String> {
         if virt.get(&path_key(p)) == Some(&true) {
             return Ok(());
         }
-        let key = path_key(p);
-        let expected = data.fingerprints.iter().find(|(f, _)| path_key(f) == key);
-        match (expected, std::fs::metadata(p)) {
-            (Some((_, fp)), Ok(meta)) if *fp == fingerprint(&meta) => Ok(()),
+        match (expected(found, p), std::fs::metadata(p)) {
+            (Some(fp), Ok(meta)) if fp == fingerprint(&meta) => Ok(()),
             _ => Err(modified(p)),
         }
     };
@@ -122,18 +148,44 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
     for op in ops {
         match op {
             UndoOp::Restore { from, to } => {
-                intact(&virt, from)?;
+                let (from_fp, to_fp) = (disk_fingerprint(&virt, from), disk_fingerprint(&virt, to));
+                if !present(&virt, from) {
+                    // Already done: `to` holds what `from` held.
+                    match (expected(&found, from), to_fp) {
+                        (Some(want), Some(t))
+                            if !virt.contains_key(&path_key(from)) && same_content(&want, &t) =>
+                        {
+                            found.insert(path_key(to), t);
+                            continue;
+                        }
+                        _ => return Err(modified(from)),
+                    }
+                }
+                intact(&virt, &found, from)?;
                 if present(&virt, to) {
-                    return Err(format!(
-                        "L'emplacement d'origine est occupé : {}",
-                        to.display()
-                    ));
+                    // Linked or copied, but `from` was not removed: that removal is all that is left.
+                    match (from_fp, to_fp) {
+                        (Some(f), Some(t)) if same_content(&f, &t) => {
+                            virt.insert(path_key(from), false);
+                            found.insert(path_key(to), t);
+                            continue;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "L'emplacement d'origine est occupé : {}",
+                                to.display()
+                            ))
+                        }
+                    }
                 }
                 virt.insert(path_key(from), false);
                 virt.insert(path_key(to), true);
             }
             UndoOp::Trash { path, requires } => {
-                intact(&virt, path)?;
+                if !present(&virt, path) {
+                    continue; // already in the recycle bin
+                }
+                intact(&virt, &found, path)?;
                 if requires.as_ref().is_some_and(|r| !present(&virt, r)) {
                     return Err(
                         "L'original a été supprimé par la conversion PDF : annulation impossible."
@@ -147,7 +199,8 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `ops` in order. On failure returns how many ops were done and the message.
+/// Runs `ops` in order, skipping what an interrupted undo already did. On failure returns how many ops were
+/// done and the message.
 pub fn apply(
     ops: &[UndoOp],
     trash: &dyn Fn(&Path) -> io::Result<()>,
@@ -155,38 +208,33 @@ pub fn apply(
 ) -> Result<(), (usize, String)> {
     for (done, op) in ops.iter().enumerate() {
         let result = match op {
-            UndoOp::Restore { from, to } => {
-                on_target(to);
-                restore(from, to)
-            }
-            UndoOp::Trash { path, .. } => trash(path),
+            UndoOp::Restore { from, to } => restore(from, to, on_target),
+            UndoOp::Trash { path, .. } if path.exists() => trash(path),
+            UndoOp::Trash { .. } => Ok(()),
         };
         result.map_err(|e| (done, e.to_string()))?;
     }
     Ok(())
 }
 
-/// Moves `from` to exactly `to` without ever overwriting: hard link then unlink, else (other volume) a copy
-/// into a `create_new` file, `from` removed only once the copy is complete.
-fn restore(from: &Path, to: &Path) -> io::Result<()> {
+/// Moves `from` back to exactly `to` without ever overwriting (`actions::move_file`: the copy across volumes
+/// is flushed before `from` goes, and keeps the modification time).
+fn restore(from: &Path, to: &Path, on_target: &dyn Fn(&Path)) -> io::Result<()> {
+    match (std::fs::metadata(from), std::fs::metadata(to)) {
+        // Done by an interrupted undo (`check` vouched for `to`).
+        (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // Linked or copied, `from` not removed yet.
+        (Ok(f), Ok(t)) if same_content(&fingerprint(&f), &fingerprint(&t)) => {
+            return std::fs::remove_file(from)
+        }
+        _ => {}
+    }
+    on_target(to);
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::hard_link(from, to) {
-        Ok(()) => return std::fs::remove_file(from),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-        Err(_) => {}
-    }
-    let mut src = std::fs::File::open(from)?;
-    let mut dst = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)?;
-    if let Err(e) = io::copy(&mut src, &mut dst) {
-        drop(dst);
-        let _ = std::fs::remove_file(to);
-        return Err(e);
-    }
-    drop(src);
-    std::fs::remove_file(from)
+    crate::actions::move_file(from, to)?;
+    // Again once in place: a slow copy can outlast the loop guard's memory of the first call.
+    on_target(to);
+    Ok(())
 }

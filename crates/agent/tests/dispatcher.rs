@@ -476,3 +476,52 @@ async fn undo_restored_file_is_not_reprocessed() {
     assert!(src.exists() && !fx.p("out/a.zip").exists());
     assert_eq!(d.enqueue_path(&src), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_refuses_a_run_that_is_not_its_jobs_latest() {
+    use winflow_core::engine::{RunReport, RunStatus, StepRecord};
+    use winflow_store::{Enqueued, JobEnd};
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![]);
+    let (src, dst) = (fx.p("in/a.zip"), fx.p("out/a.zip"));
+    let report = |status| RunReport {
+        rule_id: None,
+        rule_name: "R".into(),
+        source: src.clone(),
+        final_path: Some(dst.clone()),
+        status,
+        error: None,
+        steps: vec![StepRecord {
+            action: "move".into(),
+            input: src.clone(),
+            output: Some(dst.clone()),
+            error: None,
+        }],
+        produced: vec![],
+        started_at: chrono::Local::now(),
+        finished_at: chrono::Local::now(),
+        undo: Some(Default::default()),
+    };
+    let now = chrono::Utc::now();
+    let old = {
+        let store = fx.store.lock().unwrap();
+        let Enqueued::New(job) = store.enqueue_job(&src, "f", now).unwrap() else {
+            panic!("not enqueued")
+        };
+        store.claim_job(job, "w", now).unwrap().unwrap();
+        let old = store
+            .finish_job(job, "w", JobEnd::Failed(&report(RunStatus::Failed)), now)
+            .unwrap()
+            .unwrap();
+        store.retry_job(job, now).unwrap();
+        store.claim_job(job, "w", now).unwrap().unwrap();
+        store
+            .finish_job(job, "w", JobEnd::Done(&report(RunStatus::Success)), now)
+            .unwrap();
+        old
+    };
+    assert_eq!(
+        winflow_agent::undo::undo_run(&fx.store, &d, old),
+        Err("Cette exécution ne peut pas être annulée.".into())
+    );
+}

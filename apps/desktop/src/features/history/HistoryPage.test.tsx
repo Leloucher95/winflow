@@ -200,3 +200,23 @@ test("undone run shows the badge and no button", async () => {
   expect(await screen.findByText("Annulée")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Annuler" })).not.toBeInTheDocument();
 });
+
+test("the undo dialog stays open, locked, while undoRun runs", async () => {
+  mocked.listRuns.mockResolvedValue([undoable]);
+  let resolve!: () => void;
+  mocked.undoRun.mockReturnValue(new Promise<void>((r) => (resolve = r)));
+  const user = userEvent.setup();
+  render(<HistoryPage />);
+  await user.click(await screen.findByRole("button", { name: "Annuler" }));
+  const confirm = await screen.findByRole("button", { name: "Annuler l'exécution" });
+  await user.click(confirm);
+  expect(mocked.undoRun).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("Annuler l'exécution de « Tome 1.zip » ?")).toBeInTheDocument();
+  expect(confirm).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Ne rien faire" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Annuler", hidden: true })).toBeDisabled();
+  const before = mocked.listRuns.mock.calls.length;
+  resolve();
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+  await waitFor(() => expect(mocked.listRuns.mock.calls.length).toBeGreaterThan(before));
+});

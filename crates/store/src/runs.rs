@@ -13,6 +13,10 @@ use winflow_core::undo::{self, UndoData};
 
 pub const MAX_RUNS: u32 = 1000;
 
+/// SQL: the run has no job, or is its job's most recent run.
+const LATEST_OF_ITS_JOB: &str =
+    "(runs.job_id IS NULL OR runs.id = (SELECT MAX(r2.id) FROM runs r2 WHERE r2.job_id = runs.job_id))";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -34,9 +38,9 @@ pub struct RunRow {
     /// The job that produced this run; `None` for runs older than the job queue or purged jobs.
     #[ts(type = "number | null")]
     pub job_id: Option<i64>,
-    /// The job still exists, is `failed` or `dead`, and this is its most recent run (spec §6.6.8).
+    /// The job still exists, is `failed` or `dead`, this is its most recent run (spec §6.6.8), not undone.
     pub can_retry: bool,
-    /// Has undo data, not undone yet, and something to reverse.
+    /// Has undo data, not undone yet, something to reverse, and no later run of its job.
     pub can_undo: bool,
     /// RFC 3339, UTC; set once the run has been undone.
     pub undone_at: Option<String>,
@@ -91,14 +95,15 @@ impl Store {
 
     /// Newest first.
     pub fn list_runs(&self, limit: u32) -> Result<Vec<RunRow>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, rule_id, rule_name, source_path, final_path, status, error, steps, started_at, finished_at, job_id,
                     undo, undone_at,
                     EXISTS (SELECT 1 FROM jobs j
                             WHERE j.id = runs.job_id AND j.state IN ('failed','dead')
-                              AND runs.id = (SELECT MAX(r2.id) FROM runs r2 WHERE r2.job_id = runs.job_id))
+                              AND runs.undone_at IS NULL AND {LATEST_OF_ITS_JOB}),
+                    {LATEST_OF_ITS_JOB}
              FROM runs ORDER BY started_at DESC, id DESC LIMIT ?1",
-        )?;
+        ))?;
         let rows = stmt
             .query_map([limit], |r| {
                 Ok((
@@ -120,13 +125,14 @@ impl Store {
                     },
                     r.get::<_, String>(7)?,
                     r.get::<_, Option<String>>(11)?,
+                    r.get::<_, bool>(14)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter()
-            .map(|(mut row, steps, undo)| {
+            .map(|(mut row, steps, undo, latest)| {
                 row.steps = serde_json::from_str(&steps)?;
-                if let (Some(undo), None) = (undo, &row.undone_at) {
+                if let (Some(undo), None, true) = (undo, &row.undone_at, latest) {
                     // A malformed record only disables the button of its row.
                     row.can_undo = serde_json::from_str::<UndoData>(&undo)
                         .is_ok_and(|data| !undo::plan(&row.steps, &data).is_empty());
@@ -136,7 +142,8 @@ impl Store {
             .collect()
     }
 
-    /// Steps, undo data and `undone_at` of a run; `None` when it does not exist or predates undo.
+    /// Steps, undo data and `undone_at` of a run; `None` when it does not exist, predates undo, or a later run
+    /// of its job exists (only the latest run of a job can be undone).
     #[allow(clippy::type_complexity)]
     pub fn run_undo(
         &self,
@@ -145,7 +152,9 @@ impl Store {
         let row: Option<(String, Option<String>, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT steps, undo, undone_at FROM runs WHERE id = ?1",
+                &format!(
+                    "SELECT steps, undo, undone_at FROM runs WHERE id = ?1 AND {LATEST_OF_ITS_JOB}"
+                ),
                 [run_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

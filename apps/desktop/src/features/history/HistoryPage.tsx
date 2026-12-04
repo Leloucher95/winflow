@@ -34,7 +34,9 @@ export function HistoryPage() {
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [open, setOpen] = useState<number | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
+  // The run stays set after the dialog closes, so its title never shows « » while fading out.
   const [toUndo, setToUndo] = useState<RunRow | null>(null);
+  const [undoOpen, setUndoOpen] = useState(false);
   const [undoing, setUndoing] = useState(false);
   const [undoError, setUndoError] = useState<{ id: number; message: string } | null>(null);
 
@@ -78,7 +80,7 @@ export function HistoryPage() {
     } catch (e) {
       setUndoError({ id: toUndo.id, message: String(e) });
     }
-    setToUndo(null);
+    setUndoOpen(false);
     setUndoing(false);
     await refresh();
   };
@@ -141,8 +143,12 @@ export function HistoryPage() {
                     {run.canUndo && (
                       <button
                         type="button"
-                        className="ml-2 rounded border px-2 py-0.5 hover:bg-muted"
-                        onClick={() => setToUndo(run)}
+                        disabled={undoing}
+                        className="ml-2 rounded border px-2 py-0.5 hover:bg-muted disabled:opacity-50"
+                        onClick={() => {
+                          setToUndo(run);
+                          setUndoOpen(true);
+                        }}
                       >
                         Annuler
                       </button>
@@ -171,7 +177,7 @@ export function HistoryPage() {
           </tbody>
         </table>
       )}
-      <AlertDialog open={toUndo !== null} onOpenChange={(o) => !o && !undoing && setToUndo(null)}>
+      <AlertDialog open={undoOpen} onOpenChange={(o) => !o && !undoing && setUndoOpen(false)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Annuler l'exécution de « {toUndo && fileName(toUndo.sourcePath)} » ?</AlertDialogTitle>
@@ -181,7 +187,13 @@ export function HistoryPage() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={undoing}>Ne rien faire</AlertDialogCancel>
-            <AlertDialogAction disabled={undoing} onClick={() => void confirmUndo()}>
+            <AlertDialogAction
+              disabled={undoing}
+              onClick={(e) => {
+                e.preventDefault(); // stays open until undoRun answers
+                void confirmUndo();
+              }}
+            >
               Annuler l'exécution
             </AlertDialogAction>
           </AlertDialogFooter>

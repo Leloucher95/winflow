@@ -619,6 +619,46 @@ fn can_retry_only_on_latest_run_of_job() {
     assert!(rows.iter().find(|r| r.can_retry).unwrap().error.as_deref() == Some("e2"));
 }
 
+#[test]
+fn undone_run_cannot_be_retried() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    let run = store
+        .finish_job(id, "w", JobEnd::Dead(&failed_report()), t0())
+        .unwrap()
+        .unwrap();
+    assert!(store.list_runs(10).unwrap()[0].can_retry);
+    store.mark_run_undone(run, t0()).unwrap();
+    assert!(!store.list_runs(10).unwrap()[0].can_retry);
+}
+
+#[test]
+fn only_the_latest_run_of_a_job_can_be_undone() {
+    let store = Store::open_in_memory().unwrap();
+    let mut first = failed_report();
+    first.undo = Some(winflow_core::undo::UndoData::default());
+    let id = running(&store, "a.txt");
+    let old = store
+        .finish_job(id, "w", JobEnd::Failed(&first), t0())
+        .unwrap()
+        .unwrap();
+    assert!(store.list_runs(10).unwrap()[0].can_undo);
+    assert!(store.run_undo(old).unwrap().is_some());
+    store.retry_job(id, t0()).unwrap();
+    store.claim_job(id, "w", t0()).unwrap().unwrap();
+    let mut second = report(RunStatus::Success, None);
+    second.undo = Some(winflow_core::undo::UndoData::default());
+    let new = store
+        .finish_job(id, "w", JobEnd::Done(&second), t0())
+        .unwrap()
+        .unwrap();
+    let rows = store.list_runs(10).unwrap();
+    assert!(!rows.iter().find(|r| r.id == old).unwrap().can_undo);
+    assert!(rows.iter().find(|r| r.id == new).unwrap().can_undo);
+    assert!(store.run_undo(old).unwrap().is_none());
+    assert!(store.run_undo(new).unwrap().is_some());
+}
+
 /// The run of a « Réessayer » is dated by its own first claim, so it sorts as a new run (spec §6.6.8).
 #[test]
 fn retried_run_starts_at_its_own_claim() {
