@@ -18,5 +18,5 @@ pub mod undo;
 pub mod validate;
 
 pub use journal::{partial_path, unique_token, IntentPhase, Journal, NoJournal, StepIntent};
-pub use model::{Action, Condition, MatchMode, Rule, Trigger};
+pub use model::{Action, Condition, Day, MatchMode, PowerMode, Rule, Trigger};
 pub use reconcile::{identical, reconcile, Reconciled};

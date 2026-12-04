@@ -9,6 +9,8 @@ import type { RuleDraftAction } from "../../lib/ruleDraft";
 
 export function TriggerSection({ trigger, dispatch }: { trigger: Trigger; dispatch: Dispatch<RuleDraftAction> }) {
   const recursiveId = useId();
+  // The other triggers get their forms in a later task.
+  if (trigger.type !== "fileAppeared") return null;
   return (
     <Card>
       <CardHeader>

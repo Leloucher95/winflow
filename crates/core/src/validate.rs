@@ -4,6 +4,7 @@ use crate::conditions::compile_glob;
 use crate::model::{Action, Condition, Rule, Trigger};
 use crate::template::{render, TemplateContext};
 use chrono::Local;
+use chrono::NaiveDate;
 
 /// Renders the template against a dummy file; it must succeed and produce a non-blank name.
 fn check_rename_template(template: &str) -> Result<(), String> {
@@ -26,7 +27,35 @@ pub const ERR_FOLDER_NOT_ABSOLUTE: &str = "Le dossier surveillé doit être un c
 pub const ERR_NO_ACTION: &str = "Ajoutez au moins une action.";
 pub const ERR_DESTINATION_NOT_ABSOLUTE: &str = "La destination doit être un chemin absolu.";
 pub const ERR_SEVERAL_PDF_CONVERSIONS: &str = "Une seule conversion PDF par règle.";
+pub const ERR_BAD_TIME: &str = "Heure invalide : utilisez HH:MM.";
+pub const ERR_BAD_DATE: &str = "Date invalide : utilisez AAAA-MM-JJ.";
+pub const ERR_IDLE_MINUTES: &str = "La durée d'inactivité doit être d'au moins 5 minutes.";
+pub const ERR_CPU_PERCENT: &str = "Le seuil processeur doit être entre 1 et 100 %.";
+pub const ERR_COUNTDOWN: &str = "Le compte à rebours doit être entre 30 et 600 secondes.";
 pub const ERR_EXTENSION_REQUIRED: &str = "Indiquez la nouvelle extension.";
+
+/// `HH:MM`, 24 h, two digits each.
+fn is_valid_time(time: &str) -> bool {
+    let b = time.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && [0, 1, 3, 4].iter().all(|&i| b[i].is_ascii_digit())
+        && time[..2].parse::<u32>().is_ok_and(|h| h < 24)
+        && time[3..].parse::<u32>().is_ok_and(|m| m < 60)
+}
+
+/// The action's label as the UI shows it.
+fn action_label(action: &Action) -> &'static str {
+    match action {
+        Action::Rename { .. } => "Renommer",
+        Action::Move { .. } => "Déplacer vers",
+        Action::Copy { .. } => "Copier vers",
+        Action::ConvertToPdf { .. } => "Convertir en PDF",
+        Action::ChangeExtension { .. } => "Changer l'extension",
+        Action::Notify { .. } => "Notifier",
+        Action::Power { .. } => "Éteindre / redémarrer / veille",
+    }
+}
 
 /// Characters that cannot appear in an extension typed for « Changer l'extension ».
 fn is_bad_extension_char(c: char) -> bool {
@@ -68,13 +97,61 @@ impl Rule {
             errors.push(ERR_NAME_REQUIRED.to_string());
         }
 
-        let Trigger::FileAppeared { folder, .. } = &self.trigger;
-        if !folder.is_absolute() {
-            errors.push(ERR_FOLDER_NOT_ABSOLUTE.to_string());
+        match &self.trigger {
+            Trigger::FileAppeared { .. } => {}
+            Trigger::AtTime { time, date, .. } => {
+                if !is_valid_time(time) {
+                    errors.push(ERR_BAD_TIME.to_string());
+                }
+                if let Some(date) = date {
+                    if NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+                        errors.push(ERR_BAD_DATE.to_string());
+                    }
+                }
+            }
+            Trigger::Idle {
+                minutes,
+                max_cpu_percent,
+                ..
+            } => {
+                if *minutes < 5 {
+                    errors.push(ERR_IDLE_MINUTES.to_string());
+                }
+                if max_cpu_percent.is_some_and(|p| !(1..=100).contains(&p)) {
+                    errors.push(ERR_CPU_PERCENT.to_string());
+                }
+            }
+        }
+        if let Some((folder, _)) = self.trigger.folder() {
+            if !folder.is_absolute() {
+                errors.push(ERR_FOLDER_NOT_ABSOLUTE.to_string());
+            }
         }
 
         if self.actions.is_empty() {
             errors.push(ERR_NO_ACTION.to_string());
+        }
+
+        if self.trigger.is_system() {
+            for action in self.actions.iter().filter(|a| a.needs_file()) {
+                errors.push(format!(
+                    "Cette règle ne porte sur aucun fichier : l'action « {} » n'est pas possible.",
+                    action_label(action)
+                ));
+            }
+        }
+        for (i, action) in self.actions.iter().enumerate() {
+            if let Action::Power { countdown_secs, .. } = action {
+                if !(30..=600).contains(countdown_secs) {
+                    errors.push(ERR_COUNTDOWN.to_string());
+                }
+                if i + 1 != self.actions.len() {
+                    errors.push(format!(
+                        "L'action « {} » doit être la dernière.",
+                        action_label(action)
+                    ));
+                }
+            }
         }
 
         let relative_destination = self.actions.iter().any(|a| match a {

@@ -529,3 +529,46 @@ async fn undo_refuses_a_run_that_is_not_its_jobs_latest() {
         Err("Cette exécution ne peut pas être annulée.".into())
     );
 }
+
+fn at_time_rule(fx: &Fx, dest: &str) -> Rule {
+    let r = Rule {
+        id: None,
+        name: "Planifiée".into(),
+        enabled: true,
+        trigger: Trigger::AtTime {
+            time: "22:00".into(),
+            days: vec![],
+            date: None,
+            folder: Some(fx.p("in")),
+            recursive: false,
+        },
+        match_mode: MatchMode::All,
+        conditions: vec![],
+        actions: vec![mv(&fx.p(dest))],
+    };
+    fx.store.lock().unwrap().save_rule(&r).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_folder_rule_is_never_a_file_event_candidate() {
+    let fx = Fx::new();
+    let scheduled = at_time_rule(&fx, "x");
+    let watching = fx.rule("Y", vec![], vec![mv(&fx.p("y"))]);
+    let d = fx.dispatcher(vec![scheduled, watching.clone()]);
+    let report = d.handle_path(fx.write("in/a.txt")).await.unwrap();
+    assert_eq!(report.rule_id, watching.id);
+    assert!(fx.p("y/a.txt").exists());
+    assert!(!fx.p("x").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_job_accepts_scheduled_folder_rule() {
+    let fx = Fx::new();
+    let scheduled = at_time_rule(&fx, "x");
+    let d = fx.dispatcher(vec![scheduled.clone()]);
+    let file = fx.write("in/a.txt");
+    pin(&fx, &file, &scheduled);
+    let results = d.drain().await;
+    assert!(matches!(&results[0], JobResult::Done(r) if r.rule_id == scheduled.id));
+    assert!(fx.p("x/a.txt").exists());
+}

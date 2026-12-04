@@ -12,6 +12,7 @@ export const ACTION_DEFAULTS: { [K in ActionType]: () => Extract<Action, { type:
   convertToPdf: () => ({ type: "convertToPdf", keepSource: true }),
   changeExtension: () => ({ type: "changeExtension", extension: "cbz" }),
   notify: () => ({ type: "notify", title: "Winflow", body: "{name}.{ext}" }),
+  power: () => ({ type: "power", mode: "shutdown", countdownSecs: 60 }),
 };
 
 export const CONDITION_DEFAULTS: { [K in ConditionType]: () => Extract<Condition, { type: K }> } = {

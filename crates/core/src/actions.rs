@@ -136,6 +136,7 @@ pub const NOTE_UNCHANGED_NAME: &str = "Nom inchangé";
 pub const NOTE_CONVERSION_NOT_RUN: &str = "Conversion non exécutée en simulation";
 pub const NOTE_SOURCE_DELETED: &str = "L'original serait supprimé";
 pub const NOTE_ALREADY_PDF: &str = "Déjà au format PDF";
+pub const NOTE_POWER: &str = "Action système programmée";
 pub const NOTE_UNCHANGED_EXTENSION: &str = "Extension inchangée";
 
 /// Pure planning: never writes, and does not require `current` to exist (a later step of a simulated chain
@@ -224,6 +225,11 @@ pub fn plan_action(
             let note = format!("{} — {}", render(title, &tctx)?, render(body, &tctx)?);
             step(current.to_path_buf(), current.to_path_buf(), Some(note))
         }
+        Action::Power { .. } => step(
+            current.to_path_buf(),
+            current.to_path_buf(),
+            Some(NOTE_POWER.into()),
+        ),
     })
 }
 
@@ -409,6 +415,10 @@ pub fn apply_step(
             }
             Ok(placed(dst, false))
         }
+        Action::Power { .. } => Ok(StepOutcome {
+            output: plan.next,
+            produced: vec![],
+        }),
         Action::Notify { title, body } => {
             let tctx = TemplateContext {
                 stem: parts.stem,

@@ -158,8 +158,8 @@ pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
             remove_partial(intent)?;
             Ok(Reconciled::Redo)
         }
-        // No intent is ever journaled for Notify; if one shows up, replaying is the safe answer.
-        Action::Notify { .. } => Ok(Reconciled::Redo),
+        // No intent is ever journaled for Notify or Power; if one shows up, replaying is the safe answer.
+        Action::Notify { .. } | Action::Power { .. } => Ok(Reconciled::Redo),
     }
 }
 

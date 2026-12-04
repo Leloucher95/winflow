@@ -18,7 +18,8 @@ use winflow_core::actions::{ActionContext, ActionError};
 use winflow_core::conditions::{matches, FileFacts};
 use winflow_core::convert::PdfConverter;
 use winflow_core::engine::{
-    run_chain_durable, trigger_covers, ChainOutcome, ChainState, RunReport, RunStatus, StepRecord,
+    folder_covers, run_chain_durable, trigger_covers, ChainOutcome, ChainState, RunReport,
+    RunStatus, StepRecord,
 };
 use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
@@ -557,7 +558,7 @@ impl Dispatcher {
                 tracing::info!(%file, "ignoré : la règle demandée est désactivée ou supprimée");
                 return self.ignore(job).map(Selection::Over);
             };
-            (trigger_covers(&rule.trigger, path)
+            (folder_covers(&rule.trigger, path)
                 && matches(rule.match_mode, &rule.conditions, &facts))
             .then_some(rule)
         } else {

@@ -12,7 +12,6 @@ use winflow_core::scan::{files_in, RunNowPreview, RunNowResult, ScanError};
 use winflow_core::simulate::Simulation;
 use winflow_core::template::{render, TemplateContext};
 use winflow_core::Rule;
-use winflow_core::Trigger;
 use winflow_ipc::{AgentStatus, IpcError, Request, Response};
 use winflow_store::{Enqueued, JobRow, RunRow, Store, StoreError};
 
@@ -110,8 +109,10 @@ pub fn preview_run_now_impl(
 
 /// The folder scan and the simulations, without the store (the command releases its lock before this).
 fn scan_and_simulate(rule: &Rule, now: DateTime<Local>) -> Result<RunNowPreview, String> {
-    let Trigger::FileAppeared { folder, recursive } = &rule.trigger;
-    let files = files_in(folder, *recursive, RUN_NOW_MAX_FILES).map_err(|e| match e {
+    let Some((folder, recursive)) = rule.trigger.folder() else {
+        return Err("Cette règle ne porte sur aucun dossier.".into());
+    };
+    let files = files_in(folder, recursive, RUN_NOW_MAX_FILES).map_err(|e| match e {
         ScanError::TooMany => format!(
             "Plus de {RUN_NOW_MAX_FILES} fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier."
         ),

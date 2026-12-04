@@ -16,7 +16,9 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 pub fn watched_folders(rules: &[Rule]) -> Vec<(PathBuf, bool)> {
     let mut folders: BTreeMap<PathBuf, bool> = BTreeMap::new();
     for rule in rules.iter().filter(|r| r.enabled) {
-        let Trigger::FileAppeared { folder, recursive } = &rule.trigger;
+        let Trigger::FileAppeared { folder, recursive } = &rule.trigger else {
+            continue;
+        };
         if !folder.is_dir() {
             tracing::warn!(folder = %folder.display(), rule = %rule.name, "dossier surveillé introuvable");
             continue;

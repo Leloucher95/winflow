@@ -91,7 +91,7 @@ export function RulesPage() {
             <div className="flex-1">
               <div className="font-medium">{rule.name}</div>
               <div className="text-sm text-muted-foreground">
-                {rule.trigger.folder} → {rule.actions.map((a) => actionKind(a).summary(a)).join(", ")}
+                {rule.trigger.type === "fileAppeared" ? rule.trigger.folder : "—"} → {rule.actions.map((a) => actionKind(a).summary(a)).join(", ")}
               </div>
             </div>
             {rule.enabled && rule.id !== null && (

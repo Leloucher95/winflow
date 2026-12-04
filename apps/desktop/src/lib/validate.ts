@@ -11,7 +11,7 @@ export function isAbsoluteWindowsPath(path: string): boolean {
 export function validateRule(rule: Rule): string[] {
   const errors: string[] = [];
   if (rule.name.trim() === "") errors.push("Le nom de la règle est obligatoire.");
-  if (!isAbsoluteWindowsPath(rule.trigger.folder)) {
+  if (rule.trigger.type === "fileAppeared" && !isAbsoluteWindowsPath(rule.trigger.folder)) {
     errors.push("Le dossier surveillé doit être un chemin absolu.");
   }
   if (rule.actions.length === 0) errors.push("Ajoutez au moins une action.");

@@ -5,6 +5,7 @@ import { useEffect, useId, useState, type ComponentType } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Action } from "../bindings/Action";
 import type { Condition } from "../bindings/Condition";
+import type { PowerMode } from "../bindings/PowerMode";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -134,6 +135,48 @@ function parseList(text: string): string[] {
 
 const sizeText = (bytes: number) => `${Math.round(bytes / KIB)} Ko`;
 
+const POWER_MODE_LABELS: Record<PowerMode, string> = {
+  shutdown: "Éteindre le PC",
+  restart: "Redémarrer le PC",
+  sleep: "Mettre en veille",
+  hibernate: "Mettre en veille prolongée",
+};
+
+function PowerForm({ value, onChange }: FormProps<Extract<Action, { type: "power" }>>) {
+  const modeId = useId();
+  const secsId = useId();
+  return (
+    <div className="grid grid-cols-2 gap-2">
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={modeId}>Action</Label>
+        <select
+          id={modeId}
+          className="h-9 rounded-md border bg-background px-2 text-sm"
+          value={value.mode}
+          onChange={(e) => onChange({ ...value, mode: e.target.value as PowerMode })}
+        >
+          {(Object.keys(POWER_MODE_LABELS) as PowerMode[]).map((m) => (
+            <option key={m} value={m}>
+              {POWER_MODE_LABELS[m]}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={secsId}>Compte à rebours (secondes)</Label>
+        <Input
+          id={secsId}
+          type="number"
+          min={30}
+          max={600}
+          value={value.countdownSecs}
+          onChange={(e) => onChange({ ...value, countdownSecs: Number(e.target.value) })}
+        />
+      </div>
+    </div>
+  );
+}
+
 export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   rename: {
     stepLabel: "Renommer",
@@ -194,6 +237,13 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
         <TextField label="Message" value={value.body} onChange={(body) => onChange({ ...value, body })} />
       </div>
     ),
+  },
+  power: {
+    stepLabel: "Éteindre / redémarrer / veille",
+    label: "Éteindre / redémarrer / veille",
+    create: ACTION_DEFAULTS.power,
+    summary: (a) => `${POWER_MODE_LABELS[a.mode]} (après ${a.countdownSecs} s)`,
+    Form: PowerForm,
   },
 };
 

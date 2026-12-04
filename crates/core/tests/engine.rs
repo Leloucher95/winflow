@@ -151,3 +151,26 @@ fn stops_at_first_failure() {
     assert_eq!(report.error, report.steps[0].error);
     assert!(file.exists());
 }
+
+#[test]
+fn scheduled_folder_is_covered_by_folder_covers_only() {
+    let d = tempfile::tempdir().unwrap();
+    let t = Trigger::AtTime {
+        time: "22:00".into(),
+        days: vec![],
+        date: None,
+        folder: Some(d.path().to_path_buf()),
+        recursive: false,
+    };
+    let f = d.path().join("a.txt");
+    assert!(folder_covers(&t, &f));
+    assert!(!trigger_covers(&t, &f));
+    assert!(!folder_covers(
+        &Trigger::Idle {
+            minutes: 5,
+            max_network_kib_per_s: None,
+            max_cpu_percent: None
+        },
+        &f
+    ));
+}
