@@ -464,3 +464,15 @@ async fn pinned_still_writing_is_attributed_to_the_pinned_rule() {
     assert_eq!(runs[0].rule_name, "B");
     assert!(file.exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_restored_file_is_not_reprocessed() {
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.rule("R", vec![], vec![mv(&fx.p("out"))])]);
+    let src = fx.write("in/a.zip");
+    d.handle_path(src.clone()).await.unwrap();
+    let id = fx.store.lock().unwrap().list_runs(10).unwrap()[0].id;
+    winflow_agent::undo::undo_run(&fx.store, &d, id).unwrap();
+    assert!(src.exists() && !fx.p("out/a.zip").exists());
+    assert_eq!(d.enqueue_path(&src), None);
+}

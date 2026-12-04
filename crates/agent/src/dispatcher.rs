@@ -22,6 +22,7 @@ use winflow_core::engine::{
 };
 use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
+use winflow_core::undo::UndoData;
 use winflow_core::{Journal, Rule, StepIntent};
 use winflow_store::{Enqueued, Job, JobEnd, Store, StoreError};
 
@@ -163,6 +164,11 @@ impl Dispatcher {
     }
 
     /// The `owner` this instance writes on the jobs it claims.
+    /// Tells the loop guard that Winflow itself writes `path` (an undo restoring a file).
+    pub fn record_write(&self, path: &Path) {
+        lock(&self.recent).record(path);
+    }
+
     pub fn owner(&self) -> &str {
         &self.owner
     }
@@ -745,12 +751,18 @@ impl Dispatcher {
             }
         }
         let finished_at = Local::now();
+        let final_path =
+            (outcome.is_some() || stored.step_index > 0).then_some(stored.current_path);
+        // Nothing ran: nothing to undo.
+        let undo = final_path
+            .is_some()
+            .then(|| UndoData::capture(final_path.as_deref(), &produced));
         Ok(RunReport {
             rule_id: rule.id,
             rule_name: rule.name.clone(),
             source: job.source_path.clone(),
             // Nothing ran (e.g. the file never stopped growing): no final path.
-            final_path: (outcome.is_some() || stored.step_index > 0).then_some(stored.current_path),
+            final_path,
             status: if error.is_some() {
                 RunStatus::Failed
             } else {
@@ -764,7 +776,7 @@ impl Dispatcher {
                 .map(|t| t.with_timezone(&Local))
                 .unwrap_or(finished_at),
             finished_at,
-            undo: None,
+            undo,
         })
     }
 

@@ -127,8 +127,9 @@ impl Store {
             .map(|(mut row, steps, undo)| {
                 row.steps = serde_json::from_str(&steps)?;
                 if let (Some(undo), None) = (undo, &row.undone_at) {
-                    let data: UndoData = serde_json::from_str(&undo)?;
-                    row.can_undo = !undo::plan(&row.steps, &data).is_empty();
+                    // A malformed record only disables the button of its row.
+                    row.can_undo = serde_json::from_str::<UndoData>(&undo)
+                        .is_ok_and(|data| !undo::plan(&row.steps, &data).is_empty());
                 }
                 Ok(row)
             })
@@ -161,7 +162,7 @@ impl Store {
 
     pub fn mark_run_undone(&self, run_id: i64, now: DateTime<Utc>) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE runs SET undone_at = ?1 WHERE id = ?2",
+            "UPDATE runs SET undone_at = ?1 WHERE id = ?2 AND undone_at IS NULL",
             params![ts(now), run_id],
         )?;
         Ok(())

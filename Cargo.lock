@@ -4837,6 +4837,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "wait-timeout",
+ "windows-sys 0.61.2",
  "winflow-core",
  "winreg",
 ]

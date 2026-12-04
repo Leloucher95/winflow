@@ -23,6 +23,10 @@ pub enum Request {
     Ping,
     Status,
     Reload,
+    #[serde(rename_all = "camelCase")]
+    UndoRun {
+        run_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -87,7 +91,20 @@ pub async fn request(req: &Request) -> Result<Response, IpcError> {
 
 /// Sends `req` to the server listening on `name`; gives up after 2 s.
 pub async fn request_on(name: &str, req: &Request) -> Result<Response, IpcError> {
-    match tokio::time::timeout(CLIENT_TIMEOUT, exchange(name, req)).await {
+    request_on_with_timeout(name, req, CLIENT_TIMEOUT).await
+}
+
+/// Like [`request`], with a caller-chosen timeout (an undo moves files: it can take longer than 2 s).
+pub async fn request_with_timeout(req: &Request, timeout: Duration) -> Result<Response, IpcError> {
+    request_on_with_timeout(SOCKET_NAME, req, timeout).await
+}
+
+async fn request_on_with_timeout(
+    name: &str,
+    req: &Request,
+    timeout: Duration,
+) -> Result<Response, IpcError> {
+    match tokio::time::timeout(timeout, exchange(name, req)).await {
         Ok(result) => result,
         Err(_) => Err(IpcError::Timeout),
     }

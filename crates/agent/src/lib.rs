@@ -8,6 +8,7 @@ pub mod queue;
 pub mod stability;
 #[cfg(windows)]
 pub mod tray;
+pub mod undo;
 pub mod watcher;
 
 pub use filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};

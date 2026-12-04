@@ -262,6 +262,39 @@ fn mark_run_undone_hides_the_button() {
 }
 
 #[test]
+fn mark_run_undone_keeps_the_first_timestamp() {
+    let s = Store::open_in_memory().unwrap();
+    let mut r = report(None, 0, RunStatus::Success);
+    r.undo = Some(undo_data());
+    let id = s.insert_run(&r).unwrap();
+    let t1 = chrono::Utc.with_ymd_and_hms(2026, 3, 5, 11, 0, 0).unwrap();
+    s.mark_run_undone(id, t1).unwrap();
+    let first = s.run_undo(id).unwrap().unwrap().2;
+    s.mark_run_undone(id, t1 + chrono::Duration::hours(1))
+        .unwrap();
+    assert_eq!(s.run_undo(id).unwrap().unwrap().2, first);
+}
+
+#[test]
+fn malformed_undo_json_only_disables_its_row() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("w.db");
+    let s = Store::open(&path).unwrap();
+    let mut r = report(None, 0, RunStatus::Success);
+    r.undo = Some(undo_data());
+    let good = s.insert_run(&r).unwrap();
+    let bad = s.insert_run(&r).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE runs SET undo = '{oops' WHERE id = ?1", [bad])
+        .unwrap();
+    let rows = s.list_runs(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().find(|r| r.id == good).unwrap().can_undo);
+    assert!(!rows.iter().find(|r| r.id == bad).unwrap().can_undo);
+}
+
+#[test]
 fn active_job_detected() {
     let s = Store::open_in_memory().unwrap();
     let t = chrono::Utc.with_ymd_and_hms(2026, 3, 5, 10, 0, 0).unwrap();

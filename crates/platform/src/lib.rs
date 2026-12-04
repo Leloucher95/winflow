@@ -4,7 +4,9 @@
 pub mod autostart;
 pub mod convert;
 pub mod toast;
+pub mod trash;
 
 pub use autostart::{is_autostart_enabled, set_autostart};
 pub use convert::detect_converter;
 pub use toast::ToastNotifier;
+pub use trash::move_to_recycle_bin;
