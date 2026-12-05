@@ -48,6 +48,11 @@ impl ScriptRunner for FakeScript {
         if script == "PANIC" {
             panic!("boom");
         }
+        // Like `Add-Content "$env:WINFLOW_FILE.log" 'vu'`: a new file next to the one being handled.
+        if script == "WRITE" {
+            let file = file.unwrap();
+            std::fs::write(format!("{}.log", file.display()), "vu").unwrap();
+        }
         if script.contains("FAIL") || file.is_some_and(|f| f.to_string_lossy().contains("FAIL")) {
             return Err("Le script a échoué (code 2) : boom".into());
         }
@@ -1058,4 +1063,20 @@ fn keep_awake_only_while_an_idle_tracker_is_armed() {
     assert!(!needs_keep_awake(&trackers, std::slice::from_ref(&idle)));
     trackers.get_mut(&1).unwrap().observe(&quiet(316, 0));
     assert!(needs_keep_awake(&trackers, std::slice::from_ref(&idle)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_written_by_the_rules_script_does_not_retrigger_it() {
+    let fx = fx(u64::MAX);
+    fx.add(file_rule(&fx), vec![script("WRITE")]);
+    let file = fx.file("a.txt");
+    let first = fx.ctx.dispatcher.enqueue_path(&file).unwrap();
+    assert!(matches!(fx.run_one(first).await, JobResult::Done(_)));
+    let log = fx.dir.path().join("a.txt.log");
+    assert!(log.exists());
+    // The watcher reports the script's output: it must not start the rule again (a.txt.log.log, …).
+    let second = fx.ctx.dispatcher.enqueue_path(&log).unwrap();
+    let second = fx.run_one(second).await;
+    assert!(matches!(second, JobResult::Ignored), "{second:?}");
+    assert_eq!(fx.scripts.ran.lock().unwrap().len(), 1);
 }

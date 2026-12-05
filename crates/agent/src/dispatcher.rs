@@ -3,7 +3,7 @@
 //! chain → outcome (done, retry, failed or dead). The scheduler loop claims due jobs (spec §6.6.4) and gives the
 //! waiting ones back on shutdown.
 
-use crate::filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};
+use crate::filter::{is_ignored, RecentWrites, ScriptWindows, RECENT_WRITES_TTL};
 use crate::power::PowerRunner;
 use crate::queue::{instance_id, retry_delay, QueueOpts};
 use crate::stability::{wait_until_stable, StabilityError, StabilityOpts};
@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -68,6 +69,8 @@ pub struct Dispatcher {
     owner: String,
     rules: Mutex<Vec<Rule>>,
     recent: Mutex<RecentWrites>,
+    /// Folders where a file rule's script runs: what it writes there is not a new file to handle.
+    script_windows: Arc<Mutex<ScriptWindows>>,
     runs: Semaphore,
     wake: Notify,
     /// Claimed jobs that have not started their chain yet: waiting for stability or a run slot (spec §6.6.4).
@@ -159,6 +162,7 @@ impl Dispatcher {
             owner: instance_id(),
             rules: Mutex::new(vec![]),
             recent: Mutex::new(RecentWrites::new(RECENT_WRITES_TTL)),
+            script_windows: Arc::default(),
             wake: Notify::new(),
             waiting: Mutex::new(Waiting::default()),
             stopping: CancellationToken::new(),
@@ -198,7 +202,11 @@ impl Dispatcher {
 
     /// Sets the runner of `RunScript` steps (once).
     pub fn set_script_runner(&self, runner: Arc<dyn ScriptRunner>) {
-        let _ = self.script.set(runner);
+        let guarded = GuardedScripts {
+            inner: runner,
+            windows: self.script_windows.clone(),
+        };
+        let _ = self.script.set(Arc::new(guarded));
     }
 
     /// Keeps the enabled rules only, ordered by increasing id ("the first rule wins").
@@ -595,6 +603,13 @@ impl Dispatcher {
 
     /// A fresh job holding a run slot: the first matching rule with the rules of the moment (spec §6.1-7),
     /// frozen in the job.
+    fn written_by_script(&self, path: &Path) -> bool {
+        let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            return false;
+        };
+        lock(&self.script_windows).covers(path, modified, SystemTime::now())
+    }
+
     fn select(&self, job: &Job) -> Result<Selection, Lost> {
         let path = job.current_path.as_path();
         let file = path.display();
@@ -605,6 +620,14 @@ impl Dispatcher {
                 return self.ignore(job).map(Selection::Over);
             }
         };
+        // A new file event only (not « Exécuter maintenant », not a resumed chain).
+        if job.pinned_rule_id.is_none()
+            && job.rule_snapshot.is_none()
+            && self.written_by_script(path)
+        {
+            tracing::info!(%file, "ignoré : écrit par le script d'une règle pendant son exécution");
+            return self.ignore(job).map(Selection::Over);
+        }
         let selected = if let Some(pinned) = job.pinned_rule_id {
             // « Exécuter maintenant » : only the requested rule is a candidate, conditions rechecked.
             let Some(rule) = self.rules().into_iter().find(|r| r.id == Some(pinned)) else {
@@ -981,5 +1004,36 @@ impl Journal for StoreJournal<'_> {
         let written =
             lock(&d.store).record_step(self.id, &d.owner, record, produced, next, Utc::now());
         self.written(written)
+    }
+}
+
+/// Opens a [`ScriptWindows`] entry on the handled file's folder for the duration of each script run.
+struct GuardedScripts {
+    inner: Arc<dyn ScriptRunner>,
+    windows: Arc<Mutex<ScriptWindows>>,
+}
+
+impl ScriptRunner for GuardedScripts {
+    fn run(
+        &self,
+        script: &str,
+        file: Option<&Path>,
+        rule_name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        // Ended on drop, so a panicking runner does not leave the folder guarded for good.
+        struct Window<'a>(&'a Mutex<ScriptWindows>, u64);
+        impl Drop for Window<'_> {
+            fn drop(&mut self) {
+                lock(self.0).end(self.1, SystemTime::now());
+            }
+        }
+        let _window = file.and_then(Path::parent).map(|dir| {
+            Window(
+                &self.windows,
+                lock(&self.windows).begin(dir, SystemTime::now()),
+            )
+        });
+        self.inner.run(script, file, rule_name, timeout)
     }
 }

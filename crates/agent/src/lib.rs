@@ -13,6 +13,6 @@ pub mod tray;
 pub mod undo;
 pub mod watcher;
 
-pub use filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};
+pub use filter::{is_ignored, RecentWrites, ScriptWindows, RECENT_WRITES_TTL};
 pub use queue::{instance_id, retry_delay, QueueOpts};
 pub use stability::{wait_until_stable, StabilityError, StabilityOpts};
