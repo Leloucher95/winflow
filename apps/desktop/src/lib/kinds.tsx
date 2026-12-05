@@ -5,10 +5,13 @@ import { useEffect, useId, useState, type ComponentType } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Action } from "../bindings/Action";
 import type { Condition } from "../bindings/Condition";
+import type { PowerMode } from "../bindings/PowerMode";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
 import { TemplatePreview } from "@/features/rules/TemplatePreview";
 import { ACTION_DEFAULTS, CONDITION_DEFAULTS, type ActionType, type ConditionType } from "./defaults";
 
@@ -134,6 +137,84 @@ function parseList(text: string): string[] {
 
 const sizeText = (bytes: number) => `${Math.round(bytes / KIB)} Ko`;
 
+export const POWER_MODE_LABELS: Record<PowerMode, string> = {
+  shutdown: "Éteindre le PC",
+  restart: "Redémarrer le PC",
+  sleep: "Mettre en veille",
+  hibernate: "Mettre en veille prolongée",
+};
+
+function PowerForm({ value, onChange }: FormProps<Extract<Action, { type: "power" }>>) {
+  const modeId = useId();
+  const secsId = useId();
+  return (
+    <div className="grid grid-cols-2 gap-2">
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={modeId}>Action</Label>
+        <NativeSelect
+          id={modeId}
+          value={value.mode}
+          onChange={(e) => onChange({ ...value, mode: e.target.value as PowerMode })}
+        >
+          {(Object.keys(POWER_MODE_LABELS) as PowerMode[]).map((m) => (
+            <option key={m} value={m}>
+              {POWER_MODE_LABELS[m]}
+            </option>
+          ))}
+        </NativeSelect>
+      </div>
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={secsId}>Compte à rebours (secondes)</Label>
+        <Input
+          id={secsId}
+          type="number"
+          min={30}
+          max={600}
+          value={value.countdownSecs}
+          onChange={(e) => onChange({ ...value, countdownSecs: Number(e.target.value) })}
+        />
+      </div>
+    </div>
+  );
+}
+
+export const SCRIPT_WARNING =
+  "Un script s'exécute avec vos droits et peut tout faire sur ce PC. N'ajoutez que des scripts que vous comprenez. Une règle qui contient un script ne pourra pas être partagée.";
+
+function ScriptForm({ value, onChange }: FormProps<Extract<Action, { type: "runScript" }>>) {
+  const scriptId = useId();
+  const secsId = useId();
+  return (
+    <div className="flex flex-col gap-2">
+      <p role="note" className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-sm">
+        {SCRIPT_WARNING}
+      </p>
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={scriptId}>Script PowerShell</Label>
+        <Textarea
+          id={scriptId}
+          className="font-mono"
+          rows={8}
+          spellCheck={false}
+          value={value.script}
+          onChange={(e) => onChange({ ...value, script: e.target.value })}
+        />
+      </div>
+      <div className="flex flex-col gap-1">
+        <Label htmlFor={secsId}>Délai maximal (s)</Label>
+        <Input
+          id={secsId}
+          type="number"
+          min={1}
+          max={3600}
+          value={value.timeoutSecs}
+          onChange={(e) => onChange({ ...value, timeoutSecs: Number(e.target.value) })}
+        />
+      </div>
+    </div>
+  );
+}
+
 export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   rename: {
     stepLabel: "Renommer",
@@ -194,6 +275,20 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
         <TextField label="Message" value={value.body} onChange={(body) => onChange({ ...value, body })} />
       </div>
     ),
+  },
+  power: {
+    stepLabel: "Éteindre / redémarrer / veille",
+    label: "Éteindre / redémarrer / veille",
+    create: ACTION_DEFAULTS.power,
+    summary: (a) => `${POWER_MODE_LABELS[a.mode]} (après ${a.countdownSecs} s)`,
+    Form: PowerForm,
+  },
+  runScript: {
+    stepLabel: "Exécuter un script",
+    label: "Exécuter un script",
+    create: ACTION_DEFAULTS.runScript,
+    summary: (a) => `Exécuter un script (${a.script.split(/\r?\n/).length} ligne(s))`,
+    Form: ScriptForm,
   },
 };
 

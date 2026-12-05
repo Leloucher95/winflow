@@ -98,7 +98,12 @@ pub struct Rule {
     pub actions: Vec<Action>,     // au moins une
 }
 
-pub enum Trigger   { FileAppeared { folder: PathBuf, recursive: bool } }
+pub enum Trigger {
+    FileAppeared { folder: PathBuf, recursive: bool },
+    AtTime { time: String /* HH:MM */, days: Vec<Day> /* vide = chaque jour */, date: Option<String> /* AAAA-MM-JJ : une seule fois */,
+             folder: Option<PathBuf>, recursive: bool },     // sans dossier : règle « système »
+    Idle   { minutes: u32 /* >= 5 */, max_network_kib_per_s: Option<u32>, max_cpu_percent: Option<u8> },
+}
 pub enum MatchMode { All, Any }
 pub enum Condition {
     Extension    { any_of: Vec<String> },          // minuscules, sans point : ["docx","doc"]
@@ -114,6 +119,8 @@ pub enum Action {
     ConvertToPdf { keep_source: bool },
     ChangeExtension { extension: String },          // minuscules, sans point : "cbz"
     Notify       { title: String, body: String },  // gabarits autorisés
+    Power        { mode: PowerMode, countdown_secs: u32 }, // Shutdown | Restart | Sleep | Hibernate ; dernière action, 30 à 600 s
+    RunScript    { script: String, timeout_secs: u32 },    // source PowerShell, délai de 1 à 3600 s (300 par défaut)
 }
 ```
 
@@ -138,6 +145,13 @@ Messages en français, renvoyés tels quels à l'UI :
 | extension cible sans `< > : " / \ \| ? *`, espace, point ni caractère de contrôle | `Extension invalide : {valeur}` |
 | extension cible normalisée (espaces et points en tête retirés, minuscules) | (normalisation silencieuse) |
 | extensions sans point, normalisées | (normalisation silencieuse, pas d'erreur) |
+| `AtTime.time` au format `HH:MM` | `Heure invalide : utilisez HH:MM.` |
+| `AtTime.date` valide si présente | `Date invalide : utilisez AAAA-MM-JJ.` |
+| `Idle.minutes` au moins 5 | `La durée d'inactivité doit être d'au moins 5 minutes.` |
+| `Idle.max_cpu_percent` entre 1 et 100 | `Le seuil processeur doit être entre 1 et 100 %.` |
+| `Power.countdown_secs` entre 30 et 600 | `Le compte à rebours doit être entre 30 et 600 secondes.` |
+| règle système (`Idle`, ou `AtTime` sans dossier) : seules les actions sans fichier | `Cette règle ne porte sur aucun fichier : l'action « {libellé} » n'est pas possible.` |
+| `Power` en dernière position | `L'action « {libellé} » doit être la dernière.` |
 
 ### 5.3 Schéma SQLite
 
@@ -206,11 +220,11 @@ Emplacement : `%APPDATA%\Winflow\` (`dirs::data_dir()/Winflow`), surchargeable p
 
 1. **Watcher** (`notify` + `notify-debouncer-full`, fenêtre 500 ms) : émet un chemin pour toute création ou renommage-vers d'un **fichier** dans un dossier surveillé.
 2. **Filtre** : ignore les fichiers temporaires et système (`~$*`, `.~lock.*#`, `*.tmp`, `*.crdownload`, `*.part`, `*.partial`, `desktop.ini`, `Thumbs.db`).
-3. **Anti-boucle** : ignore tout chemin que le moteur lui-même a produit dans les **10 dernières secondes** (`RecentWrites`, en mémoire). Chaque chemin est enregistré **avant** d'être créé, et vérifié à nouveau après l'attente de stabilité puis une fois la place d'exécution obtenue, juste avant la sélection : un renommage suivi d'une action lente ne redéclenche pas la règle. Un chemin qu'aucune règle active ne couvre est ignoré ici aussi.
+3. **Anti-boucle** : ignore tout chemin que le moteur lui-même a produit dans les **10 dernières secondes** (`RecentWrites`, en mémoire). Chaque chemin est enregistré **avant** d'être créé, et vérifié à nouveau après l'attente de stabilité puis une fois la place d'exécution obtenue, juste avant la sélection : un renommage suivi d'une action lente ne redéclenche pas la règle. Un chemin qu'aucune règle active ne couvre est ignoré ici aussi. Un script ne dit pas ce qu'il écrit : un fichier modifié dans le dossier du fichier traité **pendant** l'exécution d'un script (à 1 s près, et jusqu'à 60 s après la fin pour les événements tardifs) est ignoré à la sélection (`ScriptWindows`), sauf pour « Exécuter maintenant ». Un fichier copié ou déplacé là pendant ce temps garde sa date de modification plus ancienne et est traité ; un fichier fraîchement écrit par un autre programme dans ce dossier pendant le script ne l'est pas.
 4. **Mise en file** : le chemin devient un **job** enregistré en base (§6.6.3) avant toute autre chose. Dès cet instant, un arrêt brutal de l'agent ou de Windows ne le perd plus. Un événement pour un fichier qui a déjà un job actif, ou dont l'empreinte a déjà été traitée, est absorbé.
 5. **Prise en charge** : un worker réclame le job (`queued` → `running`, §6.6.4).
 6. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms**, qu'aucun autre programme ne tienne le fichier **en écriture** (Windows : ouverture qui ne partage que la lecture ; un lecteur, comme une visionneuse PDF, ne bloque pas) et qu'aucun fichier `<nom>.part` voisin n'existe (téléchargement Firefox). Le délai de **60 s** ne court que **sans progression** : un fichier qui grossit (copie lente de plusieurs Go) est attendu jusqu'à un plafond de **30 min**. Si le fichier disparaît pendant l'attente : job `ignored`, sans historique. Si le délai ou le plafond expire : **nouvel essai programmé** (erreur passagère, §6.6.6). L'attente de stabilité n'occupe pas de place d'exécution.
-7. **Sélection** : au moment de l'exécution, avec les règles **du moment**, parcourt les règles actives **par id croissant**. La **première** règle dont le déclencheur couvre le chemin et dont les conditions sont vraies est exécutée. Les suivantes sont ignorées (« la première règle gagne »). Aucune règle ne correspond : job `ignored`, rien dans l'historique. La règle choisie est **figée** dans le job (`rule_snapshot`) : une reprise termine la chaîne commencée, même si la règle a été modifiée entre-temps. Un job **épinglé** à une règle (« Exécuter maintenant », §6.6.3) ne considère que cette règle : si elle n'est plus active, le job est `ignored` ; ses conditions et son déclencheur sont revérifiés comme pour toute sélection.
+7. **Sélection** : au moment de l'exécution, avec les règles **du moment**, parcourt les règles actives **par id croissant**. Seules les règles `FileAppeared` sont candidates (les règles `AtTime` et `Idle` sont déclenchées par le planificateur, §8 ; un job épinglé accepte aussi le dossier d'une règle `AtTime`). La **première** règle dont le déclencheur couvre le chemin et dont les conditions sont vraies est exécutée. Les suivantes sont ignorées (« la première règle gagne »). Aucune règle ne correspond : job `ignored`, rien dans l'historique. La règle choisie est **figée** dans le job (`rule_snapshot`) : une reprise termine la chaîne commencée, même si la règle a été modifiée entre-temps. Un job **épinglé** à une règle (« Exécuter maintenant », §6.6.3) ne considère que cette règle : si elle n'est plus active, le job est `ignored` ; ses conditions et son déclencheur sont revérifiés comme pour toute sélection.
 8. **Exécution durable** : actions en séquence, dans `spawn_blocking`, chacune encadrée par le journal d'étapes (§6.6.5). Arrêt à la première erreur. Les fichiers produits sont ajoutés à `RecentWrites` et au job.
 9. **Issue** : succès → job `done` ; erreur passagère → nouvel essai avec délai croissant, puis `dead` après **5** tentatives ; autre erreur → `failed` (§6.6.6). À l'issue finale (`done`, `failed`, `dead`), un `run` est enregistré dans la même transaction que le changement d'état du job. Un essai intermédiaire n'est pas un `run`.
 10. **Échec** : à l'issue finale seulement, notification Windows `Winflow — échec` / `{rule_name} : {erreur}` (suffixe « (abandonné après 5 tentatives) » pour `dead`).
@@ -227,6 +241,7 @@ Concurrence : au plus **4** exécutions simultanées (sémaphore Tokio) et au pl
 | `ConvertToPdf` | Convertit vers un dossier temporaire puis place `{stem}.pdf` à côté de la source. Supprime la source si `keep_source == false`. | Le PDF |
 | `ChangeExtension` | Dans le même dossier, même nom : `nom.zip` → `nom.cbz` (`unique_destination` en cas de collision). Déplacement comme `Rename`, rien n'est copié ni recompressé. Extension déjà identique (casse ignorée) : aucune opération, note « Extension inchangée ». Fichier sans extension : l'extension est ajoutée. Reprise après plantage : comme `Rename`. | Le nouveau chemin |
 | `Notify` | Toast Windows avec `title`/`body` rendus comme gabarits. | Inchangé |
+| `RunScript` | Exécute le script avec vos droits dans un `powershell.exe` caché (`-NoProfile -NonInteractive -ExecutionPolicy Bypass -File`, fichier temporaire UTF-8 avec BOM dans `{data_dir}\tmp`, supprimé ensuite). Variables `WINFLOW_FILE` (règles sur fichier seulement) et `WINFLOW_RULE`. Jamais exécuté en simulation, jamais rejoué après un arrêt de l'agent ; un run qui contient un script réussi n'est pas annulable. Dans une règle système (`AtTime` sans dossier, `Idle`), les scripts s'exécutent dans l'ordre sur leur propre fil, avant l'action `Power` ; le premier échec arrête la suite et empêche l'extinction. Limite connue : si l'agent s'arrête pendant le script d'une règle système, le script n'est pas rejoué et aucune ligne d'historique n'est écrite pour lui. | Inchangé |
 
 **Invariant absolu : Winflow n'écrase jamais un fichier existant.** Toute collision est résolue par `unique_destination` : `nom.ext`, puis `nom (1).ext`, `nom (2).ext`… Le fichier est ensuite posé par une opération qui échoue si le nom a été pris entre-temps (lien physique puis suppression, ou copie en création exclusive), et Winflow passe alors au numéro suivant. Le nom du PDF est choisi après la conversion.
 
@@ -416,6 +431,9 @@ Extensions acceptées : `doc docx odt rtf`. Un fichier déjà en `.pdf` est lais
 - Arrêt propre sur Ctrl-C / fin de session (§6.6.4).
 - **File de tâches durable** (§6.6) : reprise des jobs interrompus et rattrapage des fichiers arrivés pendant l'arrêt, au démarrage ; battement `last_alive_at` toutes les 30 s.
 - **Icône dans la zone de notification** (portée par l'agent, puisqu'il tourne même interface fermée) : info-bulle « Winflow — agent actif », menu « Ouvrir Winflow » (lance `winflow-desktop.exe` situé à côté de l'agent ; double-clic idem) et « Quitter l'agent ». Pas de « pause » en v1. Le rattrapage (§6.6.7) la rendrait possible plus tard : les fichiers arrivés pendant la pause seraient traités à la reprise.
+- **Planificateur** (tick de 30 s) : déclenche les règles `AtTime` ; un horaire manqué depuis plus de 10 min est ignoré pour une règle système et exécuté une fois pour une règle avec dossier ; une règle à `date` se désactive après son exécution. L'état est gardé dans `agent_state` (clé `schedule:{id}`).
+- **Moniteur d'inactivité** (tick de 15 s) : déclenche les règles `Idle` quand la machine est inactive depuis `minutes` et sous les seuils réseau et processeur. Tant qu'une règle `Idle` est active, l'agent empêche la mise en veille automatique.
+- **Action système** (`Power`) : compte à rebours annulable (30 à 600 s, 60 par défaut) ; toast `Winflow — {libellé} dans {n} s`, élément de menu de l'icône « Annuler l'action programmée », bannière de l'interface. Jamais de `shutdown /f` ni de tâche planifiée Windows. Un mouvement de souris ou de clavier pendant le compte à rebours d'une règle `Idle` l'annule.
 - Journal : chaque fichier vu par l'agent laisse une ligne expliquant ce qui en a été fait (ignoré et pourquoi, ou exécution et son statut).
 
 ## 9. IPC
@@ -426,12 +444,15 @@ Extensions acceptées : `doc docx odt rtf`. Un fichier déjà en `.pdf` est lais
 
 ```rust
 #[serde(tag = "type", rename_all = "camelCase")]
-pub enum Request  { Ping, Status, Reload, UndoRun { run_id: i64 } }
+pub enum Request  { Ping, Status, Reload, UndoRun { run_id: i64 }, CancelPower }
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Response { Pong, Status(AgentStatus), Ok, Error { message: String } }
 pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: String,
-                         pub active_rules: usize, pub watched_folders: Vec<PathBuf> }
+                         pub active_rules: usize, pub watched_folders: Vec<PathBuf>,
+                         pub pending_power: Option<PendingPower> /* mode, at (RFC 3339), rule_name */ }
 ```
+
+`CancelPower` annule l'action système en attente ; sans action en attente, l'agent répond `Error { message: "Aucune action système en attente." }`, affiché tel quel par l'UI.
 
 ## 10. Application desktop
 
@@ -461,6 +482,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 | Navigateurs : `.crdownload`, `.part`, puis renommage final | Filtre + déclenchement sur renommage-vers |
 | Événement reçu avant la fin de l'écriture | Stabilité (§6.1-4) |
 | Règle qui renomme dans le dossier qu'elle surveille | `RecentWrites` (§6.1-3) |
+| Script qui écrit dans le dossier surveillé (`$env:WINFLOW_FILE.log`) | `ScriptWindows` (§6.1-3) |
 | Déplacement vers un autre lecteur (`ERROR_NOT_SAME_DEVICE`) | Repli copie + suppression |
 | Caractères interdits et noms réservés | `sanitize_file_stem` (§6.4) |
 | Lecteurs réseau : `ReadDirectoryChangesW` peu fiable | Documenté comme limite v1 |
@@ -470,8 +492,8 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 
 ## 13. Roadmap après v1
 
-1. Déclencheur planifié (cron) (voir aussi le point 8).
-2. Action « Exécuter un script » (PowerShell) avec avertissement explicite.
+1. ✅ Fait : **Déclencheurs planifiés et d'inactivité, action « Éteindre / redémarrer / veille »** (`AtTime`, `Idle`, `Power` ; §5, §8). Bannière « {libellé} à HH:MM:SS » avec `Annuler`.
+2. ✅ Fait : **Action « Exécuter un script »** (PowerShell) avec avertissement explicite (`RunScript`, §6.2).
 3. Classement intelligent : OCR + extraction (fournisseur, date, montant) pour nommer les factures.
 4. Éditeur graphique React Flow avec branchements (préparé dès la v1, voir §14).
 5. Connecteurs HTTP / webhooks.
@@ -567,5 +589,5 @@ Galerie des extensions validées, dépôt de paquets, file de modération, gesti
 ### 15.8 Prérequis et questions ouvertes
 
 - Prérequis déjà prévus : `definition` versionné (§14.3.1), registre `kinds` pour les résumés (§14.3.3), simulation (§6.5). Les paramètres de dossiers sont à concevoir avec le modèle de graphe.
-- L'action « Exécuter un script » (§13.2) ne doit **pas** être livrée avant ce modèle de confiance ; si elle l'est, elle sera exclue du partage libre.
+- L'action « Exécuter un script » (§13.2) est livrée avant ce modèle de confiance : une règle qui en contient une sera **exclue du partage** (spec : une règle avec script ne pourra pas être partagée).
 - À trancher plus tard : hébergement et coût du site ; responsabilité sur les contenus partagés librement (hébergés ou simplement échangés par fichier) ; licence des workflows partagés ; volume de relecture que l'administrateur peut absorber seul ; protection des données des comptes déposants.

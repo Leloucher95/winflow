@@ -3,13 +3,16 @@
 
 use crate::catchup::{catch_up, CatchUp};
 use crate::dispatcher::Dispatcher;
+use crate::power::{probe_from, Executor, InputProbe, PowerRunner};
 use crate::queue::QueueOpts;
+use crate::scheduler::{self, SchedulerCtx};
 use crate::stability::StabilityOpts;
 use crate::undo::undo_run;
 use crate::watcher::{start_watching, watched_folders, WatchHandle};
 use anyhow::Context;
 use chrono::{DateTime, TimeDelta, Utc};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -17,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use winflow_core::convert::PdfConverter;
 use winflow_core::notifier::Notifier;
 use winflow_ipc::{listen_on, request_on, serve, AgentStatus, Request, Response};
+use winflow_platform::PowerShellRunner;
 use winflow_store::Store;
 
 /// Finished jobs are purged at startup, then this often (spec §6.6.3).
@@ -33,6 +37,8 @@ pub struct AgentConfig {
 struct Agent {
     store: Arc<Mutex<Store>>,
     dispatcher: Arc<Dispatcher>,
+    power: Arc<PowerRunner>,
+    schedule: Arc<SchedulerCtx>,
     events: UnboundedSender<PathBuf>,
     watching: Mutex<(Vec<PathBuf>, Option<WatchHandle>)>,
     started_at: String,
@@ -49,7 +55,10 @@ impl Agent {
         let mut watching = lock(&self.watching);
         let rules = lock(&self.store).list_rules()?;
         let folders = watched_folders(&rules);
+        scheduler::forget_disabled(&lock(&self.store), &rules);
+        // A pending action whose rule is gone ends at its next countdown second (its liveness check).
         self.dispatcher.set_rules(rules);
+        self.schedule.reloaded.store(true, Ordering::SeqCst);
         // Drop the old watcher before creating the new one.
         watching.1 = None;
         let handle = start_watching(&folders, self.events.clone())?;
@@ -69,6 +78,7 @@ impl Agent {
             started_at: self.started_at.clone(),
             active_rules: self.dispatcher.rules().len(),
             watched_folders: lock(&self.watching).0.clone(),
+            pending_power: self.power.pending(),
         }
     }
 
@@ -76,6 +86,15 @@ impl Agent {
         match request {
             Request::Ping => Response::Pong,
             Request::Status => Response::Status(self.status()),
+            Request::CancelPower => {
+                if self.power.cancel() {
+                    Response::Ok
+                } else {
+                    Response::Error {
+                        message: "Aucune action système en attente.".into(),
+                    }
+                }
+            }
             Request::Reload => match self.reload() {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error {
@@ -99,11 +118,26 @@ impl Agent {
     }
 }
 
-/// Runs until `shutdown` is cancelled. Returns immediately (Ok) if another agent already answers on the socket.
+/// [`run_with_power`] with the real power call and input probe.
 pub async fn run(
     config: AgentConfig,
     converter: Option<Arc<dyn PdfConverter>>,
     notifier: Arc<dyn Notifier>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    let executor: Executor = Arc::new(winflow_platform::power);
+    let probe = probe_from(winflow_platform::input_idle_secs);
+    run_with_power(config, converter, notifier, executor, probe, shutdown).await
+}
+
+/// Runs until `shutdown` is cancelled. Returns immediately (Ok) if another agent already answers on the socket.
+/// `executor` and `input_probe` are what the system actions use: tests give fakes.
+pub async fn run_with_power(
+    config: AgentConfig,
+    converter: Option<Arc<dyn PdfConverter>>,
+    notifier: Arc<dyn Notifier>,
+    executor: Executor,
+    input_probe: InputProbe,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     if let Ok(Response::Pong) = request_on(&config.socket_name, &Request::Ping).await {
@@ -133,14 +167,40 @@ pub async fn run(
     let dispatcher = Dispatcher::new(
         store.clone(),
         converter,
-        notifier,
+        notifier.clone(),
         config.stability.clone(),
         queue.clone(),
     );
+    // `stop` (the shutdown request) also cancels the pending system action and refuses new ones.
+    let stop = shutdown.child_token();
+    let power = Arc::new(PowerRunner::new(
+        executor,
+        notifier.clone(),
+        store.clone(),
+        input_probe,
+        stop.clone(),
+    ));
+    dispatcher.set_power_runner(power.clone());
+    let tmp_dir = config.data_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_dir)
+        .with_context(|| format!("création de {}", tmp_dir.display()))?;
+    // Scripts left by a crash, before any job is requeued.
+    let script_runner = Arc::new(PowerShellRunner::new(tmp_dir));
+    script_runner.purge_stale();
+    dispatcher.set_script_runner(script_runner.clone());
+    let schedule = Arc::new(SchedulerCtx::new(
+        store.clone(),
+        dispatcher.clone(),
+        power.clone(),
+        notifier.clone(),
+        script_runner,
+    ));
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let agent = Arc::new(Agent {
         store: store.clone(),
         dispatcher: dispatcher.clone(),
+        power,
+        schedule: schedule.clone(),
         events,
         watching: Mutex::new((vec![], None)),
         started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -150,7 +210,6 @@ pub async fn run(
     // `Ping` goes unanswered) quits at once instead of requeuing this one's jobs. `Reload` works at any time;
     // the rules are loaded below anyway. `stop` (the shutdown request) ends the catch-up, the watcher, the
     // claims and the heartbeat; `stop_serving` ends the IPC server, only once the running chains are over.
-    let stop = shutdown.child_token();
     let stop_serving = CancellationToken::new();
     let server = listen_on(&config.socket_name)?;
     let handler_agent = agent.clone();
@@ -210,6 +269,7 @@ pub async fn run(
     };
 
     let scheduler = dispatcher.spawn_scheduler(stop.clone());
+    let timers = scheduler::spawn(schedule, stop.clone());
     let heartbeat = caught_up.then(|| spawn_heartbeat(store.clone(), queue, stop.clone()));
     tracing::info!("agent démarré");
     // Until the shutdown request, or until the IPC server fails.
@@ -228,6 +288,9 @@ pub async fn run(
     lock(&agent.watching).1 = None;
     if let Err(e) = scheduler.await {
         tracing::error!("file d'attente : {e}");
+    }
+    if let Err(e) = timers.await {
+        tracing::error!("planificateur : {e}");
     }
     if let Some(heartbeat) = heartbeat {
         if let Err(e) = heartbeat.await {

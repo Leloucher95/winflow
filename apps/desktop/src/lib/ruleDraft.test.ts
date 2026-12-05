@@ -53,7 +53,7 @@ test("le reducer ne mute pas la règle d'entrée", () => {
 });
 
 test("chaque variante a une entrée de registre", () => {
-  expect(Object.keys(ACTION_KINDS).sort()).toEqual(["changeExtension", "convertToPdf", "copy", "move", "notify", "rename"]);
+  expect(Object.keys(ACTION_KINDS).sort()).toEqual(["changeExtension", "convertToPdf", "copy", "move", "notify", "power", "rename", "runScript"]);
   expect(Object.keys(CONDITION_KINDS).sort()).toEqual([
     "extension",
     "nameContains",
@@ -61,4 +61,24 @@ test("chaque variante a une entrée de registre", () => {
     "sizeAtLeast",
     "sizeAtMost",
   ]);
+});
+
+test("passer à un déclencheur système garde les conditions du brouillon (effacer un dossier ne les perd pas)", () => {
+  let rule = ruleDraftReducer(emptyRule(), { type: "addCondition", kind: "nameGlob" });
+  rule = ruleDraftReducer(rule, { type: "updateCondition", index: 0, condition: { type: "nameGlob", pattern: "[" } });
+  const idle = ruleDraftReducer(rule, {
+    type: "setTrigger",
+    trigger: { type: "idle", minutes: 30, maxNetworkKibPerS: null, maxCpuPercent: null },
+  });
+  expect(idle.conditions).toHaveLength(1);
+  const atTime = ruleDraftReducer(rule, {
+    type: "setTrigger",
+    trigger: { type: "atTime", time: "22:00", days: [], date: null, folder: null, recursive: false },
+  });
+  expect(atTime.conditions).toHaveLength(1);
+  const files = ruleDraftReducer(rule, {
+    type: "setTrigger",
+    trigger: { type: "fileAppeared", folder: "C:\in", recursive: true },
+  });
+  expect(files.conditions).toHaveLength(1);
 });

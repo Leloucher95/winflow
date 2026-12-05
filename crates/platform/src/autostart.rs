@@ -23,8 +23,9 @@ mod imp {
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
     pub fn set(name: &str, enabled: bool, exe: &Path) -> io::Result<()> {
-        let run =
-            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)?;
+        // Created if missing: a fresh profile (or a CI runner) may not have the Run key yet.
+        let (run, _) =
+            RegKey::predef(HKEY_CURRENT_USER).create_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)?;
         if enabled {
             // Quoted: the path may contain spaces.
             run.set_value(name, &format!("\"{}\"", exe.display()))
@@ -37,7 +38,12 @@ mod imp {
     }
 
     pub fn is_set(name: &str) -> io::Result<bool> {
-        let run = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_READ)?;
+        let run = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_READ)
+        {
+            Ok(run) => run,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
         match run.get_value::<String, _>(name) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),

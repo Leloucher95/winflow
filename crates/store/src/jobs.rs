@@ -76,6 +76,8 @@ pub struct Job {
     pub first_started_at: Option<DateTime<Utc>>,
     /// Set by « Exécuter maintenant »: only this rule may process the job.
     pub pinned_rule_id: Option<i64>,
+    /// When the job was enqueued; the jobs of one pinned batch share it.
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +111,7 @@ fn json<T: serde::de::DeserializeOwned>(index: usize, s: &str) -> rusqlite::Resu
     serde_json::from_str(s).map_err(|e| conversion_error(index, e))
 }
 
-pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at, pinned_rule_id";
+pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at, pinned_rule_id, created_at";
 
 fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
     let state: String = r.get(4)?;
@@ -119,6 +121,7 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
     let steps: String = r.get(13)?;
     let produced: String = r.get(14)?;
     let first_started_at: Option<String> = r.get(16)?;
+    let created_at: String = r.get(18)?;
     Ok(Job {
         id: r.get(0)?,
         source_path: PathBuf::from(r.get::<_, String>(1)?),
@@ -140,6 +143,7 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
         last_error: r.get(15)?,
         first_started_at: first_started_at.map(|s| parse_ts(16, &s)).transpose()?,
         pinned_rule_id: r.get(17)?,
+        created_at: parse_ts(18, &created_at)?,
     })
 }
 
@@ -356,6 +360,47 @@ impl Store {
             )
             .optional()?;
         Ok(value.map(|s| parse_ts(0, &s)).transpose()?)
+    }
+
+    /// Jobs pinned to `rule_id` that are still `queued` or `running`.
+    pub fn active_pinned_jobs(&self, rule_id: i64) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND state IN ('queued','running')",
+            [rule_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Jobs of the pinned batch (`rule_id`, `created_at`) that ended `failed` or `dead`.
+    pub fn failed_pinned_jobs(
+        &self,
+        rule_id: i64,
+        created_at: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND created_at = ?2 AND state IN ('failed','dead')",
+            params![rule_id, ts(created_at)],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// A free-form value of the agent (the scheduler keeps `schedule:{rule id}` here).
+    pub fn agent_value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM agent_state WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_agent_value(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO agent_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
     }
 
     pub fn set_last_alive(&self, at: DateTime<Utc>) -> Result<(), StoreError> {
@@ -625,6 +670,7 @@ impl Store {
         if active {
             return Err(StoreError::AlreadyQueued);
         }
+        let job_intent_action = job.step_intent.as_ref().map(|i| i.action.clone());
         let snapshot = if job.step_index == 0 && job.step_intent.is_none() {
             // Nothing started: the rule is selected again with today's rules.
             None
@@ -652,12 +698,18 @@ impl Store {
         tx.execute(
             // `first_started_at` is cleared: the new run is dated by its own first claim.
             "UPDATE jobs SET state = 'queued', attempts = 0, next_attempt_at = ?2, last_error = NULL,
-                    owner = NULL, rule_snapshot = ?3, first_started_at = NULL, updated_at = ?2
+                    owner = NULL, rule_snapshot = ?3, first_started_at = NULL, updated_at = ?2,
+                    step_intent = CASE WHEN ?4 THEN NULL ELSE step_intent END
              WHERE id = ?1",
             params![
                 id,
                 ts(now),
-                snapshot.map(|r| serde_json::to_string(&r)).transpose()?
+                snapshot.map(|r| serde_json::to_string(&r)).transpose()?,
+                // A manual retry is the go-ahead to run a script again; only a crash replay is forbidden.
+                matches!(
+                    job_intent_action,
+                    Some(Action::RunScript { .. })
+                )
             ],
         )?;
         tx.commit()?;

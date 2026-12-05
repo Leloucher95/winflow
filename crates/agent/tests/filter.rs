@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use winflow_agent::filter::*;
 
 #[test]
@@ -37,4 +37,32 @@ fn recent_writes_are_case_insensitive_on_windows() {
     let mut rw = RecentWrites::new(RECENT_WRITES_TTL);
     rw.record(std::path::Path::new(r"C:\Entree\Scan.PDF"));
     assert!(rw.contains(std::path::Path::new(r"c:\entree\scan.pdf")));
+}
+
+#[test]
+fn script_windows_cover_only_files_written_in_its_folder_during_the_run() {
+    let mut w = ScriptWindows::default();
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let secs = |s: u64| t0 + Duration::from_secs(s);
+    let dir = std::path::Path::new(r"C:\In");
+    let id = w.begin(dir, t0);
+    // Still running: anything written there since the start is the script's.
+    assert!(w.covers(&dir.join("a.log"), secs(5), secs(6)));
+    w.end(id, secs(10));
+    assert!(w.covers(&dir.join("A.LOG"), secs(9), secs(11)));
+    // Copied or moved in: an older modification time, still processed.
+    assert!(!w.covers(
+        &dir.join("old.pdf"),
+        secs(0) - Duration::from_secs(3600),
+        secs(11)
+    ));
+    // Written after the run, or in another folder.
+    assert!(!w.covers(&dir.join("later.txt"), secs(30), secs(31)));
+    assert!(!w.covers(std::path::Path::new(r"C:\Other\a.log"), secs(5), secs(11)));
+    // The guard lapses once the grace period is over.
+    assert!(!w.covers(
+        &dir.join("a.log"),
+        secs(5),
+        secs(10) + SCRIPT_WINDOW_GRACE + Duration::from_secs(1)
+    ));
 }

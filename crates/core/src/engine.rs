@@ -69,12 +69,21 @@ pub struct ChainState {
     pub intent: Option<StepIntent>,
 }
 
-/// Whether `path` is inside the trigger's folder (directly, or at any depth when recursive).
+/// Whether a file that just appeared is the business of this rule: `FileAppeared` only, and `path` inside its
+/// folder. Scheduled folder rules never react to file events.
 pub fn trigger_covers(trigger: &Trigger, path: &Path) -> bool {
-    let Trigger::FileAppeared { folder, recursive } = trigger;
+    matches!(trigger, Trigger::FileAppeared { .. }) && folder_covers(trigger, path)
+}
+
+/// Whether `path` is inside the trigger's folder (directly, or at any depth when recursive), whatever the
+/// trigger type.
+pub fn folder_covers(trigger: &Trigger, path: &Path) -> bool {
+    let Some((folder, recursive)) = trigger.folder() else {
+        return false;
+    };
     let folder = normalize(folder);
     let path = normalize(path);
-    if *recursive {
+    if recursive {
         path != folder && path.starts_with(&folder)
     } else {
         path.parent() == Some(folder.as_path())

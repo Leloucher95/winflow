@@ -74,6 +74,8 @@ fn simulation_matches_real_run() {
         now: now(),
         converter: Some(&converter),
         notifier: &notifier,
+        script: None,
+        rule_name: "",
     };
     let report = run_rule(&r, &scan, &ctx);
     assert_eq!(sim.final_path, report.final_path);
@@ -234,8 +236,32 @@ fn simulation_of_change_extension_matches_run() {
         now: now(),
         converter: Some(&converter),
         notifier: &notifier,
+        script: None,
+        rule_name: "",
     };
     let report = run_rule(&r, &scan, &ctx);
     assert_eq!(sim.final_path, Some(d.path().join("scan.cbz")));
     assert_eq!(sim.final_path, report.final_path);
+}
+
+#[test]
+fn simulation_marks_script_not_run() {
+    let (d, scan) = setup();
+    let r = rule(
+        vec![],
+        vec![Action::RunScript {
+            script: "Remove-Item *".into(),
+            timeout_secs: 300,
+        }],
+    );
+    let sim = simulate_rule(&r, &scan, now());
+    assert_eq!(sim.error, None);
+    assert_eq!(sim.steps[0].action, "runScript");
+    assert_eq!(
+        sim.steps[0].note.as_deref(),
+        Some("Script non exécuté en simulation")
+    );
+    assert_eq!(sim.steps[0].next, scan);
+    assert_eq!(sim.final_path, Some(scan));
+    assert_eq!(entries(d.path()), ["scan.pdf"]);
 }

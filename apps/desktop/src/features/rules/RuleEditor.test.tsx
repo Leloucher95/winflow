@@ -104,3 +104,55 @@ test("ajouter « Changer l'extension » affiche le champ Nouvelle extension", as
   await user.selectOptions(screen.getByLabelText("Ajouter une action"), "Changer l'extension");
   expect(screen.getByLabelText("Nouvelle extension")).toHaveValue("cbz");
 });
+
+test("heure invalide : message de la spec et pas d'enregistrement", async () => {
+  const user = userEvent.setup();
+  render(<RuleEditor onDone={() => {}} onCancel={() => {}} />);
+  await user.type(screen.getByLabelText("Nom de la règle"), "Nuit");
+  await user.selectOptions(screen.getByLabelText("Déclencheur"), "À une heure");
+  await user.selectOptions(screen.getByLabelText("Ajouter une action"), "Éteindre / redémarrer / veille");
+  const time = screen.getByLabelText("Heure");
+  await user.clear(time);
+  await user.type(time, "25:99");
+  await user.click(screen.getByRole("button", { name: "Enregistrer" }));
+  expect(screen.getByText("Heure invalide : utilisez HH:MM.")).toBeInTheDocument();
+  expect(mocked.saveRule).not.toHaveBeenCalled();
+});
+
+test("déclencheur système : la section conditions est absente", async () => {
+  const user = userEvent.setup();
+  render(<RuleEditor onDone={() => {}} onCancel={() => {}} />);
+  expect(screen.getByLabelText("Ajouter une condition")).toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText("Déclencheur"), "Quand le PC est inactif");
+  expect(screen.queryByLabelText("Ajouter une condition")).not.toBeInTheDocument();
+});
+
+test("ajouter « Exécuter un script » affiche l'avertissement et la zone de script ; un script vide est refusé", async () => {
+  const user = userEvent.setup();
+  render(<RuleEditor initial={validBase()} onDone={() => {}} onCancel={() => {}} />);
+  await user.selectOptions(screen.getByLabelText("Ajouter une action"), "Exécuter un script");
+  expect(
+    screen.getByText(
+      "Un script s'exécute avec vos droits et peut tout faire sur ce PC. N'ajoutez que des scripts que vous comprenez. Une règle qui contient un script ne pourra pas être partagée.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.getByLabelText("Script PowerShell").tagName).toBe("TEXTAREA");
+  expect(screen.getByLabelText("Délai maximal (s)")).toHaveValue(300);
+  await user.click(screen.getByRole("button", { name: "Enregistrer" }));
+  expect(await screen.findByText("Le script est vide.")).toBeInTheDocument();
+  expect(mocked.saveRule).not.toHaveBeenCalled();
+});
+
+test("règle système : les conditions masquées ne sont pas enregistrées", async () => {
+  const user = userEvent.setup();
+  const initial: Rule = {
+    ...validBase(),
+    trigger: { type: "idle", minutes: 30, maxNetworkKibPerS: null, maxCpuPercent: null },
+    conditions: [{ type: "nameGlob", pattern: "[" }],
+    actions: [{ type: "power", mode: "shutdown", countdownSecs: 60 }],
+  };
+  render(<RuleEditor initial={initial} onDone={() => {}} onCancel={() => {}} />);
+  await user.click(screen.getByRole("button", { name: "Enregistrer" }));
+  await waitFor(() => expect(mocked.saveRule).toHaveBeenCalled());
+  expect(mocked.saveRule.mock.calls[0][0].conditions).toEqual([]);
+});

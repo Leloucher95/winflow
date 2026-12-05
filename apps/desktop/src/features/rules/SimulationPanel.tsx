@@ -17,7 +17,7 @@ export function SimulationPanel({ rule }: { rule: Rule }) {
     const problems = validateRule(rule);
     setErrors(problems);
     if (problems.length > 0) return;
-    const file = await open({ directory: false, multiple: false, defaultPath: rule.trigger.folder || undefined });
+    const file = await open({ directory: false, multiple: false, defaultPath: (rule.trigger.type === "fileAppeared" && rule.trigger.folder) || undefined });
     if (typeof file !== "string") return;
     try {
       setResult(await simulateRule(rule, file));

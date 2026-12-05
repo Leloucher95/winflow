@@ -483,3 +483,18 @@ fn source_and_target_naming_the_same_file_is_not_a_partial_restore() {
     assert!(apply(&ops, &real_trash, &|_| {}).is_err());
     assert_eq!(fs::read_to_string(&from).unwrap(), "only copy");
 }
+
+#[test]
+fn undo_plan_empty_when_script_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.zip"), dir.path().join("a.cbz"));
+    let steps = vec![step("rename", &a, &b), step("runScript", &b, &b)];
+    let data = UndoData::capture(Some(&b), std::slice::from_ref(&b));
+    assert!(plan(&steps, &data).is_empty());
+    // A script that failed did not run to the end: the rest stays undoable.
+    let mut failed = step("runScript", &b, &b);
+    failed.error = Some("Le script a échoué (code 1) : x".into());
+    failed.output = None;
+    let steps = vec![step("rename", &a, &b), failed];
+    assert_eq!(plan(&steps, &data).len(), 1);
+}

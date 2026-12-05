@@ -49,10 +49,16 @@ fn spawn_agent(
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
     let token = CancellationToken::new();
-    let handle = tokio::spawn(run(
+    // No test can reach the real power call.
+    let executor: winflow_agent::power::Executor =
+        Arc::new(|_| panic!("the real power call must never run in tests"));
+    let probe: winflow_agent::power::InputProbe = Arc::new(|| u64::MAX);
+    let handle = tokio::spawn(winflow_agent::app::run_with_power(
         cfg,
         Some(Arc::new(FakeConverter::default())),
         Arc::new(RecordingNotifier::default()),
+        executor,
+        probe,
         token.clone(),
     ));
     (token, handle)
@@ -642,4 +648,86 @@ async fn undo_unknown_run_is_refused() {
         "{answer:?}"
     );
     stop(token, agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_over_ipc() {
+    use std::sync::atomic::AtomicUsize;
+    use winflow_agent::app::run_with_power;
+    use winflow_agent::power::{Executor, InputProbe};
+    use winflow_core::PowerMode;
+
+    let d = tempfile::tempdir().unwrap();
+    let inp = d.path().join("in");
+    std::fs::create_dir_all(&inp).unwrap();
+    let mut rule = move_rule(inp.clone(), d.path().join("out"));
+    rule.actions.push(Action::Power {
+        mode: PowerMode::Shutdown,
+        countdown_secs: 600,
+    });
+    Store::open(&d.path().join("winflow.db"))
+        .unwrap()
+        .save_rule(&rule)
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    // Fake executor: the real power call is never reachable from tests.
+    let executor: Executor = Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let probe: InputProbe = Arc::new(|| u64::MAX);
+    let cfg = config(d.path());
+    let token = CancellationToken::new();
+    let agent = tokio::spawn(run_with_power(
+        cfg.clone(),
+        None,
+        Arc::new(RecordingNotifier::default()),
+        executor,
+        probe,
+        token.clone(),
+    ));
+    wait_until_watching(&cfg.socket_name).await;
+    std::fs::write(inp.join("a.txt"), "x").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pending = loop {
+        if let Ok(Response::Status(s)) = request_on(&cfg.socket_name, &Request::Status).await {
+            if let Some(p) = s.pending_power {
+                break p;
+            }
+        }
+        assert!(Instant::now() < deadline, "no pending power action");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(pending.mode, PowerMode::Shutdown);
+    assert_eq!(pending.rule_name, "Tri");
+
+    let answer = request_on(&cfg.socket_name, &Request::CancelPower).await;
+    assert_eq!(answer.unwrap(), Response::Ok);
+    // Nothing pending any more.
+    assert!(matches!(
+        request_on(&cfg.socket_name, &Request::CancelPower).await,
+        Ok(Response::Error { .. })
+    ));
+    match request_on(&cfg.socket_name, &Request::Status)
+        .await
+        .unwrap()
+    {
+        Response::Status(s) => assert!(s.pending_power.is_none()),
+        other => panic!("unexpected {other:?}"),
+    }
+    let store = Store::open(&d.path().join("winflow.db")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.list_runs(10).unwrap().len() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let runs = store.list_runs(10).unwrap();
+    assert!(runs.iter().any(
+        |r| r.source_path.is_empty() && r.error.as_deref() == Some("Annulé par l'utilisateur")
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    token.cancel();
+    let _ = agent.await;
 }

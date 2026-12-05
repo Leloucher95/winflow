@@ -4,6 +4,7 @@
 use crate::actions::{ActionError, StepOutcome};
 use crate::journal::{IntentPhase, StepIntent};
 use crate::model::Action;
+use crate::script::ERR_SCRIPT_INTERRUPTED;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -96,6 +97,10 @@ fn fill(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 
 /// Applies the §6.6.5 table to the interrupted step, including its cleanups.
 pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
+    // A script may have run, wholly or in part: never replay it, whatever the disk looks like.
+    if matches!(intent.action, Action::RunScript { .. }) {
+        return Err(ActionError::Script(ERR_SCRIPT_INTERRUPTED.into()));
+    }
     let (i, t) = (intent.input.as_path(), intent.target.as_path());
     let (i_there, t_there) = (exists(i)?, exists(t)?);
     match &intent.action {
@@ -158,8 +163,9 @@ pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
             remove_partial(intent)?;
             Ok(Reconciled::Redo)
         }
-        // No intent is ever journaled for Notify; if one shows up, replaying is the safe answer.
-        Action::Notify { .. } => Ok(Reconciled::Redo),
+        // No intent is ever journaled for Notify or Power; if one shows up, replaying is the safe answer.
+        Action::Notify { .. } | Action::Power { .. } => Ok(Reconciled::Redo),
+        Action::RunScript { .. } => unreachable!("handled before the disk is looked at"),
     }
 }
 

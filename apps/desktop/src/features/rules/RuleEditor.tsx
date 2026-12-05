@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ruleDraftReducer } from "../../lib/ruleDraft";
 import { emptyRule } from "../../lib/rules";
-import { validateRule } from "../../lib/validate";
+import { isSystemTrigger, validateRule } from "../../lib/validate";
 import { ActionsSection } from "./ActionsSection";
 import { ConditionsSection } from "./ConditionsSection";
 import { SimulationPanel } from "./SimulationPanel";
@@ -40,7 +40,8 @@ export function RuleEditor({
     if (problems.length > 0) return;
     setSaving(true);
     try {
-      onDone(await saveRule(rule));
+      // A system rule has no file to match: its hidden conditions are not saved.
+      onDone(await saveRule(isSystemTrigger(rule.trigger) ? { ...rule, conditions: [] } : rule));
     } catch (e) {
       setErrors(String(e).split("\n"));
     } finally {
@@ -55,7 +56,9 @@ export function RuleEditor({
         <Input id={nameId} value={rule.name} onChange={(e) => dispatch({ type: "setName", name: e.target.value })} />
       </div>
       <TriggerSection trigger={rule.trigger} dispatch={dispatch} />
-      <ConditionsSection matchMode={rule.matchMode} conditions={rule.conditions} dispatch={dispatch} />
+      {!isSystemTrigger(rule.trigger) && (
+        <ConditionsSection matchMode={rule.matchMode} conditions={rule.conditions} dispatch={dispatch} />
+      )}
       <ActionsSection actions={rule.actions} dispatch={dispatch} hasConverter={hasConverter} />
       <SimulationPanel rule={rule} />
 

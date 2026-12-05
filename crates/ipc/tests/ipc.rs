@@ -16,6 +16,7 @@ fn status() -> AgentStatus {
         started_at: "2026-03-05T10:00:00Z".into(),
         active_rules: 2,
         watched_folders: vec![std::env::temp_dir().join("entree")],
+        pending_power: None,
     }
 }
 
@@ -23,7 +24,7 @@ async fn handler(req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong,
         Request::Status => Response::Status(status()),
-        Request::Reload | Request::UndoRun { .. } => Response::Ok,
+        Request::Reload | Request::UndoRun { .. } | Request::CancelPower => Response::Ok,
     }
 }
 
@@ -56,6 +57,10 @@ fn wire_format() {
     let json = serde_json::to_string(&undo).unwrap();
     assert_eq!(json, r#"{"type":"undoRun","runId":7}"#);
     assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), undo);
+    assert_eq!(
+        serde_json::to_string(&Request::CancelPower).unwrap(),
+        r#"{"type":"cancelPower"}"#
+    );
     assert_eq!(
         serde_json::to_string(&Response::Pong).unwrap(),
         r#"{"type":"pong"}"#

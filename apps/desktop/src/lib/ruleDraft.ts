@@ -35,6 +35,7 @@ export function ruleDraftReducer(rule: Rule, action: RuleDraftAction): Rule {
     case "setEnabled":
       return { ...rule, enabled: action.enabled };
     case "setTrigger":
+      // Conditions stay in the draft (erasing an « À une heure » folder must not lose them); the save strips them.
       return { ...rule, trigger: action.trigger };
     case "setMatchMode":
       return { ...rule, matchMode: action.matchMode };

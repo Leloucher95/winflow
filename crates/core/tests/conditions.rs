@@ -114,6 +114,26 @@ fn evaluate_checks_one_condition() {
 }
 
 #[test]
+fn system_rule_ignores_its_hidden_conditions() {
+    let r = Rule {
+        trigger: winflow_core::Trigger::Idle {
+            minutes: 5,
+            max_network_kib_per_s: None,
+            max_cpu_percent: None,
+        },
+        conditions: vec![C::NameGlob {
+            pattern: "[".into(),
+        }],
+        actions: vec![winflow_core::Action::Power {
+            mode: winflow_core::PowerMode::Shutdown,
+            countdown_secs: 60,
+        }],
+        ..common::sample_rule()
+    };
+    assert_eq!(r.validate(), Ok(()));
+}
+
+#[test]
 fn validate_rejects_invalid_glob() {
     let r = Rule {
         conditions: vec![C::NameGlob {

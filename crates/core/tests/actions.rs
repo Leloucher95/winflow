@@ -1,9 +1,12 @@
 use chrono::{Local, TimeZone};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 use tempfile::TempDir;
 use winflow_core::actions::*;
 use winflow_core::convert::ConvertError;
+use winflow_core::script::ScriptRunner;
 use winflow_core::testing::{FakeConverter, JournalCall, RecordingJournal, RecordingNotifier};
 use winflow_core::{
     partial_path, unique_token, Action, IntentPhase, Journal, NoJournal, StepIntent,
@@ -35,6 +38,8 @@ impl Fixture {
             now: Local.with_ymd_and_hms(2026, 3, 5, 10, 0, 0).unwrap(),
             converter: Some(&self.converter),
             notifier: &self.notifier,
+            script: None,
+            rule_name: "",
         }
     }
 
@@ -904,4 +909,88 @@ fn change_extension_same_non_ascii_ext_is_noop() {
     let out = f.apply(change_ext("épub"), &f.path("livre.ÉPUB")).unwrap();
     assert_eq!(out.output, f.path("livre.ÉPUB"));
     assert!(out.produced.is_empty());
+}
+
+type ScriptCall = (String, Option<PathBuf>, String, Duration);
+
+struct FakeScript {
+    calls: Mutex<Vec<ScriptCall>>,
+    result: Result<(), String>,
+}
+
+impl ScriptRunner for FakeScript {
+    fn run(
+        &self,
+        script: &str,
+        file: Option<&Path>,
+        rule_name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.calls.lock().unwrap().push((
+            script.into(),
+            file.map(Path::to_path_buf),
+            rule_name.into(),
+            timeout,
+        ));
+        self.result.clone()
+    }
+}
+
+fn run_script_action() -> Action {
+    Action::RunScript {
+        script: "exit 0".into(),
+        timeout_secs: 42,
+    }
+}
+
+#[test]
+fn script_step_passes_file_and_keeps_path() {
+    let f = Fixture::new();
+    let runner = FakeScript {
+        calls: Mutex::default(),
+        result: Ok(()),
+    };
+    let ctx = ActionContext {
+        script: Some(&runner),
+        rule_name: "Ma règle",
+        ..f.ctx()
+    };
+    let out = apply(&run_script_action(), &f.path("scan.pdf"), &ctx).unwrap();
+    assert_eq!(out.output, f.path("scan.pdf"));
+    assert!(out.produced.is_empty());
+    assert_eq!(
+        *runner.calls.lock().unwrap(),
+        vec![(
+            "exit 0".to_string(),
+            Some(f.path("scan.pdf")),
+            "Ma règle".to_string(),
+            Duration::from_secs(42)
+        )]
+    );
+}
+
+#[test]
+fn script_failure_is_permanent() {
+    let f = Fixture::new();
+    let runner = FakeScript {
+        calls: Mutex::default(),
+        result: Err("Le script a échoué (code 3) : boum".into()),
+    };
+    let ctx = ActionContext {
+        script: Some(&runner),
+        ..f.ctx()
+    };
+    let err = apply(&run_script_action(), &f.path("scan.pdf"), &ctx).unwrap_err();
+    assert!(!err.is_transient());
+    assert_eq!(err.to_string(), "Le script a échoué (code 3) : boum");
+}
+
+#[test]
+fn script_without_runner_is_unavailable() {
+    let f = Fixture::new();
+    let err = f
+        .apply(run_script_action(), &f.path("scan.pdf"))
+        .unwrap_err();
+    assert!(!err.is_transient());
+    assert_eq!(err.to_string(), "Exécution de script indisponible.");
 }

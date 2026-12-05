@@ -3,14 +3,16 @@
 //! chain → outcome (done, retry, failed or dead). The scheduler loop claims due jobs (spec §6.6.4) and gives the
 //! waiting ones back on shutdown.
 
-use crate::filter::{is_ignored, RecentWrites, RECENT_WRITES_TTL};
+use crate::filter::{is_ignored, RecentWrites, ScriptWindows, RECENT_WRITES_TTL};
+use crate::power::PowerRunner;
 use crate::queue::{instance_id, retry_delay, QueueOpts};
 use crate::stability::{wait_until_stable, StabilityError, StabilityOpts};
-use chrono::{DateTime, Local, Utc};
-use std::collections::HashSet;
+use chrono::{DateTime, Local, SubsecRound, Utc};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -18,12 +20,14 @@ use winflow_core::actions::{ActionContext, ActionError};
 use winflow_core::conditions::{matches, FileFacts};
 use winflow_core::convert::PdfConverter;
 use winflow_core::engine::{
-    run_chain_durable, trigger_covers, ChainOutcome, ChainState, RunReport, RunStatus, StepRecord,
+    folder_covers, run_chain_durable, trigger_covers, ChainOutcome, ChainState, RunReport,
+    RunStatus, StepRecord,
 };
 use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
+use winflow_core::script::ScriptRunner;
 use winflow_core::undo::UndoData;
-use winflow_core::{Journal, Rule, StepIntent};
+use winflow_core::{Action, Journal, PowerMode, Rule, StepIntent};
 use winflow_store::{Enqueued, Job, JobEnd, Store, StoreError};
 
 pub const FAILURE_TITLE: &str = "Winflow — échec";
@@ -55,18 +59,28 @@ pub struct Dispatcher {
     store: Arc<Mutex<Store>>,
     converter: Option<Arc<dyn PdfConverter>>,
     notifier: Arc<dyn Notifier>,
+    /// Takes over a rule's final `Power` action once its job is done; absent in tests that ignore it.
+    power: OnceLock<Arc<PowerRunner>>,
+    /// Runs `RunScript` steps; absent: they fail with "Exécution de script indisponible."
+    script: OnceLock<Arc<dyn ScriptRunner>>,
     stability: StabilityOpts,
     queue: QueueOpts,
     /// This instance's `owner` on the jobs it claims.
     owner: String,
     rules: Mutex<Vec<Rule>>,
     recent: Mutex<RecentWrites>,
+    /// Folders where a file rule's script runs: what it writes there is not a new file to handle.
+    script_windows: Arc<Mutex<ScriptWindows>>,
     runs: Semaphore,
     wake: Notify,
     /// Claimed jobs that have not started their chain yet: waiting for stability or a run slot (spec §6.6.4).
     waiting: Mutex<Waiting>,
     /// Cancelled on shutdown, once the waiting jobs were given back: their waits end at once.
     stopping: CancellationToken,
+    /// Work begun before this never powers off: no shutdown at boot (spec anti-goal).
+    started: DateTime<Utc>,
+    /// Rules whose last scheduled folder firing was missed: their pinned jobs created up to then never power off.
+    missed: Mutex<HashMap<i64, DateTime<Utc>>>,
 }
 
 #[derive(Default)]
@@ -140,16 +154,59 @@ impl Dispatcher {
             store,
             converter,
             notifier,
+            power: OnceLock::new(),
+            script: OnceLock::new(),
             stability,
             runs: Semaphore::new(queue.max_runs),
             queue,
             owner: instance_id(),
             rules: Mutex::new(vec![]),
             recent: Mutex::new(RecentWrites::new(RECENT_WRITES_TTL)),
+            script_windows: Arc::default(),
             wake: Notify::new(),
             waiting: Mutex::new(Waiting::default()),
             stopping: CancellationToken::new(),
+            // The store keeps milliseconds: a job claimed in this very millisecond is this agent's.
+            started: Utc::now().trunc_subsecs(3),
+            missed: Mutex::default(),
         })
+    }
+
+    /// Hands the final `Power` action of file rules to `runner` (set once), and lets its countdowns end once
+    /// their rule is no longer live.
+    pub fn set_power_runner(self: &Arc<Self>, runner: Arc<PowerRunner>) {
+        // Weak: the runner must not keep the dispatcher alive.
+        let this: Weak<Dispatcher> = Arc::downgrade(self);
+        runner.set_liveness(Arc::new(move |id| {
+            this.upgrade().is_some_and(|d| d.live_power(id).is_some())
+        }));
+        let _ = self.power.set(runner);
+    }
+
+    /// Rule `id` as it stands now, with its final `Power` action; `None` once it was deleted, disabled or
+    /// edited without one. Power is always requested from this, never from an older copy of the rule.
+    pub fn live_power(&self, id: i64) -> Option<(Rule, PowerMode, u32)> {
+        let rule = lock(&self.rules).iter().find(|r| r.id == Some(id))?.clone();
+        let (mode, secs) = power_action(&rule)?;
+        Some((rule, mode, secs))
+    }
+
+    /// A scheduled folder firing of rule `id`, whose jobs are created at `at` if it was missed (`None`: on time).
+    pub fn set_missed(&self, id: i64, at: Option<DateTime<Utc>>) {
+        let mut missed = lock(&self.missed);
+        match at {
+            Some(at) => missed.insert(id, at),
+            None => missed.remove(&id),
+        };
+    }
+
+    /// Sets the runner of `RunScript` steps (once).
+    pub fn set_script_runner(&self, runner: Arc<dyn ScriptRunner>) {
+        let guarded = GuardedScripts {
+            inner: runner,
+            windows: self.script_windows.clone(),
+        };
+        let _ = self.script.set(Arc::new(guarded));
     }
 
     /// Keeps the enabled rules only, ordered by increasing id ("the first rule wins").
@@ -157,6 +214,11 @@ impl Dispatcher {
         let mut rules: Vec<Rule> = rules.into_iter().filter(|r| r.enabled).collect();
         rules.sort_by_key(|r| r.id.unwrap_or(i64::MAX));
         *lock(&self.rules) = rules;
+    }
+
+    /// Drops one rule, under the same lock as `set_rules`: a reload running meanwhile is not undone.
+    pub fn remove_rule(&self, id: i64) {
+        lock(&self.rules).retain(|r| r.id != Some(id));
     }
 
     pub fn rules(&self) -> Vec<Rule> {
@@ -541,6 +603,13 @@ impl Dispatcher {
 
     /// A fresh job holding a run slot: the first matching rule with the rules of the moment (spec §6.1-7),
     /// frozen in the job.
+    fn written_by_script(&self, path: &Path) -> bool {
+        let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            return false;
+        };
+        lock(&self.script_windows).covers(path, modified, SystemTime::now())
+    }
+
     fn select(&self, job: &Job) -> Result<Selection, Lost> {
         let path = job.current_path.as_path();
         let file = path.display();
@@ -551,13 +620,21 @@ impl Dispatcher {
                 return self.ignore(job).map(Selection::Over);
             }
         };
+        // A new file event only (not « Exécuter maintenant », not a resumed chain).
+        if job.pinned_rule_id.is_none()
+            && job.rule_snapshot.is_none()
+            && self.written_by_script(path)
+        {
+            tracing::info!(%file, "ignoré : écrit par le script d'une règle pendant son exécution");
+            return self.ignore(job).map(Selection::Over);
+        }
         let selected = if let Some(pinned) = job.pinned_rule_id {
             // « Exécuter maintenant » : only the requested rule is a candidate, conditions rechecked.
             let Some(rule) = self.rules().into_iter().find(|r| r.id == Some(pinned)) else {
                 tracing::info!(%file, "ignoré : la règle demandée est désactivée ou supprimée");
                 return self.ignore(job).map(Selection::Over);
             };
-            (trigger_covers(&rule.trigger, path)
+            (folder_covers(&rule.trigger, path)
                 && matches(rule.match_mode, &rule.conditions, &facts))
             .then_some(rule)
         } else {
@@ -593,12 +670,14 @@ impl Dispatcher {
         let joined = {
             let this = Arc::clone(self);
             let lost = Arc::clone(&lost);
-            let (id, actions) = (job.id, rule.actions.clone());
+            let (id, actions, rule_name) = (job.id, rule.actions.clone(), rule.name.clone());
             tokio::task::spawn_blocking(move || {
                 let ctx = ActionContext {
                     now: Local::now(),
                     converter: this.converter.as_deref(),
                     notifier: this.notifier.as_ref(),
+                    script: this.script.get().map(|s| s.as_ref()),
+                    rule_name: &rule_name,
                 };
                 let journal = StoreJournal {
                     dispatcher: &this,
@@ -699,6 +778,7 @@ impl Dispatcher {
             now,
         );
         lost_or_log(finished, "historique")?;
+        self.power_after(job, Some(rule), matches!(end, End::Done));
         if let Some(error) = &report.error {
             self.notifier
                 .notify(FAILURE_TITLE, &format!("{} : {error}", report.rule_name));
@@ -785,7 +865,64 @@ impl Dispatcher {
         let finished =
             lock(&self.store).finish_job(job.id, &self.owner, JobEnd::Ignored, Utc::now());
         lost_or_log(finished, "file d'attente")?;
+        self.power_after(job, None, false);
         Ok(JobResult::Ignored)
+    }
+
+    /// Spec « Actions système »: a finished job requests its rule's final `Power` action — a job done, or for
+    /// pinned jobs (scheduled folder, « Exécuter maintenant ») the end of their batch with no file failed. Never
+    /// for work begun before this agent started, a missed time, or a rule since deleted, disabled or without
+    /// `Power`. `rule` is the job's frozen rule, if one was selected.
+    fn power_after(&self, job: &Job, rule: Option<&Rule>, done: bool) {
+        let Some(power) = self.power.get() else {
+            return;
+        };
+        if rule.is_some_and(|r| power_action(r).is_none()) {
+            return;
+        }
+        let Some((current, mode, secs)) = job
+            .pinned_rule_id
+            .or(rule.and_then(|r| r.id))
+            .and_then(|id| self.live_power(id))
+        else {
+            return;
+        };
+        let begun = match job.pinned_rule_id {
+            None if !done => return,
+            None => job.first_started_at,
+            Some(id) => {
+                let (active, failed) = {
+                    let store = lock(&self.store);
+                    (
+                        store.active_pinned_jobs(id),
+                        store.failed_pinned_jobs(id, job.created_at),
+                    )
+                };
+                if !active.is_ok_and(|n| n == 0) {
+                    // Not the last job of its batch.
+                    return;
+                }
+                if !failed.is_ok_and(|n| n == 0) {
+                    tracing::info!(rule = %current.name, "action système ignorée : un fichier du lot a échoué");
+                    return;
+                }
+                if lock(&self.missed)
+                    .get(&id)
+                    .is_some_and(|at| job.created_at <= *at)
+                {
+                    tracing::info!(rule = %current.name, "heure manquée : action système ignorée");
+                    return;
+                }
+                // The batch, not only this job: one resumed after a restart must not power off at boot.
+                Some(job.created_at)
+            }
+        };
+        if begun.is_some_and(|t| t < self.started) {
+            tracing::info!(rule = %current.name, "action système ignorée : travail commencé avant le démarrage de l'agent");
+            return;
+        }
+        let countdown = std::time::Duration::from_secs(u64::from(secs));
+        power.request(&current, mode, countdown, false);
     }
 
     /// Gives the job back without counting the attempt (the dispatcher is shutting down).
@@ -793,6 +930,17 @@ impl Dispatcher {
         let released = lock(&self.store).release_job(job.id, &self.owner);
         lost_or_log(released, "file d'attente")?;
         Ok(JobResult::Released)
+    }
+}
+
+/// The rule's final `Power` action (spec: `Power` is always the last one).
+fn power_action(rule: &Rule) -> Option<(PowerMode, u32)> {
+    match rule.actions.last()? {
+        Action::Power {
+            mode,
+            countdown_secs,
+        } => Some((*mode, *countdown_secs)),
+        _ => None,
     }
 }
 
@@ -856,5 +1004,36 @@ impl Journal for StoreJournal<'_> {
         let written =
             lock(&d.store).record_step(self.id, &d.owner, record, produced, next, Utc::now());
         self.written(written)
+    }
+}
+
+/// Opens a [`ScriptWindows`] entry on the handled file's folder for the duration of each script run.
+struct GuardedScripts {
+    inner: Arc<dyn ScriptRunner>,
+    windows: Arc<Mutex<ScriptWindows>>,
+}
+
+impl ScriptRunner for GuardedScripts {
+    fn run(
+        &self,
+        script: &str,
+        file: Option<&Path>,
+        rule_name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        // Ended on drop, so a panicking runner does not leave the folder guarded for good.
+        struct Window<'a>(&'a Mutex<ScriptWindows>, u64);
+        impl Drop for Window<'_> {
+            fn drop(&mut self) {
+                lock(self.0).end(self.1, SystemTime::now());
+            }
+        }
+        let _window = file.and_then(Path::parent).map(|dir| {
+            Window(
+                &self.windows,
+                lock(&self.windows).begin(dir, SystemTime::now()),
+            )
+        });
+        self.inner.run(script, file, rule_name, timeout)
     }
 }
