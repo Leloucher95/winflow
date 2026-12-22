@@ -1,12 +1,16 @@
 use chrono::{Duration, Local, TimeZone};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use winflow_core::engine::{RunReport, RunStatus, StepRecord};
 use winflow_core::undo::UndoData;
-use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
+use winflow_core::{Action, Condition, MatchMode, NodeKind, Rule, RuleV1, Trigger};
 use winflow_store::*;
 
 fn rule(name: &str) -> Rule {
-    Rule {
+    rule_v1(name).into()
+}
+
+fn rule_v1(name: &str) -> RuleV1 {
+    RuleV1 {
         id: None,
         name: name.into(),
         enabled: true,
@@ -38,6 +42,7 @@ fn report(rule_id: Option<i64>, minutes: i64, status: RunStatus) -> RunReport {
             input: "a.pdf".into(),
             output: Some("b.pdf".into()),
             error: None,
+            ..Default::default()
         }],
         produced: vec![],
         started_at: t,
@@ -85,22 +90,26 @@ fn save_updates_existing() {
 #[test]
 fn save_normalizes_then_validates() {
     let s = Store::open_in_memory().unwrap();
-    let r = Rule {
+    let r: Rule = RuleV1 {
         conditions: vec![Condition::Extension {
             any_of: vec![".PDF".into()],
         }],
-        ..rule("A")
-    };
+        ..rule_v1("A")
+    }
+    .into();
     let saved = s.save_rule(&r).unwrap();
+    let NodeKind::Branch { cases } = &saved.flow.nodes[0].kind else {
+        panic!("the converted conditions come first");
+    };
     assert_eq!(
-        saved.conditions,
-        vec![Condition::Extension {
+        cases[0].conditions[0].condition,
+        Condition::Extension {
             any_of: vec!["pdf".into()]
-        }]
+        }
     );
     assert_eq!(
-        s.get_rule(saved.id.unwrap()).unwrap().unwrap().conditions,
-        saved.conditions
+        s.get_rule(saved.id.unwrap()).unwrap().unwrap().flow,
+        saved.flow
     );
 
     match s.save_rule(&rule("")) {
@@ -136,7 +145,7 @@ fn definition_is_versioned() {
     let def: String = raw
         .query_row("SELECT definition FROM rules", [], |r| r.get(0))
         .unwrap();
-    assert!(def.contains("\"schemaVersion\":1"), "{def}");
+    assert!(def.contains("\"schemaVersion\":2"), "{def}");
     assert_eq!(s.get_rule(saved.id.unwrap()).unwrap(), Some(saved));
 }
 
@@ -324,4 +333,132 @@ fn active_job_detected() {
         .unwrap());
     assert!(!s.has_active_job_on(&[PathBuf::from("x.pdf")]).unwrap());
     assert!(!s.has_active_job_on(&[]).unwrap());
+}
+
+/// A database holding `names` as v0.3 wrote them.
+fn v03_database(dir: &Path, names: &[&str]) -> PathBuf {
+    let db = dir.join("winflow.db");
+    Store::open(&db).unwrap();
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    for name in names {
+        raw.execute(
+            "INSERT INTO rules (name, enabled, definition, created_at, updated_at) VALUES (?1, 1, ?2, 't', 't')",
+            [
+                name,
+                r#"{"schemaVersion":1,"trigger":{"type":"fileAppeared","folder":"C:\\in","recursive":false},
+                "matchMode":"any","conditions":[{"type":"extension","anyOf":["pdf"]}],
+                "actions":[{"type":"notify","title":"t","body":"b"}]}"#,
+            ],
+        )
+        .unwrap();
+    }
+    db
+}
+
+fn definitions(db: &Path) -> Vec<String> {
+    let raw = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = raw
+        .prepare("SELECT definition FROM rules ORDER BY id")
+        .unwrap();
+    let all = stmt.query_map([], |r| r.get(0)).unwrap();
+    all.map(|d| d.unwrap()).collect()
+}
+
+/// A rule of [`v03_database`], valid on the test machine whatever its system.
+fn editable(s: &Store) -> Rule {
+    Rule {
+        trigger: rule("x").trigger,
+        ..s.list_rules().unwrap().remove(0)
+    }
+}
+
+const COPY: &str = "winflow-avant-0.4.db";
+
+#[test]
+fn v1_definition_reads_as_a_flow_and_is_not_rewritten() {
+    let d = tempfile::tempdir().unwrap();
+    let db = v03_database(d.path(), &["A"]);
+    let before = definitions(&db);
+    let s = Store::open(&db).unwrap();
+    let r = s.list_rules().unwrap().remove(0);
+    assert_eq!(r.flow.nodes.len(), 2);
+    assert!(matches!(&r.flow.nodes[0].kind, NodeKind::Branch { cases }
+        if cases[0].match_mode == MatchMode::Any && cases[0].label == "Correspond"));
+    s.set_enabled(r.id.unwrap(), false).unwrap();
+    assert_eq!(definitions(&db), before);
+    assert!(!d.path().join(COPY).exists());
+}
+
+#[test]
+fn first_save_over_v1_rules_copies_the_database_once() {
+    let d = tempfile::tempdir().unwrap();
+    let db = v03_database(d.path(), &["A", "B"]);
+    let before = definitions(&db);
+    let s = Store::open(&db).unwrap();
+    let mut r = editable(&s);
+    r.name = "A2".into();
+    s.save_rule(&r).unwrap();
+    assert!(definitions(&db)[0].contains("\"schemaVersion\":2"));
+    let copy = d.path().join(COPY);
+    assert_eq!(definitions(&copy), before);
+
+    // « B » is still a v0.3 rule: the copy must not be made again over the first one.
+    let bytes = std::fs::read(&copy).unwrap();
+    r.name = "A3".into();
+    s.save_rule(&r).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+}
+
+#[test]
+fn no_copy_without_v1_rules() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(&d.path().join("winflow.db")).unwrap();
+    s.save_rule(&rule("A")).unwrap();
+    s.save_rule(&rule("B")).unwrap();
+    assert!(!d.path().join(COPY).exists());
+}
+
+#[test]
+fn failed_backup_refuses_the_save() {
+    let d = tempfile::tempdir().unwrap();
+    let db = v03_database(d.path(), &["A"]);
+    let before = definitions(&db);
+    std::fs::create_dir(d.path().join(format!("{COPY}.tmp"))).unwrap();
+    let s = Store::open(&db).unwrap();
+    let e = s.save_rule(&editable(&s)).unwrap_err();
+    assert!(matches!(e, StoreError::Backup(_)));
+    assert!(e
+        .to_string()
+        .starts_with("Copie de sauvegarde impossible : "));
+    assert_eq!(definitions(&db), before);
+}
+
+#[test]
+fn leftover_of_an_interrupted_copy_is_replaced() {
+    let d = tempfile::tempdir().unwrap();
+    let db = v03_database(d.path(), &["A"]);
+    std::fs::write(d.path().join(format!("{COPY}.tmp")), "moitié").unwrap();
+    let s = Store::open(&db).unwrap();
+    s.save_rule(&editable(&s)).unwrap();
+    assert_eq!(definitions(&d.path().join(COPY)).len(), 1);
+}
+
+#[test]
+fn last_runs_gives_one_row_per_rule() {
+    let s = Store::open_in_memory().unwrap();
+    let a = s.save_rule(&rule("A")).unwrap().id;
+    let b = s.save_rule(&rule("B")).unwrap().id;
+    s.save_rule(&rule("jamais")).unwrap();
+    s.insert_run(&report(a, 1, RunStatus::Success)).unwrap();
+    s.insert_run(&report(b, 2, RunStatus::Success)).unwrap();
+    s.insert_run(&report(a, 3, RunStatus::Failed)).unwrap();
+    s.insert_run(&report(None, 4, RunStatus::Success)).unwrap();
+    let mut last: Vec<_> = s
+        .last_runs()
+        .unwrap()
+        .into_iter()
+        .map(|r| (Some(r.rule_id), r.status))
+        .collect();
+    last.sort();
+    assert_eq!(last, [(a, "failed".into()), (b, "success".into())]);
 }

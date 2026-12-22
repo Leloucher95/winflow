@@ -7,7 +7,15 @@ export type JobRow = { id: number, sourcePath: string, currentPath: string, rule
 /**
  * RFC 3339, UTC.
  */
-nextAttemptAt: string, lastError: string | null, stepIndex: number, stepCount: number | null, 
+nextAttemptAt: string, lastError: string | null, 
+/**
+ * Actions done; crossed branches do not count.
+ */
+stepIndex: number, 
+/**
+ * `None` when it depends on the path the file takes.
+ */
+stepCount: number | null, 
 /**
  * The rule version is frozen (the job started a chain).
  */

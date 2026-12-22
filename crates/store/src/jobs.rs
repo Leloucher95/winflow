@@ -9,9 +9,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use ts_rs::TS;
-use winflow_core::engine::{RunReport, StepRecord};
+use winflow_core::engine::{is_action, RunReport, StepRecord};
 use winflow_core::paths::path_key;
-use winflow_core::{Action, Rule, StepIntent};
+use winflow_core::{rule_from_json, Action, Flow, NodeKind, Rule, StepIntent, OUT, TRIGGER};
 
 /// Attempts (claims) allowed before a job is `dead` (spec §6.6.4).
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -113,6 +113,19 @@ fn json<T: serde::de::DeserializeOwned>(index: usize, s: &str) -> rusqlite::Resu
 
 pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at, pinned_rule_id, created_at";
 
+/// Jobs started by v0.3 recorded no node: the action of rank `i` ran step `i`.
+fn attach_nodes(rule: &Rule, steps: &mut [StepRecord], intent: Option<&mut StepIntent>) {
+    let id_of = |rank: usize| rule.flow.actions().nth(rank).map(|(n, _)| n.id.clone());
+    for (i, step) in steps.iter_mut().enumerate() {
+        if step.node_id.is_none() {
+            step.node_id = id_of(i);
+        }
+    }
+    if let Some(intent) = intent.filter(|i| i.node_id.is_none()) {
+        intent.node_id = id_of(intent.index);
+    }
+}
+
 fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
     let state: String = r.get(4)?;
     let next_attempt_at: String = r.get(6)?;
@@ -122,6 +135,14 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
     let produced: String = r.get(14)?;
     let first_started_at: Option<String> = r.get(16)?;
     let created_at: String = r.get(18)?;
+    let rule_snapshot = snapshot
+        .map(|s| rule_from_json(&s).map_err(|e| conversion_error(9, e)))
+        .transpose()?;
+    let mut step_intent: Option<StepIntent> = intent.map(|s| json(12, &s)).transpose()?;
+    let mut steps: Vec<StepRecord> = json(13, &steps)?;
+    if let Some(rule) = &rule_snapshot {
+        attach_nodes(rule, &mut steps, step_intent.as_mut());
+    }
     Ok(Job {
         id: r.get(0)?,
         source_path: PathBuf::from(r.get::<_, String>(1)?),
@@ -134,11 +155,11 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
         next_attempt_at: parse_ts(6, &next_attempt_at)?,
         owner: r.get(7)?,
         rule_id: r.get(8)?,
-        rule_snapshot: snapshot.map(|s| json(9, &s)).transpose()?,
+        rule_snapshot,
         current_path: PathBuf::from(r.get::<_, String>(10)?),
         step_index: r.get::<_, i64>(11)? as usize,
-        step_intent: intent.map(|s| json(12, &s)).transpose()?,
-        steps: json(13, &steps)?,
+        step_intent,
+        steps,
         produced: json(14, &produced)?,
         last_error: r.get(15)?,
         first_started_at: first_started_at.map(|s| parse_ts(16, &s)).transpose()?,
@@ -151,7 +172,7 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
 /// source took it away — a rename, a move, or a « Convertir en PDF » that deletes it. A step that ends on its own
 /// input (rename to the same name, conversion of a PDF) did not take it away.
 fn left_in_place(key: &str, steps: &[StepRecord], rule: Option<&Rule>) -> bool {
-    !steps.iter().enumerate().any(|(i, step)| {
+    !steps.iter().any(|step| {
         if step.error.is_some() || path_key(&step.input) != key {
             return false;
         }
@@ -162,12 +183,51 @@ fn left_in_place(key: &str, steps: &[StepRecord], rule: Option<&Rule>) -> bool {
             "rename" | "move" => true,
             // Without its frozen action the conversion is assumed to have deleted the source.
             "convertToPdf" => !matches!(
-                rule.and_then(|r| r.actions.get(i)),
-                Some(Action::ConvertToPdf { keep_source: true })
+                rule.zip(step.node_id.as_deref())
+                    .and_then(|(r, id)| r.flow.node(id))
+                    .map(|n| &n.kind),
+                Some(NodeKind::Action {
+                    action: Action::ConvertToPdf { keep_source: true }
+                })
             ),
             _ => false,
         }
     })
+}
+
+/// Whether `current` still leads a file through the steps `frozen` recorded: same actions, same links, up to
+/// the started step if there is one. Conditions may have changed: the file already went through.
+fn same_walk(
+    current: &Flow,
+    frozen: &Flow,
+    steps: &[StepRecord],
+    intent: Option<&StepIntent>,
+) -> bool {
+    let kind = |f: &'_ Flow, id: &str| f.node(id).map(|n| n.kind.clone());
+    let leads = |from: &str, port: &str, to: &str| match current.next(from, port) {
+        Some(n) if n.id == to => true,
+        // A job started by v0.3 did not record the conditions it went through.
+        Some(n) if matches!(n.kind, NodeKind::Branch { .. }) => current
+            .edges
+            .iter()
+            .any(|e| e.from == n.id && e.to == to && !steps.iter().any(|s| !is_action(s))),
+        _ => false,
+    };
+    let (mut from, mut port) = (TRIGGER, OUT);
+    for step in steps {
+        let Some(id) = step.node_id.as_deref() else {
+            return false;
+        };
+        let same = !is_action(step) || kind(current, id) == kind(frozen, id);
+        if !same || !leads(from, port, id) {
+            return false;
+        }
+        (from, port) = (id, step.port.as_deref().unwrap_or(OUT));
+    }
+    match intent.map(|i| i.node_id.as_deref()) {
+        None => true,
+        Some(id) => id.is_some_and(|id| leads(from, port, id)),
+    }
 }
 
 fn immediate(conn: &rusqlite::Connection) -> rusqlite::Result<Transaction<'_>> {
@@ -255,9 +315,12 @@ impl Store {
                 .collect::<Result<_, _>>()?;
             let mut processed = false;
             for (steps, snapshot) in finished {
-                let steps: Vec<StepRecord> = serde_json::from_str(&steps)?;
+                let mut steps: Vec<StepRecord> = serde_json::from_str(&steps)?;
                 // A version this build cannot read: no frozen action, as for a missing one.
-                let rule: Option<Rule> = snapshot.and_then(|s| serde_json::from_str(&s).ok());
+                let rule: Option<Rule> = snapshot.and_then(|s| rule_from_json(&s).ok());
+                if let Some(rule) = &rule {
+                    attach_nodes(rule, &mut steps, None);
+                }
                 if left_in_place(&key, &steps, rule.as_ref()) {
                     processed = true;
                     break;
@@ -384,6 +447,27 @@ impl Store {
         )?)
     }
 
+    /// Whether the system action of `rule_id` follows from its pinned batch: a file reached it, or the rule took
+    /// no file at all (nothing to tidy still means « then power off »).
+    pub fn batch_wants_power(
+        &self,
+        rule_id: i64,
+        created_at: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT steps FROM jobs WHERE pinned_rule_id = ?1 AND created_at = ?2 AND state = 'done'",
+        )?;
+        let taken = stmt
+            .query_map(params![rule_id, ts(created_at)], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut wanted = taken.is_empty();
+        for steps in taken {
+            let steps: Vec<StepRecord> = serde_json::from_str(&steps)?;
+            wanted |= steps.iter().any(|s| s.action == "power");
+        }
+        Ok(wanted)
+    }
+
     /// A free-form value of the agent (the scheduler keeps `schedule:{rule id}` here).
     pub fn agent_value(&self, key: &str) -> Result<Option<String>, StoreError> {
         Ok(self
@@ -439,7 +523,9 @@ pub struct JobRow {
     /// RFC 3339, UTC.
     pub next_attempt_at: String,
     pub last_error: Option<String>,
+    /// Actions done; crossed branches do not count.
     pub step_index: u32,
+    /// `None` when it depends on the path the file takes.
     pub step_count: Option<u32>,
     /// The rule version is frozen (the job started a chain).
     pub frozen: bool,
@@ -457,11 +543,22 @@ impl From<&Job> for JobRow {
             max_attempts: MAX_ATTEMPTS,
             next_attempt_at: ts(j.next_attempt_at),
             last_error: j.last_error.clone(),
-            step_index: j.step_index as u32,
-            step_count: j.rule_snapshot.as_ref().map(|r| r.actions.len() as u32),
+            step_index: j.steps.iter().filter(|s| is_action(s)).count() as u32,
+            step_count: j.rule_snapshot.as_ref().and_then(|r| step_count(&r.flow)),
             frozen: j.rule_snapshot.is_some(),
         }
     }
+}
+
+/// Number of actions of a flow with a single way through: at most one branch, and one link per step.
+fn step_count(flow: &Flow) -> Option<u32> {
+    let actions = flow.actions().count();
+    let forks = flow
+        .edges
+        .iter()
+        .enumerate()
+        .any(|(i, e)| flow.edges[..i].iter().any(|o| o.from == e.from));
+    (!forks && flow.nodes.len() - actions <= 1).then_some(actions as u32)
 }
 
 fn lost_if_untouched(changed: usize, id: i64) -> Result<(), StoreError> {
@@ -625,13 +722,13 @@ impl Store {
     /// the target but before `step_done` leaves a target with the input's dates).
     pub fn engine_outputs(&self) -> Result<HashSet<String>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT step_index, current_path, produced, step_intent FROM jobs
+            "SELECT steps, current_path, produced, step_intent FROM jobs
              WHERE step_index > 0 OR step_intent IS NOT NULL",
         )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
@@ -639,9 +736,10 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut keys = HashSet::new();
-        for (step_index, current, produced, intent) in rows {
-            // At step 0 the current path is still the file itself.
-            if step_index > 0 {
+        for (steps, current, produced, intent) in rows {
+            // Before any action the current path is still the file itself.
+            let steps: Vec<StepRecord> = serde_json::from_str(&steps)?;
+            if steps.iter().any(is_action) {
                 keys.insert(path_key(Path::new(&current)));
             }
             let produced: Vec<PathBuf> = serde_json::from_str(&produced)?;
@@ -671,7 +769,9 @@ impl Store {
             return Err(StoreError::AlreadyQueued);
         }
         let job_intent_action = job.step_intent.as_ref().map(|i| i.action.clone());
-        let snapshot = if job.step_index == 0 && job.step_intent.is_none() {
+        // Crossed branches are no progress: they are forgotten, and crossed again.
+        let restart = !job.steps.iter().any(is_action) && job.step_intent.is_none();
+        let snapshot = if restart {
             // Nothing started: the rule is selected again with today's rules.
             None
         } else {
@@ -684,11 +784,14 @@ impl Store {
                 },
                 None => None,
             };
-            let n = job.step_index;
             match (current, job.rule_snapshot) {
                 (Some(current), Some(frozen))
-                    if current.actions.get(..n).is_some()
-                        && current.actions.get(..n) == frozen.actions.get(..n) =>
+                    if same_walk(
+                        &current.flow,
+                        &frozen.flow,
+                        &job.steps,
+                        job.step_intent.as_ref(),
+                    ) =>
                 {
                     Some(current)
                 }
@@ -699,7 +802,9 @@ impl Store {
             // `first_started_at` is cleared: the new run is dated by its own first claim.
             "UPDATE jobs SET state = 'queued', attempts = 0, next_attempt_at = ?2, last_error = NULL,
                     owner = NULL, rule_snapshot = ?3, first_started_at = NULL, updated_at = ?2,
-                    step_intent = CASE WHEN ?4 THEN NULL ELSE step_intent END
+                    step_intent = CASE WHEN ?4 THEN NULL ELSE step_intent END,
+                    steps = CASE WHEN ?5 THEN '[]' ELSE steps END,
+                    step_index = CASE WHEN ?5 THEN 0 ELSE step_index END
              WHERE id = ?1",
             params![
                 id,
@@ -709,7 +814,8 @@ impl Store {
                 matches!(
                     job_intent_action,
                     Some(Action::RunScript { .. })
-                )
+                ),
+                restart
             ],
         )?;
         tx.commit()?;
