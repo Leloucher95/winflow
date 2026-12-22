@@ -2,7 +2,7 @@
 //! graph editor reuses for each branch (spec §14.3).
 
 use crate::actions::{apply_step, ActionContext, ActionError, StepEnv};
-use crate::conditions::{matches, FileFacts};
+use crate::conditions::FileFacts;
 use crate::flow::{choose, Flow, Node, NodeKind, BRANCH, OUT, TRIGGER};
 use crate::journal::{unique_token, Journal, NoJournal, StepIntent};
 use crate::model::{Action, Rule, Trigger};
@@ -131,8 +131,18 @@ pub fn run_chain_with(
     ctx: &ActionContext,
     on_target: &dyn Fn(&Path),
 ) -> ChainOutcome {
+    run_fresh(&Flow::line(actions.to_vec()), start, ctx, on_target)
+}
+
+/// The whole flow on `start`, outside the durable queue.
+fn run_fresh(
+    flow: &Flow,
+    start: &Path,
+    ctx: &ActionContext,
+    on_target: &dyn Fn(&Path),
+) -> ChainOutcome {
     run_flow_durable(
-        &Flow::line(actions.to_vec()),
+        flow,
         ChainState {
             next_index: 0,
             current: start.to_path_buf(),
@@ -341,7 +351,7 @@ fn stop(outcome: &mut ChainOutcome, e: &ActionError) {
     outcome.transient = e.is_transient();
 }
 
-/// Evaluates the rule's conditions on `path`, then runs its actions.
+/// Sends `path` down the rule's flow; `Skipped` when it reaches no action.
 pub fn run_rule(rule: &Rule, path: &Path, ctx: &ActionContext) -> RunReport {
     run_rule_with(rule, path, ctx, &|_| {})
 }
@@ -373,9 +383,9 @@ pub fn run_rule_with(
             report.status = RunStatus::Failed;
             report.error = Some(format!("Lecture du fichier impossible : {e}"));
         }
-        Ok(facts) if !matches(rule.match_mode, &rule.conditions, &facts) => {}
+        Ok(facts) if !rule.flow.takes(&facts) => {}
         Ok(_) => {
-            let chain = run_chain_with(&rule.actions, path, ctx, on_target);
+            let chain = run_fresh(&rule.flow, path, ctx, on_target);
             report.status = if chain.error.is_some() {
                 RunStatus::Failed
             } else {

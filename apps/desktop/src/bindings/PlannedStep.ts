@@ -6,7 +6,7 @@
  */
 export type PlannedStep = { 
 /**
- * `Action::kind()`.
+ * `Action::kind()`, or `branch` for a crossed branch (then the file stays where it is).
  */
 action: string, input: string, 
 /**
@@ -16,4 +16,12 @@ target: string,
 /**
  * Path handed to the next action (spec §6.2: `Copy` hands the original on).
  */
-next: string, note: string | null, };
+next: string, note: string | null, 
+/**
+ * The flow node this step stands for; `None` outside a flow.
+ */
+nodeId: string | null, 
+/**
+ * A crossed branch only: the port taken, and its label.
+ */
+port: string | null, label: string | null, };

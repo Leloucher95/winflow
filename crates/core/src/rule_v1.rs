@@ -1,7 +1,7 @@
 //! Rules as v0.3 stored them (`schemaVersion` 1): one trigger, one list of conditions, one list of actions.
 
 use crate::flow::{Case, Check, Edge, Flow, Node, NodeKind, OUT, TRIGGER};
-use crate::model::{Action, Condition, MatchMode, Trigger};
+use crate::model::{Action, Condition, MatchMode, Rule, Trigger};
 use serde::Deserialize;
 
 /// Label of the only case of a converted rule.
@@ -52,5 +52,28 @@ impl RuleV1 {
         };
         flow.append("n1", "c1", actions);
         flow
+    }
+}
+
+impl From<RuleV1> for Rule {
+    fn from(r: RuleV1) -> Rule {
+        let flow = RuleV1::into_flow(&r.trigger, r.match_mode, r.conditions, r.actions);
+        Rule {
+            id: r.id,
+            name: r.name,
+            enabled: r.enabled,
+            trigger: r.trigger,
+            flow,
+        }
+    }
+}
+
+/// A whole rule as JSON, in today's shape or in v0.3's (which carried no version).
+pub fn rule_from_json(json: &str) -> Result<Rule, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    if value.get("flow").is_some() {
+        serde_json::from_value(value)
+    } else {
+        serde_json::from_value::<RuleV1>(value).map(Rule::from)
     }
 }

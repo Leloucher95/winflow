@@ -9,7 +9,11 @@ pub fn folder() -> PathBuf {
 }
 
 pub fn sample_rule() -> Rule {
-    Rule {
+    sample_v1().into()
+}
+
+pub fn sample_v1() -> RuleV1 {
+    RuleV1 {
         id: None,
         name: "Factures".into(),
         enabled: true,
@@ -115,5 +119,13 @@ pub fn tri(photos: &std::path::Path) -> Flow {
             edge("photo", "out", "fin"),
             edge("nom", "out", "fin"),
         ],
+    }
+}
+
+/// Watches [`folder`] with this flow.
+pub fn flow_rule(flow: Flow) -> Rule {
+    Rule {
+        flow,
+        ..sample_rule()
     }
 }

@@ -132,7 +132,7 @@ impl From<ConvertError> for ActionError {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PlannedStep {
-    /// `Action::kind()`.
+    /// `Action::kind()`, or `branch` for a crossed branch (then the file stays where it is).
     pub action: String,
     pub input: PathBuf,
     /// Where the effect lands: new name, destination, PDF.
@@ -140,6 +140,11 @@ pub struct PlannedStep {
     /// Path handed to the next action (spec §6.2: `Copy` hands the original on).
     pub next: PathBuf,
     pub note: Option<String>,
+    /// The flow node this step stands for; `None` outside a flow.
+    pub node_id: Option<String>,
+    /// A crossed branch only: the port taken, and its label.
+    pub port: Option<String>,
+    pub label: Option<String>,
 }
 
 pub const NOTE_UNCHANGED_NAME: &str = "Nom inchangé";
@@ -171,6 +176,9 @@ pub fn plan_action(
         target,
         next,
         note,
+        node_id: None,
+        port: None,
+        label: None,
     };
 
     Ok(match action {

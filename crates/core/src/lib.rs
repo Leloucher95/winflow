@@ -28,4 +28,4 @@ pub use flow::{
 pub use journal::{partial_path, unique_token, IntentPhase, Journal, NoJournal, StepIntent};
 pub use model::{Action, Condition, Day, MatchMode, PowerMode, Rule, Trigger};
 pub use reconcile::{identical, reconcile, Reconciled};
-pub use rule_v1::RuleV1;
+pub use rule_v1::{rule_from_json, RuleV1};

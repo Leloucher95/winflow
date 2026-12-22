@@ -1,9 +1,10 @@
 //! A rule's flow (spec §14): nodes linked from the trigger. A file always walks a single path: a branch picks
 //! exactly one of its ports, so a run stays a linear list of steps.
 
-use crate::conditions::{evaluate, FileFacts};
+use crate::conditions::{matches, FileFacts};
 use crate::model::{Action, Condition, MatchMode, PowerMode};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use ts_rs::TS;
 
 /// `Edge::from` of the link that leaves the trigger.
@@ -90,12 +91,6 @@ impl From<Condition> for Check {
     }
 }
 
-impl Check {
-    fn holds(&self, facts: &FileFacts) -> bool {
-        evaluate(&self.condition, facts) != self.negate
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -109,10 +104,7 @@ pub struct Edge {
 pub fn choose<'a>(cases: &'a [Case], facts: &FileFacts) -> (&'a str, &'a str) {
     cases
         .iter()
-        .find(|c| match c.match_mode {
-            MatchMode::All => c.conditions.iter().all(|k| k.holds(facts)),
-            MatchMode::Any => c.conditions.iter().any(|k| k.holds(facts)),
-        })
+        .find(|c| matches(c.match_mode, &c.conditions, facts))
         .map_or((ELSE, ELSE_LABEL), |c| (&c.id, &c.label))
 }
 
@@ -177,6 +169,31 @@ impl Flow {
             }
         }
         false
+    }
+
+    /// Every node after all those that lead to it; `None` if the links form a loop.
+    pub(crate) fn sorted(&self) -> Option<Vec<&Node>> {
+        let mut incoming: HashMap<&str, usize> = HashMap::new();
+        for e in self.edges.iter().filter(|e| e.from != TRIGGER) {
+            *incoming.entry(&e.to).or_default() += 1;
+        }
+        let mut sorted: Vec<&Node> = self
+            .nodes
+            .iter()
+            .filter(|n| !incoming.contains_key(n.id.as_str()))
+            .collect();
+        let mut at = 0;
+        while let Some(node) = sorted.get(at).copied() {
+            at += 1;
+            for e in self.edges.iter().filter(|e| e.from == node.id) {
+                let left = incoming.entry(&e.to).or_default();
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    sorted.extend(self.node(&e.to));
+                }
+            }
+        }
+        (sorted.len() == self.nodes.len()).then_some(sorted)
     }
 
     /// The rule's only `Power` action, wherever it is.

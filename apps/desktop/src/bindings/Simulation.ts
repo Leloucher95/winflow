@@ -3,7 +3,7 @@ import type { PlannedStep } from "./PlannedStep";
 
 export type Simulation = { file: string, 
 /**
- * Whether the conditions hold for this file.
+ * Whether the file reaches an action. When it does not, `steps` still lists the branches it crossed.
  */
 matched: boolean, steps: Array<PlannedStep>, 
 /**
