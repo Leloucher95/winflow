@@ -15,6 +15,16 @@ use ts_rs::TS;
 use winflow_core::PowerMode;
 
 pub const SOCKET_NAME: &str = "winflow-agent";
+/// The socket to use: `WINFLOW_SOCKET` lets a test profile run beside the real agent of the machine.
+pub fn socket_name() -> String {
+    socket_name_from(std::env::var("WINFLOW_SOCKET").ok())
+}
+
+pub fn socket_name_from(env: Option<String>) -> String {
+    env.filter(|name| !name.is_empty())
+        .unwrap_or_else(|| SOCKET_NAME.to_string())
+}
+
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -102,7 +112,7 @@ impl From<io::Error> for IpcError {
 
 /// Sends `req` to the running agent.
 pub async fn request(req: &Request) -> Result<Response, IpcError> {
-    request_on(SOCKET_NAME, req).await
+    request_on(&socket_name(), req).await
 }
 
 /// Sends `req` to the server listening on `name`; gives up after 2 s.
@@ -112,7 +122,7 @@ pub async fn request_on(name: &str, req: &Request) -> Result<Response, IpcError>
 
 /// Like [`request`], with a caller-chosen timeout (an undo moves files: it can take longer than 2 s).
 pub async fn request_with_timeout(req: &Request, timeout: Duration) -> Result<Response, IpcError> {
-    request_on_with_timeout(SOCKET_NAME, req, timeout).await
+    request_on_with_timeout(&socket_name(), req, timeout).await
 }
 
 async fn request_on_with_timeout(

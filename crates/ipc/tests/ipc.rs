@@ -124,3 +124,11 @@ async fn shutdown_stops_server() {
     assert!(matches!(result, Ok(Ok(Ok(())))), "{result:?}");
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn socket_name_follows_the_environment() {
+    use winflow_ipc::{socket_name_from, SOCKET_NAME};
+    assert_eq!(socket_name_from(None), SOCKET_NAME);
+    assert_eq!(socket_name_from(Some("".into())), SOCKET_NAME);
+    assert_eq!(socket_name_from(Some("recette".into())), "recette");
+}
