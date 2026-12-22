@@ -434,6 +434,12 @@ export function stepLabel(kind: string): string {
   return kind in ACTION_KINDS ? ACTION_KINDS[kind as ActionType].stepLabel : kind;
 }
 
+/** Its icon; an action this version does not know gets the script's. */
+export function stepIcon(kind: string): LucideIcon {
+  if (kind === "branch") return BRANCH_KIND.icon;
+  return kind in ACTION_KINDS ? ACTION_KINDS[kind as ActionType].icon : TerminalIcon;
+}
+
 /** « Quand », « Si » or « Alors »: the color a step has everywhere. */
 export type Tone = "when" | "if" | "then";
 
