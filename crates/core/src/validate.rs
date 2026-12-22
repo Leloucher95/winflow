@@ -138,6 +138,16 @@ fn link_errors(flow: &Flow) -> Vec<String> {
         .collect()
 }
 
+/// Not filled in: always false, or always true once negated.
+fn is_blank(condition: &Condition) -> bool {
+    match condition {
+        Condition::Extension { any_of } => any_of.is_empty(),
+        Condition::NameContains { text, .. } => text.is_empty(),
+        Condition::NameGlob { pattern } => pattern.is_empty(),
+        Condition::SizeAtLeast { .. } | Condition::SizeAtMost { .. } => false,
+    }
+}
+
 /// The most PDF conversions one file can meet. The flow has no loop.
 fn conversions_on_a_path(flow: &Flow) -> usize {
     let mut most: HashMap<&str, usize> = HashMap::new();
@@ -248,6 +258,12 @@ impl Rule {
         }
         for case in cases.iter().filter(|c| c.conditions.is_empty()) {
             errors.push(format!("Le cas « {} » n'a aucune condition.", case.label));
+        }
+        for case in cases
+            .iter()
+            .filter(|c| c.conditions.iter().any(|k| is_blank(&k.condition)))
+        {
+            errors.push(format!("Le cas « {} » a une condition vide.", case.label));
         }
 
         if self.trigger.is_system() {

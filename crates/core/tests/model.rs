@@ -531,6 +531,29 @@ fn validate_rejects_a_case_without_name_or_condition() {
     );
 }
 
+/// Blank, it would always be false (or, negated or as an empty text, always true): files would go astray silently.
+#[test]
+fn validate_rejects_a_blank_condition() {
+    let blank = [
+        Condition::Extension { any_of: vec![] },
+        Condition::NameContains {
+            text: String::new(),
+            case_sensitive: false,
+        },
+        Condition::NameGlob {
+            pattern: String::new(),
+        },
+    ];
+    for condition in blank {
+        let mut r = tri_rule();
+        let NodeKind::Branch { cases } = &mut r.flow.nodes[0].kind else {
+            panic!("a branch comes first");
+        };
+        cases[1].conditions = vec![condition.into()];
+        assert_eq!(errors(&r), ["Le cas « Factures » a une condition vide."]);
+    }
+}
+
 #[test]
 fn validate_rejects_a_flow_without_action() {
     let r = flow_rule(Flow {

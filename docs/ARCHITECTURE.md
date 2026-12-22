@@ -156,6 +156,7 @@ Messages en français, renvoyés tels quels à l'UI :
 | tout lien mène à une étape connue | `Un lien mène à une étape inconnue.` |
 | chaque cas a un nom | `Donnez un nom à chaque cas.` |
 | chaque cas a au moins une condition | `Le cas « {cas} » n'a aucune condition.` |
+| pas de condition vide (extensions, texte ou motif) ; refusée à l'enregistrement seulement, une règle de la v0.3 qui en a une continue de tourner | `Le cas « {cas} » a une condition vide.` |
 | une seule action `Power` | `Une seule action « Éteindre / redémarrer / veille » par règle.` |
 | règle système : pas d'embranchement | `Cette règle ne porte sur aucun fichier : l'embranchement n'est pas possible.` |
 | destination Move/Copy absolue | `La destination doit être un chemin absolu.` |
@@ -418,7 +419,7 @@ Le fichier de travail `P` porte un nom déterministe (`.winflow-{job}-{étape}.p
 - **Historique**, en haut : section « En file d'attente » (jobs `queued` et `running`, du plus ancien au plus récent) : nom du fichier, règle (figée, sinon « — »), et un état : « En attente », « Attente de fin d'écriture », « En cours (étape k/n) », ou « Nouvel essai à HH:MM (n/5) » suivi de la dernière erreur. Section masquée quand la file est vide.
 - **« Réessayer »** sur une exécution échouée dont le job existe encore, est `failed` ou `dead`, et dont c'est la dernière exécution. Commande Tauri `retry_job(job_id)`, dans une transaction : refusée si un job actif existe déjà pour ce fichier (« Ce fichier est déjà en file d'attente. ») ; sinon `queued`, `attempts = 0`, `next_attempt_at` = maintenant, `last_error = NULL`, `first_started_at = NULL` : le nouvel essai est daté de sa propre première prise en charge. Version de la règle :
   - aucune **action** terminée ni commencée : les embranchements traversés sont oubliés, `rule_snapshot = NULL`, la sélection est refaite avec les règles du moment (stabilité comprise) ;
-  - sinon : si la règle existe encore et que les actions déjà faites et les liens suivis y sont **identiques** à ceux de la version figée (les conditions d'un embranchement déjà traversé ne comptent pas : le fichier l'a passé), la version actuelle devient la version figée (une correction de la règle s'applique aux étapes restantes) ; sinon la version figée est gardée. La chaîne reprend à `step_index`, sur `current_path`, après réconciliation.
+  - sinon : si la règle existe encore et que les actions déjà faites et les liens suivis y sont **identiques** à ceux de la version figée (les conditions d'un embranchement déjà traversé ne comptent pas : le fichier l'a passé ; mais la sortie prise doit encore exister), la version actuelle devient la version figée (une correction de la règle s'applique aux étapes restantes) ; sinon la version figée est gardée. La chaîne reprend à `step_index`, sur `current_path`, après réconciliation.
 - **« Exécuter maintenant »** (`run_now`) : aucun IPC vers l'agent. Comme « Réessayer », la commande écrit les jobs en base ; la boucle les voit au plus tard 2 s après, ou au prochain démarrage si l'agent est arrêté.
 - Commandes Tauri : `list_jobs()` → `Vec<JobRow>` (jobs actifs) ; `list_runs` renvoie aussi `jobId` et `canRetry`. Types générés par `ts-rs`.
 

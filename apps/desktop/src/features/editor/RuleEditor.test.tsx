@@ -11,6 +11,8 @@ vi.mock("../../api", () => ({
   previewTemplate: vi.fn(),
   converterName: vi.fn(),
   simulateRule: vi.fn(),
+  onWindowClose: vi.fn(async () => () => {}),
+  closeWindow: vi.fn(),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
@@ -136,6 +138,28 @@ test("le déclencheur ne se supprime pas", async () => {
   fireEvent.click(step(/^Fichier arrivé/));
   await userEvent.keyboard("{Delete}");
   expect(steps()).toBe(2);
+});
+
+test("Suppr sur un bouton du panneau ne supprime pas l'étape", async () => {
+  await setup(ruleWith(tri()));
+  fireEvent.click(step(/^Embranchement/));
+  screen.getByRole("button", { name: "Retirer jpg" }).focus();
+  await userEvent.keyboard("{Delete}");
+  expect(steps()).toBe(5);
+});
+
+test("fermer la fenêtre avec des changements demande confirmation", async () => {
+  await setup(ruleWith(line(notify)));
+  expect(mocked.onWindowClose).not.toHaveBeenCalled(); // nothing to lose: the window just closes
+  await userEvent.type(screen.getByLabelText("Nom de la règle"), "!");
+  const reload = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(reload);
+  expect(reload.defaultPrevented).toBe(true);
+  await wait(async () => mocked.onWindowClose.mock.lastCall![0]());
+  expect(await screen.findByText("Quitter sans enregistrer ?")).toBeInTheDocument();
+  await click("Quitter");
+  expect(mocked.closeWindow).toHaveBeenCalledOnce();
+  expect(onCancel).not.toHaveBeenCalled();
 });
 
 test("quitter avec des changements demande confirmation", async () => {

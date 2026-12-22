@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { ArrowLeftIcon, PlayIcon, XIcon } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { converterName, saveRule, simulateRule } from "../../api";
+import { closeWindow, converterName, onWindowClose, saveRule, simulateRule } from "../../api";
 import type { Rule } from "../../bindings/Rule";
 import type { Simulation } from "../../bindings/Simulation";
 import {
@@ -30,6 +30,10 @@ import { TestResult } from "./TestResult";
 /** What the panel shows: a step to set, a place where to add one, or nothing. */
 type PanelView = { step: string } | { add: PortRef } | null;
 
+/** On the canvas, or nowhere: elsewhere Suppr belongs to what has the focus. */
+const onCanvas = (target: EventTarget | null) =>
+  target === document.body || (target instanceof Element && target.closest(".react-flow") !== null);
+
 const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.matches("input:not([type=radio]):not([type=checkbox]), textarea") || target.isContentEditable);
 
@@ -51,7 +55,8 @@ export function RuleEditor({
   const { state: rule, dispatch, undo, redo, dirty } = useUndoable(ruleDraftReducer, initial ?? emptyRule(), mergeKey);
   const [view, setView] = useState<PanelView>(initial ? null : { step: TRIGGER });
   const [saving, setSaving] = useState(false);
-  const [leaving, setLeaving] = useState(false);
+  /** What the person is leaving with unsaved changes: the editor, or Winflow. */
+  const [leaving, setLeaving] = useState<"editor" | "window" | null>(null);
   /** Problems show once a save (or a test) has been tried, then follow the draft. */
   const [checked, setChecked] = useState(false);
   /** Refusals of the backend, for the draft it was given. */
@@ -112,7 +117,7 @@ export function RuleEditor({
       if (e.key === "Escape") return setView(null);
       if (isTyping(e.target)) return; // the field's own deletion and undo
       const key = e.key.toLowerCase();
-      if (e.key === "Delete" && selected !== null && selected !== TRIGGER) removeStep(selected);
+      if (e.key === "Delete" && onCanvas(e.target) && selected !== null && selected !== TRIGGER) removeStep(selected);
       else if (e.ctrlKey && (key === "y" || (key === "z" && e.shiftKey))) redo();
       else if (e.ctrlKey && key === "z") undo();
       else return;
@@ -121,6 +126,17 @@ export function RuleEditor({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [leaving, selected, removeStep, undo, redo]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const listening = onWindowClose(() => setLeaving("window"));
+    const onReload = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", onReload);
+    return () => {
+      void listening.then((stop) => stop());
+      window.removeEventListener("beforeunload", onReload);
+    };
+  }, [dirty]);
 
   function add(kind: StepKind, at: PortRef) {
     const id = freshId(rule.flow);
@@ -169,7 +185,7 @@ export function RuleEditor({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <header className="flex items-center gap-3 border-b px-3 py-2">
-        <Button type="button" variant="ghost" size="icon" aria-label="Retour aux règles" onClick={() => (dirty ? setLeaving(true) : onCancel())}>
+        <Button type="button" variant="ghost" size="icon" aria-label="Retour aux règles" onClick={() => (dirty ? setLeaving("editor") : onCancel())}>
           <ArrowLeftIcon aria-hidden="true" />
         </Button>
         <Input
@@ -267,7 +283,7 @@ export function RuleEditor({
         )}
       </div>
 
-      <AlertDialog open={leaving} onOpenChange={setLeaving}>
+      <AlertDialog open={leaving !== null} onOpenChange={(open) => !open && setLeaving(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Quitter sans enregistrer ?</AlertDialogTitle>
@@ -275,7 +291,10 @@ export function RuleEditor({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Continuer l'édition</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={onCancel}>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => (leaving === "window" ? void closeWindow() : onCancel())}
+            >
               Quitter
             </AlertDialogAction>
           </AlertDialogFooter>

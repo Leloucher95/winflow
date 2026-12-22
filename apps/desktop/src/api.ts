@@ -1,6 +1,7 @@
 // Typed wrappers around the Tauri commands (src-tauri/src/commands.rs).
 // Types come only from ts-rs (src/bindings), never written by hand.
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { AgentStatus } from "./bindings/AgentStatus";
 import type { Rule } from "./bindings/Rule";
 import type { LastRun } from "./bindings/LastRun";
@@ -36,6 +37,16 @@ export const startAgent = () => invoke<void>("start_agent");
 
 /** Windows toast « Agent Winflow arrêté », shown when the UI sees a running agent stop. */
 export const notifyAgentStopped = () => invoke<void>("notify_agent_stopped");
+
+/** Calls `ask` instead of closing when the person closes the window. Returns how to stop. */
+export const onWindowClose = (ask: () => void) =>
+  getCurrentWindow().onCloseRequested((event) => {
+    event.preventDefault();
+    ask();
+  });
+
+/** Closes the window without asking. */
+export const closeWindow = () => getCurrentWindow().destroy();
 
 /** Cancels the pending system action. Rejects with the agent's message if none is pending. */
 export const cancelPower = () => invoke<void>("cancel_power");

@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import { emptyRule } from "./rules";
+import type { Condition } from "../bindings/Condition";
 import type { Rule } from "../bindings/Rule";
 import { act, branch, edge, ext, line, move, ruleWith, tri } from "../test/flows";
 import { isAbsoluteWindowsPath, validateRule } from "./validate";
@@ -145,6 +146,20 @@ test("cas sans nom ou sans condition", () => {
     { nodeId: "n1", message: "Donnez un nom à chaque cas." },
     { nodeId: "n1", message: "Le cas « Factures » n'a aucune condition." },
   ]);
+});
+
+test("une condition vide est refusée : elle serait toujours fausse, ou toujours vraie", () => {
+  const blank: Condition[] = [
+    { type: "extension", anyOf: [] },
+    { type: "nameContains", text: "", caseSensitive: false },
+    { type: "nameGlob", pattern: "" },
+  ];
+  for (const condition of blank) {
+    const flow = line(move("C:\\a"));
+    flow.nodes.push(branch("b", [["c1", "Images", condition]]));
+    flow.edges = [edge("trigger", "out", "b"), edge("b", "c1", "n1")];
+    expect(problems(flow)).toEqual([{ nodeId: "b", message: "Le cas « Images » a une condition vide." }]);
+  }
 });
 
 test("un embranchement demande un fichier", () => {

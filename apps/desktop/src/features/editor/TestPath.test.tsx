@@ -13,6 +13,7 @@ vi.mock("../../api", () => ({
   saveRule: vi.fn(),
   previewTemplate: vi.fn(),
   converterName: vi.fn(),
+  onWindowClose: vi.fn(async () => () => {}),
   simulateRule: vi.fn(),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));

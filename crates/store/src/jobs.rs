@@ -11,7 +11,7 @@ use std::str::FromStr;
 use ts_rs::TS;
 use winflow_core::engine::{is_action, RunReport, StepRecord};
 use winflow_core::paths::path_key;
-use winflow_core::{rule_from_json, Action, Flow, NodeKind, Rule, StepIntent, OUT, TRIGGER};
+use winflow_core::{rule_from_json, Action, Flow, NodeKind, Rule, StepIntent, ELSE, OUT, TRIGGER};
 
 /// Attempts (claims) allowed before a job is `dead` (spec §6.6.4).
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -196,7 +196,8 @@ fn left_in_place(key: &str, steps: &[StepRecord], rule: Option<&Rule>) -> bool {
 }
 
 /// Whether `current` still leads a file through the steps `frozen` recorded: same actions, same links, up to
-/// the started step if there is one. Conditions may have changed: the file already went through.
+/// the started step if there is one. Conditions may have changed: the file already went through. The output the
+/// walk stopped at must still exist, or the rest would be an empty run that looks like a success.
 fn same_walk(
     current: &Flow,
     frozen: &Flow,
@@ -224,8 +225,12 @@ fn same_walk(
         }
         (from, port) = (id, step.port.as_deref().unwrap_or(OUT));
     }
+    let stands = match current.node(from).map(|n| &n.kind) {
+        Some(NodeKind::Branch { cases }) => port == ELSE || cases.iter().any(|c| c.id == port),
+        _ => port == OUT,
+    };
     match intent.map(|i| i.node_id.as_deref()) {
-        None => true,
+        None => stands,
         Some(id) => id.is_some_and(|id| leads(from, port, id)),
     }
 }

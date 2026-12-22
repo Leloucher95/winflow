@@ -1,5 +1,6 @@
 // Client-side mirror of `Rule::validate` (spec §5.2), for instant feedback. The store validates again on save
 // (templates and glob patterns are only checked there).
+import type { Condition } from "../bindings/Condition";
 import type { Flow } from "../bindings/Flow";
 import type { Rule } from "../bindings/Rule";
 import { isSystemTrigger } from "./defaults";
@@ -38,6 +39,13 @@ function secondConversion(flow: Flow): string | undefined {
   return flow.nodes.find((n) => own(n.id) === 1 && upTo(n.id) > 1)?.id;
 }
 
+/** Not filled in: always false, or always true once negated. */
+function isBlank(c: Condition): boolean {
+  if (c.type === "extension") return c.anyOf.length === 0;
+  if (c.type === "nameContains") return c.text === "";
+  return c.type === "nameGlob" && c.pattern === "";
+}
+
 export function validateRule(rule: Rule): Problem[] {
   const problems: Problem[] = [];
   const add = (nodeId: string | null, message: string) => problems.push({ nodeId, message });
@@ -74,6 +82,9 @@ export function validateRule(rule: Rule): Problem[] {
   for (const { id, cases } of branches) {
     if (cases.some((c) => c.label.trim() === "")) add(id, "Donnez un nom à chaque cas.");
     for (const c of cases) if (c.conditions.length === 0) add(id, `Le cas « ${c.label} » n'a aucune condition.`);
+    for (const c of cases) {
+      if (c.conditions.some(({ condition }) => isBlank(condition))) add(id, `Le cas « ${c.label} » a une condition vide.`);
+    }
   }
 
   if (system) {

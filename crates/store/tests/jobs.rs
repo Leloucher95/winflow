@@ -1427,6 +1427,52 @@ fn retry_keeps_the_frozen_rule_when_a_walked_node_or_link_changed() {
     }
 }
 
+/// Resuming at an output that is gone would end the run at once, as a success, with the file left unprocessed.
+#[test]
+fn retry_keeps_the_frozen_rule_when_the_output_taken_last_is_gone() {
+    let edit_case = |edit: fn(&mut Case)| {
+        let store = Store::open_in_memory().unwrap();
+        // trigger → nom (rename) → b: « Photos » → photo
+        let mut rule = forked();
+        rule.flow.nodes.retain(|n| n.id != "autre");
+        for (edge, (from, port, to)) in rule.flow.edges.iter_mut().zip([
+            ("trigger", "out", "nom"),
+            ("nom", "out", "b"),
+            ("b", "c1", "photo"),
+        ]) {
+            (edge.from, edge.port, edge.to) = (from.into(), port.into(), to.into());
+        }
+        rule.flow.edges.truncate(3);
+        let frozen = store.save_rule(&rule).unwrap();
+        let id = running(&store, "a.jpg");
+        store.freeze_rule(id, "w", &frozen, t0()).unwrap();
+        let branch = StepRecord {
+            port: Some("c1".into()),
+            ..crossed("x_a.jpg")
+        };
+        for s in [step_on("nom", "rename", "a.jpg", "x_a.jpg"), branch] {
+            let next = s.output.clone().unwrap();
+            store.record_step(id, "w", &s, &[], &next, t0()).unwrap();
+        }
+        store
+            .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+            .unwrap();
+        let mut edited = frozen.clone();
+        for node in &mut edited.flow.nodes {
+            if let NodeKind::Branch { cases } = &mut node.kind {
+                edit(&mut cases[0]);
+                edited.flow.edges[2].port = cases[0].id.clone();
+            }
+        }
+        let edited = store.save_rule(&edited).unwrap();
+        store.retry_job(id, t0()).unwrap();
+        let snapshot = store.get_job(id).unwrap().unwrap().rule_snapshot.unwrap();
+        (snapshot == frozen, snapshot == edited)
+    };
+    assert_eq!(edit_case(|c| c.id = "c2".into()), (true, false));
+    assert_eq!(edit_case(|c| c.label = "Images".into()), (false, true));
+}
+
 #[test]
 fn engine_outputs_ignores_crossed_branches() {
     let store = Store::open_in_memory().unwrap();

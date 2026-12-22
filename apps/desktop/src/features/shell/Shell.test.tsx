@@ -18,6 +18,7 @@ vi.mock("../../api", () => ({
   listRuns: vi.fn(),
   listJobs: vi.fn(),
   converterName: vi.fn(),
+  onWindowClose: vi.fn(async () => () => {}),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
