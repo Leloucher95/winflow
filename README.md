@@ -3,7 +3,7 @@
 **L'automatisation de fichiers pour Windows, en local.**
 *Quand* un fichier apparaît dans un dossier, *si* il remplit vos conditions, *alors* Winflow le renomme, le déplace, le copie, le convertit en PDF et vous prévient. En arrière-plan, sans cloud et sans compte.
 
-> **Statut :** v1 implémentée (moteur, agent, interface, simulation, installateur NSIS) ; recette Windows en cours ([docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)). Projet personnel, utilisé au quotidien par son auteur avant tout.
+> **Statut :** v0.4 (canevas et embranchements) ; recette Windows en cours ([docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)). Projet personnel, utilisé au quotidien par son auteur avant tout.
 
 ## Exemple
 
@@ -14,21 +14,25 @@
 - **Local et privé.** Vos fichiers ne quittent jamais votre machine. Aucun compte, aucun réseau en v1.
 - **Sûr par construction.** Winflow n'écrase jamais un fichier, et ne supprime une source qu'après un déplacement ou une conversion réussis.
 - **Fiable sur Windows.** Fichiers temporaires Office, téléchargements partiels, copies lentes de gros fichiers, boucles de renommage : chaque piège connu a son test.
-- **Essayez avant d'activer.** « Tester sur un fichier » montre le chemin exact que produirait une règle, sans rien modifier.
+- **Essayez avant d'activer.** « Tester » allume dans le canevas le chemin exact que suivrait un fichier, sans rien modifier.
 - **Tourne sans l'interface.** L'agent vit en arrière-plan ; l'application ne sert qu'à éditer les règles et consulter l'historique.
 
-## Ce que fait la v1
+## Ce que fait Winflow
 
 | | |
 |---|---|
-| **Quand** | un fichier apparaît dans un dossier (créé, déplacé ou renommé vers), sous-dossiers en option |
-| **Si** | extension, nom contient, motif de nom, taille min / max, en « toutes » ou « au moins une » |
-| **Alors** | renommer (gabarits `{date}`, `{name}`…), déplacer, copier, convertir en PDF (Word ou LibreOffice), notifier |
-| **Interface** | éditeur Quand / Si / Alors, aperçu du renommage, simulation, historique, état de l'agent |
+| **Quand** | un fichier apparaît dans un dossier (créé, déplacé ou renommé vers), sous-dossiers en option ; à une heure donnée ; quand le PC est inactif |
+| **Si** | des embranchements à plusieurs cas, qui peuvent se rejoindre : extension, nom contient, motif de nom, taille min / max, ou leur contraire, en « toutes » ou « au moins une », et une sortie « Sinon » |
+| **Alors** | renommer (gabarits `{date}`, `{name}`…), changer l'extension, déplacer, copier, convertir en PDF (Word ou LibreOffice), notifier, exécuter un script PowerShell, éteindre / redémarrer / mettre en veille |
+| **Interface** | canevas de nœuds, test sur un fichier réel, historique qui montre le trajet de chaque fichier, annulation d'une exécution, « Exécuter maintenant », état de l'agent |
 
 ## Et ensuite
 
-Éditeur graphique en nœuds avec branchements, déclencheurs planifiés, annulation d'une exécution, puis **extensions et partage de workflows** (relecture et signature par l'administrateur). La v1 est conçue pour accueillir tout cela sans migration douloureuse : voir les chapitres 13 à 15 de la spécification.
+Dossiers dynamiques, nouvelles conditions et actions, puis **extensions et partage de workflows** (relecture et signature par l'administrateur). Voir les chapitres 13 à 15 de la spécification.
+
+## Passer de la v0.3 à la v0.4
+
+Vos règles s'ouvrent telles quelles dans le canevas et se comportent comme avant. **Il n'y a pas de retour en arrière :** dès qu'une règle est enregistrée en v0.4, la v0.3 ne sait plus lire la base. Winflow en garde donc une copie, faite juste avant : `%APPDATA%\Winflow\winflow-avant-0.4.db`. Pour revenir à la v0.3, quittez l'agent et Winflow, supprimez `winflow.db-wal` et `winflow.db-shm`, puis remplacez `winflow.db` par cette copie.
 
 ## Documents
 
@@ -46,7 +50,7 @@ crates/store     SQLite : règles + historique
 crates/ipc       UI ⇄ agent via named pipe (Ping / Status / Reload)
 crates/platform  Windows : toasts, démarrage auto, conversion Word/LibreOffice
 crates/agent     processus en arrière-plan : surveillance, filtre, stabilité, exécution
-apps/desktop     Tauri 2 + React/TS : éditeur Quand/Si/Alors, historique, état de l'agent
+apps/desktop     Tauri 2 + React/TS : canevas, historique, état de l'agent
 ```
 
 L'agent est un **processus utilisateur**, pas un service Windows : un service tournerait en session 0, sans notifications, sans lecteurs réseau et sans Word.
@@ -82,7 +86,7 @@ Données isolées pour le développement : définir `WINFLOW_DATA_DIR` vers un d
 
 Les types TypeScript de `apps/desktop/src/bindings/` sont générés par `ts-rs` lors de `cargo test` : ne jamais les modifier à la main.
 
-## Limites connues (v1)
+## Limites connues
 
 - Lecteurs réseau : la surveillance de fichiers y est peu fiable.
 - Conversion Word : si elle dépasse 120 s, `WINWORD.EXE` peut rester ouvert.
