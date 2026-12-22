@@ -34,6 +34,9 @@ const failed: RunRow = {
   steps: [
     {
       action: "convertToPdf",
+      nodeId: null,
+      port: null,
+      label: null,
       input: "C:\\in\\a.png",
       output: null,
       error: "Aucun convertisseur trouvé : installez Word ou LibreOffice",

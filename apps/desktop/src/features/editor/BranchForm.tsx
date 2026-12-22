@@ -23,7 +23,7 @@ export function BranchForm({ cases, onChange }: { cases: Case[]; onChange: (case
   };
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-sm text-muted-foreground">Le premier cas vrai est suivi, de haut en bas. Si aucun ne l'est, le fichier suit « Sinon ».</p>
+      <p className="text-sm text-muted-foreground">Le premier cas vrai est suivi, de haut en bas. Si aucun ne l'est, le fichier suit « Sinon ».</p>
       {cases.map((c, i) => (
         <CaseForm
           key={c.id}
@@ -120,6 +120,9 @@ function CaseForm({
       })}
 
       <div className="flex flex-wrap gap-1 border-t pt-3" role="group" aria-label="Ajouter une condition">
+        <span className="w-full text-xs text-muted-foreground" aria-hidden="true">
+          Ajouter une condition
+        </span>
         {(Object.keys(CONDITION_KINDS) as ConditionType[]).map((type) => {
           const { short, icon: Icon, create } = CONDITION_KINDS[type];
           return (

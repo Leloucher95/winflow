@@ -4,6 +4,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import * as api from "../../api";
 import type { Rule } from "../../bindings/Rule";
 import { RulesPage } from "./RulesPage";
+import { line, move } from "../../test/flows";
 
 vi.mock("../../api", () => ({
   listRules: vi.fn(),
@@ -27,9 +28,7 @@ const rule: Rule = {
   name: "Factures",
   enabled: true,
   trigger: { type: "fileAppeared", folder: "C:\\Entree", recursive: false },
-  matchMode: "all",
-  conditions: [],
-  actions: [{ type: "move", destination: "C:\\Classes" }],
+  flow: line(move("C:\\Classes")),
 };
 
 test("désactiver une règle appelle setRuleEnabled", async () => {

@@ -13,10 +13,10 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
-import { actionKind } from "../../lib/kinds";
+import { lookOf } from "../../lib/kinds";
 import { triggerSummary } from "../../lib/triggerSummary";
 import { isSystemTrigger } from "../../lib/validate";
-import { RuleEditor } from "./RuleEditor";
+import { RuleEditor } from "../editor/RuleEditor";
 import { RunNowDialog } from "./RunNowDialog";
 
 type Mode = { kind: "list" } | { kind: "edit"; rule?: Rule };
@@ -62,14 +62,16 @@ export function RulesPage() {
 
   if (mode.kind === "edit") {
     return (
-      <RuleEditor
-        initial={mode.rule}
-        onCancel={() => setMode({ kind: "list" })}
-        onDone={() => {
-          setMode({ kind: "list" });
-          refresh();
-        }}
-      />
+      <div className="fixed inset-0 bg-background">
+        <RuleEditor
+          initial={mode.rule}
+          onCancel={() => setMode({ kind: "list" })}
+          onDone={() => {
+            setMode({ kind: "list" });
+            refresh();
+          }}
+        />
+      </div>
     );
   }
 
@@ -93,7 +95,7 @@ export function RulesPage() {
             <div className="flex-1">
               <div className="font-medium">{rule.name}</div>
               <div className="text-sm text-muted-foreground">
-                {triggerSummary(rule.trigger)} → {rule.actions.map((a) => actionKind(a).summary(a)).join(", ")}
+                {triggerSummary(rule.trigger)} → {rule.flow.nodes.map((n) => lookOf(rule, n.id).title).join(", ")}
               </div>
             </div>
             {rule.enabled && rule.id !== null && !isSystemTrigger(rule.trigger) && (

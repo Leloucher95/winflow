@@ -22,6 +22,8 @@
     --color-if-soft: var(--if-soft);
     --color-then: var(--then);
     --color-then-soft: var(--then-soft);
+    --color-walk: var(--walk);
+    --color-walk-soft: var(--walk-soft);
     --color-chart-5: var(--chart-5);
     --color-chart-4: var(--chart-4);
     --color-chart-3: var(--chart-3);
@@ -66,7 +68,7 @@
     --secondary: oklch(0.97 0 0);
     --secondary-foreground: oklch(0.205 0 0);
     --muted: oklch(0.97 0 0);
-    --muted-foreground: oklch(0.556 0 0);
+    --muted-foreground: oklch(0.52 0 0);
     --accent: oklch(0.97 0 0);
     --accent-foreground: oklch(0.205 0 0);
     --destructive: oklch(0.577 0.245 27.325);
@@ -79,6 +81,7 @@
     --chart-4: oklch(0.371 0 0);
     --chart-5: oklch(0.269 0 0);
     --radius: 0.625rem;
+    --canvas: oklch(0.98 0.002 250);
     /* « Quand », « Si », « Alors »: one meaning each, everywhere. */
     --when: oklch(0.46 0.08 195);
     --when-soft: oklch(0.955 0.025 195);
@@ -86,6 +89,9 @@
     --if-soft: oklch(0.955 0.025 295);
     --then: oklch(0.49 0.12 50);
     --then-soft: oklch(0.955 0.03 60);
+    /* The path of the tested file, and « Réussi ». */
+    --walk: oklch(0.47 0.12 150);
+    --walk-soft: oklch(0.96 0.035 150);
     --sidebar: oklch(0.985 0 0);
     --sidebar-foreground: oklch(0.145 0 0);
     --sidebar-primary: oklch(0.205 0 0);
