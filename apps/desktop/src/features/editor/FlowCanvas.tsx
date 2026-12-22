@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type Dispatch } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch } from "react";
 import {
   Background,
   Controls,
@@ -21,7 +21,13 @@ import { InsertContext, StepNodeView, type StepNode } from "./nodes";
 
 const NODE_TYPES = { step: StepNodeView };
 const EDGE_TYPES = { link: FlowEdge };
-const FIT = { padding: { x: "56px", y: "64px" }, maxZoom: 1 } as const;
+/** In a narrow window the panel lies over the canvas (see the editor's `max-[1000px]`): what it hides, in px. */
+const NARROW = 1000;
+const PANEL_WIDTH = 336;
+const MARGIN = 56;
+
+const fit = (hidden: number) =>
+  ({ padding: { left: `${MARGIN}px`, right: `${MARGIN + hidden}px`, y: "64px" }, maxZoom: 1 }) as const;
 
 const ARIA = {
   "node.a11yDescription.default": "Entrée ouvre le réglage de l'étape, Suppr la retire.",
@@ -38,6 +44,7 @@ const ARIA = {
 export function FlowCanvas({
   rule,
   selected,
+  panelOpen,
   problemIds,
   walk,
   onSelect,
@@ -48,6 +55,7 @@ export function FlowCanvas({
 }: {
   rule: Rule;
   selected: string | null;
+  panelOpen: boolean;
   problemIds: Set<string>;
   /** The tested file's path. */
   walk: Walk | null;
@@ -60,6 +68,8 @@ export function FlowCanvas({
   const { flow } = rule;
   const [drag, setDrag] = useState<Record<string, Position>>({});
   const [canvas, setCanvas] = useState<ReactFlowInstance<StepNode, LinkEdge> | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const hidden = panelOpen && window.innerWidth <= NARROW ? PANEL_WIDTH : 0;
   const places = useMemo(() => layout(flow), [flow]);
 
   const nodes = useMemo(
@@ -114,9 +124,22 @@ export function FlowCanvas({
   const tidy = flow.triggerPosition === null;
   useEffect(() => {
     if (!canvas) return;
-    const frame = requestAnimationFrame(() => void canvas.fitView(FIT));
+    const frame = requestAnimationFrame(() => void canvas.fitView(fit(hidden)));
     return () => cancelAnimationFrame(frame);
+    // Not on `hidden`: opening the panel must not move everything.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canvas, flow.nodes.length, tidy]);
+
+  // The panel opens on the right: slide just enough to keep the step it is about in sight.
+  useEffect(() => {
+    if (!canvas || !box.current || selected === null) return;
+    const right = box.current.getBoundingClientRect().right - hidden - MARGIN / 2;
+    const view = canvas.getViewport();
+    const over = canvas.flowToScreenPosition(places[selected]).x + NODE_WIDTH * view.zoom - right;
+    if (over > 0) void canvas.setViewport({ ...view, x: view.x - over }, { duration: 200 });
+    // Only when another step is chosen, not while it is edited or moved.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canvas, selected]);
 
   function onNodesChange(changes: Iterable<NodeChange<StepNode>>) {
     for (const change of changes) {
@@ -138,7 +161,7 @@ export function FlowCanvas({
 
   return (
     <InsertContext.Provider value={onInsert}>
-      <div className="h-full w-full" data-testid="canvas">
+      <div ref={box} className="h-full w-full" data-testid="canvas">
         <ReactFlow
           nodes={nodes}
           edges={edges}
@@ -159,11 +182,11 @@ export function FlowCanvas({
           minZoom={0.2}
           maxZoom={1.5}
           fitView
-          fitViewOptions={FIT}
+          fitViewOptions={fit(0)}
           ariaLabelConfig={ARIA}
         >
           <Background gap={20} bgColor="var(--canvas)" />
-          <Controls showInteractive={false} fitViewOptions={FIT} className="m-3 overflow-hidden rounded-lg border shadow-none" />
+          <Controls showInteractive={false} fitViewOptions={fit(hidden)} className="m-3 overflow-hidden rounded-lg border shadow-none" />
           <Panel position="top-left" className="m-3 flex gap-1">
             <Button type="button" size="icon" variant="outline" aria-label="Annuler la dernière modification" title="Annuler (Ctrl+Z)" onClick={onUndo}>
               <Undo2Icon aria-hidden="true" />

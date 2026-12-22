@@ -88,7 +88,7 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
               </span>
             )}
             <Handle type="source" id={port.id} position={Position.Right} className={HANDLE} style={{ top }} />
-            {port.free && (
+            {port.free && lit === undefined && (
               <span className="absolute left-full ml-3 -translate-y-1/2" style={{ top }}>
                 <PlusButton
                   at={{ from: id, port: port.id }}

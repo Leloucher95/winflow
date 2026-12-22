@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { ArrowLeftIcon, XIcon } from "lucide-react";
-import { converterName, saveRule } from "../../api";
+import { ArrowLeftIcon, PlayIcon, XIcon } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { converterName, saveRule, simulateRule } from "../../api";
 import type { Rule } from "../../bindings/Rule";
+import type { Simulation } from "../../bindings/Simulation";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -15,7 +17,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { freshId, target, TRIGGER, type StepKind } from "../../lib/flow";
+import { freshId, mapWalk, OUT, target, TRIGGER, type StepKind } from "../../lib/flow";
 import { mergeKey, ruleDraftReducer, type PortRef } from "../../lib/ruleDraft";
 import { emptyRule } from "../../lib/rules";
 import { useUndoable } from "../../lib/undoable";
@@ -23,12 +25,18 @@ import { isSystemTrigger, validateRule } from "../../lib/validate";
 import { FlowCanvas } from "./FlowCanvas";
 import { StepLibrary } from "./StepLibrary";
 import { StepPanel } from "./StepPanel";
+import { TestResult } from "./TestResult";
 
 /** What the panel shows: a step to set, a place where to add one, or nothing. */
 type PanelView = { step: string } | { add: PortRef } | null;
 
 const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.matches("input:not([type=radio]):not([type=checkbox]), textarea") || target.isContentEditable);
+
+const WALK_MS = 350;
+
+/** Without a browser setting to ask, no animation. */
+const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? true;
 
 /** The canvas, its panel, and the draft they edit. */
 export function RuleEditor({
@@ -48,11 +56,25 @@ export function RuleEditor({
   const [checked, setChecked] = useState(false);
   /** Refusals of the backend, for the draft it was given. */
   const [refused, setRefused] = useState<{ rule: Rule; messages: string[] } | null>(null);
+  /** The last test, for the draft it was run on, and how many of its steps are lit. */
+  const [test, setTest] = useState<{ rule: Rule; result: Simulation; lit: number } | null>(null);
   const [hasConverter, setHasConverter] = useState<boolean | null>(null);
   const nameId = useId();
 
   const problems = useMemo(() => (checked ? validateRule(rule) : []), [checked, rule]);
-  const problemIds = useMemo(() => new Set(problems.flatMap((p) => p.nodeId ?? [])), [problems]);
+  const tested = test?.rule === rule ? test : null;
+  const walk = useMemo(() => tested && mapWalk(tested.result.steps.slice(0, tested.lit)), [tested]);
+  const problemIds = useMemo(() => {
+    const ids = new Set(problems.flatMap((p) => p.nodeId ?? []));
+    if (tested?.result.error) {
+      // The step that would fail comes right after the last planned one.
+      const { steps } = tested.result;
+      const last = steps.length > 0 ? steps[steps.length - 1] : null;
+      const failing = target(rule.flow, last?.nodeId ?? TRIGGER, last?.port ?? OUT);
+      if (failing !== null) ids.add(failing);
+    }
+    return ids;
+  }, [problems, tested, rule.flow]);
   const messages = refused?.rule === rule ? refused.messages : [];
 
   // The step shown may be gone after a deletion or an undo.
@@ -66,6 +88,13 @@ export function RuleEditor({
       .then((name) => setHasConverter(name !== null))
       .catch(() => setHasConverter(false));
   }, []);
+
+  const walking = tested !== null && tested.lit < tested.result.steps.length;
+  useEffect(() => {
+    if (!walking) return;
+    const timer = setInterval(() => setTest((t) => t && { ...t, lit: t.lit + 1 }), WALK_MS);
+    return () => clearInterval(timer);
+  }, [walking]);
 
   const select = useCallback((id: string | null) => setView(id === null ? null : { step: id }), []);
   const startAdding = useCallback((at: PortRef) => setView({ add: at }), []);
@@ -99,15 +128,35 @@ export function RuleEditor({
     setView({ step: id });
   }
 
-  async function save() {
+  /** Shows the problems of the draft; `false` when it has some. */
+  function check(): boolean {
     setChecked(true);
-    const found = validateRule(rule);
-    if (found.length > 0) {
-      if (found[0].nodeId === null && rule.name.trim() === "") document.getElementById(nameId)?.focus();
-      return;
-    }
-    setSaving(true);
     setRefused(null);
+    if (rule.name.trim() === "") document.getElementById(nameId)?.focus();
+    return validateRule(rule).length === 0;
+  }
+
+  async function runTest() {
+    setTest(null);
+    if (!check()) return;
+    const { trigger } = rule;
+    const file = await open({
+      directory: false,
+      multiple: false,
+      defaultPath: (trigger.type !== "idle" && trigger.folder) || undefined,
+    });
+    if (typeof file !== "string") return;
+    try {
+      const result = await simulateRule(rule, file);
+      setTest({ rule, result, lit: reducedMotion() ? result.steps.length : 0 });
+    } catch (e) {
+      setRefused({ rule, messages: String(e).split("\n") });
+    }
+  }
+
+  async function save() {
+    if (!check()) return;
+    setSaving(true);
     try {
       onDone(await saveRule(rule));
     } catch (e) {
@@ -136,6 +185,10 @@ export function RuleEditor({
           Active
         </label>
         <div className="ml-auto flex gap-2">
+          <Button type="button" variant="outline" onClick={runTest}>
+            <PlayIcon aria-hidden="true" />
+            Tester
+          </Button>
           <Button type="button" onClick={save} disabled={saving}>
             Enregistrer
           </Button>
@@ -162,18 +215,22 @@ export function RuleEditor({
       )}
 
       <div className="relative flex min-h-0 flex-1">
-        <div className="min-w-0 flex-1">
-          <FlowCanvas
-            rule={rule}
-            selected={selected}
-            problemIds={problemIds}
-            walk={null}
-            onSelect={select}
-            onInsert={startAdding}
-            onUndo={undo}
-            onRedo={redo}
-            dispatch={dispatch}
-          />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1">
+            <FlowCanvas
+              rule={rule}
+              selected={selected}
+              panelOpen={selected !== null || adding !== null}
+              problemIds={problemIds}
+              walk={walk}
+              onSelect={select}
+              onInsert={startAdding}
+              onUndo={undo}
+              onRedo={redo}
+              dispatch={dispatch}
+            />
+          </div>
+          {tested && <TestResult result={tested.result} onClose={() => setTest(null)} />}
         </div>
         {(selected !== null || adding !== null) && (
           <aside
