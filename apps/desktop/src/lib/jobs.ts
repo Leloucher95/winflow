@@ -4,7 +4,9 @@ import type { JobRow } from "../bindings/JobRow";
 export function jobStatusLabel(job: JobRow): string {
   if (job.state === "running") {
     if (!job.frozen) return "Attente de fin d'écriture";
-    return `En cours (étape ${job.stepIndex + 1}/${job.stepCount ?? "?"})`;
+    // Unknown when it depends on the path the file takes.
+    const total = job.stepCount === null ? "" : `/${job.stepCount}`;
+    return `En cours (étape ${job.stepIndex + 1}${total})`;
   }
   if (job.attempts === 0) return "En attente";
   const date = new Date(job.nextAttemptAt);

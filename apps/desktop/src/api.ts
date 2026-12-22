@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AgentStatus } from "./bindings/AgentStatus";
 import type { Rule } from "./bindings/Rule";
+import type { LastRun } from "./bindings/LastRun";
 import type { JobRow } from "./bindings/JobRow";
 import type { RunRow } from "./bindings/RunRow";
 import type { RunNowPreview } from "./bindings/RunNowPreview";
@@ -19,6 +20,9 @@ export const setRuleEnabled = (id: number, enabled: boolean) =>
   invoke<void>("set_rule_enabled", { id, enabled });
 
 export const listRuns = (limit: number) => invoke<RunRow[]>("list_runs", { limit });
+
+/** Newest run of each rule. */
+export const lastRuns = () => invoke<LastRun[]>("last_runs");
 
 export const listJobs = () => invoke<JobRow[]>("list_jobs");
 
