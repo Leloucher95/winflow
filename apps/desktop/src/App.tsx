@@ -1,32 +1,32 @@
 import { useState } from "react";
-import { Button } from "@/components/ui/button";
-import { AgentBanner } from "./features/agent/AgentBanner";
-import { AutostartToggle } from "./features/agent/AutostartToggle";
+import type { Rule } from "./bindings/Rule";
+import { RuleEditor } from "./features/editor/RuleEditor";
 import { HistoryPage } from "./features/history/HistoryPage";
 import { RulesPage } from "./features/rules/RulesPage";
-
-type Tab = "rules" | "history";
+import { PowerBanner } from "./features/shell/PowerBanner";
+import { Sidebar, type Page } from "./features/shell/Sidebar";
+import { useAgentStatus } from "./features/shell/useAgentStatus";
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("rules");
+  const [page, setPage] = useState<Page>("rules");
+  /** The rule open in the editor (`undefined`: a new one), or `null`. */
+  const [editing, setEditing] = useState<Rule | undefined | null>(null);
+  const { status, refresh } = useAgentStatus();
   return (
-    <div className="mx-auto flex max-w-5xl flex-col gap-4 p-6">
-      <AgentBanner />
-      <header className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold">Winflow</h1>
-        <nav className="flex gap-2" aria-label="Sections">
-          <Button variant={tab === "rules" ? "default" : "ghost"} onClick={() => setTab("rules")}>
-            Règles
-          </Button>
-          <Button variant={tab === "history" ? "default" : "ghost"} onClick={() => setTab("history")}>
-            Historique
-          </Button>
-        </nav>
-      </header>
-      <main>{tab === "rules" ? <RulesPage /> : <HistoryPage />}</main>
-      <footer className="border-t pt-3">
-        <AutostartToggle />
-      </footer>
+    <div className="flex h-screen flex-col">
+      {status?.pendingPower && <PowerBanner pending={status.pendingPower} refresh={refresh} />}
+      {editing !== null ? (
+        <div className="min-h-0 flex-1">
+          <RuleEditor initial={editing} onDone={() => setEditing(null)} onCancel={() => setEditing(null)} />
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          <Sidebar page={page} onPage={setPage} status={status} refresh={refresh} />
+          <main className="min-w-0 flex-1 overflow-y-auto p-6">
+            {page === "rules" ? <RulesPage onEdit={setEditing} /> : <HistoryPage />}
+          </main>
+        </div>
+      )}
     </div>
   );
 }

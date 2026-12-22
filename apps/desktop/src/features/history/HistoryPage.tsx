@@ -12,6 +12,7 @@ import {
 import { listJobs, listRuns, retryJob, undoRun } from "../../api";
 import type { JobRow } from "../../bindings/JobRow";
 import type { RunRow } from "../../bindings/RunRow";
+import { formatDate } from "../../lib/format";
 import { stepLabel } from "../../lib/kinds";
 import { usePolling } from "../../lib/usePolling";
 import { QueueSection } from "./QueueSection";
@@ -21,11 +22,6 @@ const LIMIT = 200;
 
 function fileName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
-}
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString("fr-FR");
 }
 
 export function HistoryPage() {
