@@ -1,3 +1,6 @@
+#[path = "../../core/tests/common/mod.rs"]
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -5,7 +8,7 @@ use winflow_agent::dispatcher::*;
 use winflow_agent::queue::QueueOpts;
 use winflow_agent::StabilityOpts;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
-use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
+use winflow_core::{Action, Condition, Flow, MatchMode, Rule, RuleV1, Trigger};
 use winflow_store::Store;
 
 struct Fx {
@@ -31,7 +34,7 @@ impl Fx {
     }
 
     fn rule(&self, name: &str, conditions: Vec<Condition>, actions: Vec<Action>) -> Rule {
-        let r = Rule {
+        let r: Rule = RuleV1 {
             id: None,
             name: name.into(),
             enabled: true,
@@ -42,7 +45,8 @@ impl Fx {
             match_mode: MatchMode::All,
             conditions,
             actions,
-        };
+        }
+        .into();
         self.store.lock().unwrap().save_rule(&r).unwrap()
     }
 
@@ -500,6 +504,7 @@ async fn undo_refuses_a_run_that_is_not_its_jobs_latest() {
             input: src.clone(),
             output: Some(dst.clone()),
             error: None,
+            ..Default::default()
         }],
         produced: vec![],
         started_at: chrono::Local::now(),
@@ -531,7 +536,7 @@ async fn undo_refuses_a_run_that_is_not_its_jobs_latest() {
 }
 
 fn at_time_rule(fx: &Fx, dest: &str) -> Rule {
-    let r = Rule {
+    let r: Rule = RuleV1 {
         id: None,
         name: "Planifiée".into(),
         enabled: true,
@@ -545,7 +550,8 @@ fn at_time_rule(fx: &Fx, dest: &str) -> Rule {
         match_mode: MatchMode::All,
         conditions: vec![],
         actions: vec![mv(&fx.p(dest))],
-    };
+    }
+    .into();
     fx.store.lock().unwrap().save_rule(&r).unwrap()
 }
 
@@ -619,4 +625,132 @@ async fn file_rule_power_runs_after_job_success() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(fx.runs(), 2);
     assert_eq!(report.rule_name, "Ranger puis éteindre");
+}
+
+impl Fx {
+    /// `flow` on the folder `in`.
+    fn flow(&self, name: &str, flow: Flow) -> Rule {
+        let mut r = self.rule(name, vec![], vec![mv(&self.p("out"))]);
+        r.flow = flow;
+        self.store.lock().unwrap().save_rule(&r).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_whose_path_ends_early_leaves_the_file_to_the_next_rule() {
+    let fx = Fx::new();
+    let first = fx.flow("Tri", common::tri(&fx.p("photos")));
+    let next = fx.rule("Reste", vec![], vec![mv(&fx.p("out"))]);
+    let d = fx.dispatcher(vec![first, next.clone()]);
+    let report = d.handle_path(fx.write("in/notes.txt")).await.unwrap();
+    assert_eq!(report.rule_id, next.id);
+    assert!(fx.p("out/notes.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branched_rule_sorts_three_files() {
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.flow("Tri", common::tri(&fx.p("photos")))]);
+    d.handle_path(fx.write("in/plage.jpg")).await.unwrap();
+    d.handle_path(fx.write("in/facture.pdf")).await.unwrap();
+    assert!(d.handle_path(fx.write("in/notes.txt")).await.is_none());
+    assert!(fx.p("photos/plage.jpg").exists());
+    assert!(fx.p("in/F_facture.pdf").exists());
+    assert!(fx.p("in/notes.txt").exists());
+
+    let runs = fx.store.lock().unwrap().list_runs(10).unwrap();
+    assert_eq!(runs.len(), 2, "the file nobody took leaves no trace");
+    let labels: Vec<_> = runs.iter().map(|r| r.steps[0].label.clone()).collect();
+    assert_eq!(labels, [Some("Factures".into()), Some("Images".into())]);
+    assert_eq!(runs[1].steps.len(), 3);
+    assert!(runs[1].can_undo);
+}
+
+/// The file changed between the selection and the run: its path now ends before any action.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_reaches_no_action_is_ignored() {
+    let fx = Fx::new();
+    let rule = fx.flow("Tri", common::tri(&fx.p("photos")));
+    let d = fx.dispatcher(vec![rule.clone()]);
+    let file = fx.write("in/notes.txt");
+    let id = d.enqueue_path(&file).unwrap();
+    let job = {
+        let store = fx.store.lock().unwrap();
+        let now = chrono::Utc::now();
+        store.claim_job(id, d.owner(), now).unwrap().unwrap();
+        store.freeze_rule(id, d.owner(), &rule, now).unwrap();
+        store.get_job(id).unwrap().unwrap()
+    };
+    assert_eq!(d.run_job(job).await, JobResult::Ignored);
+    assert_eq!(fx.runs(), 0);
+    assert!(file.exists());
+}
+
+/// Crossing a branch leaves the file where it is: it is not Winflow's own output.
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_crossing_does_not_hide_a_new_save() {
+    use common::{act, branch, case, edge, ext};
+    let fx = Fx::new();
+    let d = fx.dispatcher(vec![fx.flow(
+        "PDF",
+        Flow {
+            trigger_position: None,
+            nodes: vec![
+                branch("b", vec![case("c1", "Textes", vec![ext("txt")])]),
+                act("pdf", Action::ConvertToPdf { keep_source: true }),
+            ],
+            edges: vec![edge("trigger", "out", "b"), edge("b", "c1", "pdf")],
+        },
+    )]);
+    // A .txt cannot be converted: a final failure, right after the branch.
+    let file = fx.write("in/a.txt");
+    assert!(d.handle_path(file.clone()).await.unwrap().error.is_some());
+    std::fs::write(&file, "corrigé, et plus long").unwrap();
+    assert!(d.handle_path(file).await.is_some(), "the new save is lost");
+    assert_eq!(fx.runs(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_rule_power_only_on_its_branch() {
+    use common::{act, branch, case, edge, ext};
+    use winflow_agent::power::PowerRunner;
+    let fx = Fx::new();
+    let runner = Arc::new(PowerRunner::with_tick(
+        Arc::new(|_| Ok(())), // never the real power call
+        fx.notifier.clone(),
+        fx.store.clone(),
+        Arc::new(|| u64::MAX),
+        Duration::from_secs(1),
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    let d = fx.dispatcher(vec![fx.flow(
+        "Vidéos puis éteindre",
+        Flow {
+            trigger_position: None,
+            nodes: vec![
+                branch("b", vec![case("c1", "Vidéos", vec![ext("mkv")])]),
+                act("v", mv(&fx.p("out"))),
+                act(
+                    "off",
+                    Action::Power {
+                        mode: winflow_core::PowerMode::Shutdown,
+                        countdown_secs: 600,
+                    },
+                ),
+                act("autre", mv(&fx.p("autre"))),
+            ],
+            edges: vec![
+                edge("trigger", "out", "b"),
+                edge("b", "c1", "v"),
+                edge("v", "out", "off"),
+                edge("b", "else", "autre"),
+            ],
+        },
+    )]);
+    d.set_power_runner(runner.clone());
+    d.handle_path(fx.write("in/a.txt")).await.unwrap();
+    assert!(fx.p("autre/a.txt").exists());
+    assert!(runner.pending().is_none());
+    d.handle_path(fx.write("in/film.mkv")).await.unwrap();
+    assert!(runner.pending().is_some());
 }

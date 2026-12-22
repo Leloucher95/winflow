@@ -5,7 +5,7 @@ use winflow_agent::dispatcher::Dispatcher;
 use winflow_agent::watcher::start_watching;
 use winflow_agent::{QueueOpts, StabilityOpts};
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
-use winflow_core::{Action, MatchMode, Rule, Trigger};
+use winflow_core::{Action, MatchMode, RuleV1, Trigger};
 use winflow_store::Store;
 
 async fn eventually(check: impl Fn() -> bool) -> bool {
@@ -26,18 +26,21 @@ fn setup() -> (tempfile::TempDir, Arc<Dispatcher>) {
     std::fs::create_dir_all(&out).unwrap();
     let store = Store::open_in_memory().unwrap();
     let rule = store
-        .save_rule(&Rule {
-            id: None,
-            name: "Tri".into(),
-            enabled: true,
-            trigger: Trigger::FileAppeared {
-                folder: inp,
-                recursive: false,
-            },
-            match_mode: MatchMode::All,
-            conditions: vec![],
-            actions: vec![Action::Move { destination: out }],
-        })
+        .save_rule(
+            &RuleV1 {
+                id: None,
+                name: "Tri".into(),
+                enabled: true,
+                trigger: Trigger::FileAppeared {
+                    folder: inp,
+                    recursive: false,
+                },
+                match_mode: MatchMode::All,
+                conditions: vec![],
+                actions: vec![Action::Move { destination: out }],
+            }
+            .into(),
+        )
         .unwrap();
     let d = Dispatcher::new(
         Arc::new(Mutex::new(store)),

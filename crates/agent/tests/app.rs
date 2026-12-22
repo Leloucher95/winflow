@@ -11,7 +11,7 @@ use winflow_agent::StabilityOpts;
 use winflow_core::convert::{ConvertError, PdfConverter};
 use winflow_core::paths::fingerprint;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
-use winflow_core::{Action, MatchMode, Rule, Trigger};
+use winflow_core::{Action, MatchMode, Rule, RuleV1, Trigger};
 use winflow_ipc::{request_on, Request, Response};
 use winflow_store::{JobState, Store};
 
@@ -91,7 +91,7 @@ async fn wait_until_watching(name: &str) {
 }
 
 fn move_rule(from: PathBuf, to: PathBuf) -> Rule {
-    Rule {
+    RuleV1 {
         id: None,
         name: "Tri".into(),
         enabled: true,
@@ -103,6 +103,7 @@ fn move_rule(from: PathBuf, to: PathBuf) -> Rule {
         conditions: vec![],
         actions: vec![Action::Move { destination: to }],
     }
+    .into()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -478,7 +479,7 @@ async fn graceful_shutdown_waits_for_running_chain() {
     let inp = d.path().join("in");
     std::fs::create_dir_all(&inp).unwrap();
     let rule = Rule {
-        actions: vec![Action::ConvertToPdf { keep_source: false }],
+        flow: winflow_core::Flow::line(vec![Action::ConvertToPdf { keep_source: false }]),
         ..move_rule(inp.clone(), d.path().join("out"))
     };
     db(d.path()).save_rule(&rule).unwrap();
@@ -661,10 +662,12 @@ async fn cancel_over_ipc() {
     let inp = d.path().join("in");
     std::fs::create_dir_all(&inp).unwrap();
     let mut rule = move_rule(inp.clone(), d.path().join("out"));
-    rule.actions.push(Action::Power {
+    let mut actions: Vec<Action> = rule.flow.actions().map(|(_, a)| a.clone()).collect();
+    actions.push(Action::Power {
         mode: PowerMode::Shutdown,
         countdown_secs: 600,
     });
+    rule.flow = winflow_core::Flow::line(actions);
     Store::open(&d.path().join("winflow.db"))
         .unwrap()
         .save_rule(&rule)

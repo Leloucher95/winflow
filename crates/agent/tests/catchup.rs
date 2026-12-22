@@ -10,7 +10,7 @@ use winflow_agent::StabilityOpts;
 use winflow_core::paths::fingerprint;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
 use winflow_core::{
-    partial_path, Action, Condition, IntentPhase, MatchMode, Rule, StepIntent, Trigger,
+    partial_path, Action, Condition, IntentPhase, MatchMode, Rule, RuleV1, StepIntent, Trigger,
 };
 use winflow_store::{Enqueued, JobState, Store};
 
@@ -39,7 +39,7 @@ impl Fx {
     }
 
     fn rule(&self, name: &str, conditions: Vec<Condition>, actions: Vec<Action>) -> Rule {
-        let r = Rule {
+        let r: Rule = RuleV1 {
             id: None,
             name: name.into(),
             enabled: true,
@@ -50,7 +50,8 @@ impl Fx {
             match_mode: MatchMode::All,
             conditions,
             actions,
-        };
+        }
+        .into();
         self.store.lock().unwrap().save_rule(&r).unwrap()
     }
 
@@ -328,7 +329,8 @@ async fn catchup_skips_pending_intent_target_then_resume_renames_once() {
             .unwrap();
         let intent = StepIntent {
             index: 0,
-            action: rename.actions[0].clone(),
+            node_id: Some("n1".into()),
+            action: rename.flow.actions().next().unwrap().1.clone(),
             input: input.clone(),
             target: target.clone(),
             partial: Some(partial_path(&fx.p("in"), &id.to_string(), 0)),

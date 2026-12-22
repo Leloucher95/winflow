@@ -197,6 +197,7 @@ impl PowerRunner {
                     input: PathBuf::new(),
                     output: None,
                     error,
+                    ..Default::default()
                 }],
                 produced: vec![],
                 started_at,

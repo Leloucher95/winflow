@@ -17,7 +17,7 @@ use winflow_core::paths::fingerprint;
 use winflow_core::scan::{files_in, ScanError};
 use winflow_core::schedule::{due, next_after, IdleTracker, Sample, MISSED_TOLERANCE};
 use winflow_core::script::ScriptRunner;
-use winflow_core::{Action, Rule, Trigger};
+use winflow_core::{Action, NodeKind, Rule, Trigger};
 use winflow_store::Store;
 
 /// Between two passes.
@@ -108,14 +108,20 @@ fn fire_system(
     cancel_on_input: bool,
     on_done: Option<Box<dyn FnOnce() + Send>>,
 ) {
-    let scripts: Vec<(String, u32)> = rule
-        .actions
-        .iter()
-        .filter_map(|a| match a {
-            Action::RunScript {
-                script,
-                timeout_secs,
-            } => Some((script.clone(), *timeout_secs)),
+    // No file, so no branch: the flow is a line.
+    let scripts: Vec<(String, String, u32)> = rule
+        .flow
+        .as_line()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Action {
+                action:
+                    Action::RunScript {
+                        script,
+                        timeout_secs,
+                    },
+            } => Some((n.id.clone(), script.clone(), *timeout_secs)),
             _ => None,
         })
         .collect();
@@ -145,7 +151,7 @@ fn fire_system(
         let gone = || !dispatcher.rules().iter().any(|r| r.id == rule.id);
         let mut steps = vec![];
         let mut failure = None;
-        for (script, timeout_secs) in &scripts {
+        for (node_id, script, timeout_secs) in &scripts {
             if gone() {
                 break;
             }
@@ -170,6 +176,8 @@ fn fire_system(
                 input: PathBuf::new(),
                 output: None,
                 error: failure.clone(),
+                node_id: Some(node_id.clone()),
+                ..Default::default()
             });
             if failure.is_some() {
                 break;
@@ -384,7 +392,7 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             // Nothing to tidy on time still means « then power off »; otherwise the batch's last job asks.
             if enqueue_folder(ctx, &rule, id, at)
                 && !missed
-                && matches!(rule.actions.last(), Some(Action::Power { .. }))
+                && rule.flow.power().is_some()
                 && lock(&ctx.store)
                     .active_pinned_jobs(id)
                     .is_ok_and(|n| n == 0)
