@@ -272,6 +272,7 @@ pub fn apply_with(
         ctx,
         &StepEnv {
             index: 0,
+            node_id: None,
             token: &token,
             journal: &NoJournal,
             on_target,
@@ -283,6 +284,8 @@ pub fn apply_with(
 /// records its intents (spec §6.6.5).
 pub struct StepEnv<'a> {
     pub index: usize,
+    /// The flow node being run, copied into its intents.
+    pub node_id: Option<&'a str>,
     pub token: &'a str,
     pub journal: &'a dyn Journal,
     /// Called with every candidate name, before it is journaled and created (see [`apply_with`]).
@@ -316,6 +319,7 @@ pub fn apply_step(
     // whether the link works (same volume, NTFS) is only known once it has been tried.
     let intent_in = |dir: &Path| StepIntent {
         index: env.index,
+        node_id: env.node_id.map(Into::into),
         action: action.clone(),
         input: current.to_path_buf(),
         target: PathBuf::new(),
@@ -446,6 +450,7 @@ pub fn apply_step(
             env.journal
                 .intent(&StepIntent {
                     index: env.index,
+                    node_id: env.node_id.map(Into::into),
                     action: action.clone(),
                     input: current.to_path_buf(),
                     target: PathBuf::new(),

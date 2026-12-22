@@ -2,6 +2,14 @@
 
 export type StepRecord = { 
 /**
- * `Action::kind()`.
+ * `Action::kind()`, or `branch` for a crossed branch (then `output == input`).
  */
-action: string, input: string, output: string | null, error: string | null, };
+action: string, input: string, output: string | null, error: string | null, 
+/**
+ * The flow node this step ran. `None` in runs older than v0.4.
+ */
+nodeId: string | null, 
+/**
+ * A crossed branch only: the port taken, and its label.
+ */
+port: string | null, label: string | null, };

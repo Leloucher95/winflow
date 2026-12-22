@@ -208,6 +208,7 @@ mod tests {
         fs::write(&partial, "x").unwrap();
         let intent = StepIntent {
             index: 0,
+            node_id: None,
             action: Action::Move {
                 destination: d.path().to_path_buf(),
             },

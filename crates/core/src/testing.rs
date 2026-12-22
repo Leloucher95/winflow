@@ -1,7 +1,7 @@
 //! Test doubles shared with the other crates' tests. Always compiled, never used in production paths.
 
 use crate::convert::{ConvertError, PdfConverter};
-use crate::engine::{ChainState, StepRecord};
+use crate::engine::{position_after, ChainState, StepRecord};
 use crate::journal::{Journal, StepIntent};
 use crate::notifier::Notifier;
 use std::path::{Path, PathBuf};
@@ -102,7 +102,12 @@ impl PdfConverter for FlakyConverter {
 pub enum JournalCall {
     Intent(StepIntent),
     Placed(StepIntent),
-    StepDone { index: usize, next: PathBuf },
+    StepDone {
+        index: usize,
+        next: PathBuf,
+        /// `position_after` this step.
+        after: Option<(String, String)>,
+    },
 }
 
 /// Records every journal call, in order, and accepts them all.
@@ -137,13 +142,14 @@ impl Journal for RecordingJournal {
     fn step_done(
         &self,
         index: usize,
-        _: &StepRecord,
+        record: &StepRecord,
         _: &[PathBuf],
         next: &Path,
     ) -> Result<(), String> {
         self.push(JournalCall::StepDone {
             index,
             next: next.to_path_buf(),
+            after: position_after(std::slice::from_ref(record)),
         });
         Ok(())
     }
@@ -191,12 +197,14 @@ impl CrashingJournal {
         let mut state = ChainState {
             next_index: 0,
             current: start.to_path_buf(),
+            after: None,
             intent: None,
         };
         for call in self.calls() {
             match call {
                 JournalCall::Intent(i) | JournalCall::Placed(i) => state.intent = Some(i),
-                JournalCall::StepDone { index, next } => {
+                JournalCall::StepDone { index, next, after } => {
+                    state.after = after;
                     state.next_index = index + 1;
                     state.current = next;
                     state.intent = None;
@@ -232,13 +240,14 @@ impl Journal for CrashingJournal {
     fn step_done(
         &self,
         index: usize,
-        _: &StepRecord,
+        record: &StepRecord,
         _: &[PathBuf],
         next: &Path,
     ) -> Result<(), String> {
         self.commit(JournalCall::StepDone {
             index,
             next: next.to_path_buf(),
+            after: position_after(std::slice::from_ref(record)),
         })
     }
 }

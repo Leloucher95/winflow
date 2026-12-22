@@ -11,6 +11,7 @@ fn step(action: &str, input: &Path, output: &Path) -> StepRecord {
         input: input.into(),
         output: Some(output.into()),
         error: None,
+        ..Default::default()
     }
 }
 
@@ -181,6 +182,7 @@ fn notify_and_noop_steps_plan_nothing() {
             input: p.into(),
             output: None,
             error: None,
+            ..Default::default()
         },
     ];
     assert!(plan(&steps, &UndoData::default()).is_empty());

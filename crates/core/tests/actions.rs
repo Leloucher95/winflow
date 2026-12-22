@@ -382,6 +382,7 @@ impl Fixture {
             &self.ctx(),
             &StepEnv {
                 index: INDEX,
+                node_id: None,
                 token: TOKEN,
                 journal,
                 on_target,
@@ -459,6 +460,7 @@ fn copy_goes_through_partial_and_leaves_none() {
         journal.calls(),
         vec![JournalCall::Intent(StepIntent {
             index: INDEX,
+            node_id: None,
             action: copy,
             input: f.path("scan.pdf"),
             target,
@@ -578,6 +580,7 @@ fn convert_journals_placed_before_deleting_source() {
         *placed,
         vec![StepIntent {
             index: INDEX,
+            node_id: None,
             action: convert,
             input: f.path("rapport.docx"),
             target: f.path("rapport.pdf"),
