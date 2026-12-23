@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as api from "../../api";
@@ -106,4 +106,20 @@ test("sans réponse sur les exécutions, la liste s'affiche quand même", async 
   expect(await screen.findByText("Factures")).toBeInTheDocument();
   expect(screen.queryByText("Jamais exécutée")).not.toBeInTheDocument();
   expect(screen.queryByText("base occupée")).not.toBeInTheDocument();
+});
+
+test("la dernière exécution suit ce qui se passe pendant qu'on regarde la liste", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    mocked.listRules.mockResolvedValue([rule]);
+    render(<RulesPage onEdit={onEdit} />);
+    expect(await screen.findByText("Jamais exécutée")).toBeInTheDocument();
+    mocked.lastRuns.mockResolvedValue([{ ruleId: 1, status: "success", startedAt: "2026-12-23T08:10:00.000Z" }]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByText(/^Réussi/)).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
 });

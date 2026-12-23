@@ -15,9 +15,12 @@ import {
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { formatDate } from "../../lib/format";
+import { usePolling } from "../../lib/usePolling";
 import { isSystemTrigger } from "../../lib/validate";
 import { MiniFlow } from "./MiniFlow";
 import { RunNowDialog } from "./RunNowDialog";
+
+const POLL_MS = 5000;
 
 /** `onEdit(undefined)`: a new rule. */
 export function RulesPage({ onEdit }: { onEdit: (rule: Rule | undefined) => void }) {
@@ -35,12 +38,16 @@ export function RulesPage({ onEdit }: { onEdit: (rule: Rule | undefined) => void
         setError(null);
       })
       .catch((e) => setError(String(e)));
-    lastRuns()
-      .then((runs) => setLast(new Map(runs.map((r) => [r.ruleId, r]))))
-      .catch(() => setLast(null));
   }, []);
 
   useEffect(refresh, [refresh]);
+  usePolling(
+    () =>
+      lastRuns()
+        .then((runs) => setLast(new Map(runs.map((r) => [r.ruleId, r]))))
+        .catch(() => setLast(null)),
+    POLL_MS,
+  );
 
   async function toggle(rule: Rule) {
     if (rule.id === null) return;
