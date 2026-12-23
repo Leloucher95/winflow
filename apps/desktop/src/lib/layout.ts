@@ -3,9 +3,9 @@ import type { Flow } from "../bindings/Flow";
 import type { Position } from "../bindings/Position";
 import { nodeOf, ports, target, TRIGGER } from "./flow";
 
-export const COLUMN = 304;
+export const COLUMN = 344;
 export const ROW = 110;
-export const NODE_WIDTH = 200;
+export const NODE_WIDTH = 240;
 const CARD = 60;
 export const PORT_ROW = 28;
 

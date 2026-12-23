@@ -215,3 +215,11 @@ test("règle sans dossier : l'embranchement est refusé dans la bibliothèque", 
   await click("Ajouter une étape après « PC inactif »");
   expect(screen.getByRole("button", { name: /^Embranchement/ })).toHaveAttribute("aria-disabled", "true");
 });
+
+test("un embranchement dit ce que chaque cas attend, sans l'ouvrir", async () => {
+  await setup(ruleWith(tri()));
+  const node = within(step(/^Embranchement/));
+  expect(node.getByText(".jpg")).toBeInTheDocument();
+  expect(node.getByText("contient « facture »")).toBeInTheDocument();
+  expect(node.getByText("tout le reste")).toBeInTheDocument();
+});
