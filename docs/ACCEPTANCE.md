@@ -36,18 +36,26 @@ Préparation : créer `%USERPROFILE%\Winflow\Entrée` et `%USERPROFILE%\Winflow\
 
 Jouée sur un profil isolé (`WINFLOW_DATA_DIR`, `WINFLOW_SOCKET` et dossiers jetables) : ni la vraie base ni l'application installée ne sont touchées, et aucune extinction ne va à son terme.
 
+Jouée le 23/12/2026 sur Windows 11, version de développement, dans la vraie fenêtre (souris et clavier simulés par le port de débogage de WebView2).
+
 | # | Scénario | Résultat attendu | Observé | OK |
 |---|---|---|---|---|
-| 1 | Créer à la souris une règle « Tri » à trois chemins qui se rejoignent, l'enregistrer, la rouvrir. | Même dessin, mêmes réglages. | pas encore joué | ☐ |
-| 2 | Déposer une image, une facture, un fichier inconnu. | Chacun suit son chemin ; l'historique montre le cas suivi. | pas encore joué | ☐ |
-| 3 | Tester un fichier, puis le déposer pour de vrai. | Le chemin annoncé est celui de l'exécution. | pas encore joué | ☐ |
-| 4 | Tuer l'agent pendant la copie d'un gros fichier dans une branche, puis le relancer. | Un seul exemplaire, identique à l'original ; rien de perdu. | pas encore joué | ☐ |
-| 5 | Annuler une exécution passée par une branche. | Le fichier revient à sa place, sous son nom d'origine, et n'est pas retraité. | pas encore joué | ☐ |
-| 6 | Ouvrir une base v0.3 fabriquée pour le test. | Règles identiques, exécution identique ; copie `winflow-avant-0.4.db` faite au premier enregistrement. | pas encore joué | ☐ |
-| 7 | Fichier verrouillé dans une branche. | Nouvel essai annoncé, puis réussite une fois le fichier libéré. | pas encore joué | ☐ |
-| 8 | Créer une règle entière au clavier ; fenêtre à 800 × 560. | Possible sans souris ; rien n'est coupé. | pas encore joué | ☐ |
-| 9 | Extinction dans une branche d'un lot, annulée à chaque fois. | Le compte à rebours part si un fichier l'a atteinte ou si la règle n'a pris aucun fichier ; pas si tous ont suivi un autre chemin. | pas encore joué | ☐ |
-| 10 | Agent v0.3 en marche sur le profil de test, puis ouverture de la nouvelle interface. | L'agent est remplacé, et une règle à branches s'exécute. | pas encore joué | ☐ |
+| 1 | Créer à la souris une règle « Tri » à trois chemins qui se rejoignent, l'enregistrer, la rouvrir. | Même dessin, mêmes réglages. | Règle créée à la souris, deux liens tirés pour rejoindre « Renommer ». Rouverte : mêmes étapes, mêmes places, mêmes 7 liens. | ☑ |
+| 2 | Déposer une image, une facture, un fichier inconnu. | Chacun suit son chemin ; l'historique montre le cas suivi. | `plage.JPG` → Photos (cas Images), `Facture EDF.txt` → Factures, `notes.md` → Reste (Sinon) ; trois lignes `Réussi`, le cas suivi est affiché. | ☑ |
+| 3 | Tester un fichier, puis le déposer pour de vrai. | Le chemin annoncé est celui de l'exécution. | Fichier choisi dans la fenêtre de Windows ; chemin allumé et chemin annoncé identiques à ceux de l'exécution. Rien de modifié par le test. | ☑ |
+| 4 | Tuer l'agent pendant la copie d'un gros fichier dans une branche, puis le relancer. | Un seul exemplaire, identique à l'original ; rien de perdu. | Fichier de 3 Go, déplacé vers un autre disque, agent tué à 21 %. Original intact ; après « Démarrer », un seul exemplaire, empreinte SHA-256 identique, une seule ligne `Réussi`. | ☑ |
+| 5 | Annuler une exécution passée par une branche. | Le fichier revient à sa place, sous son nom d'origine, et n'est pas retraité. | `Facture EDF.txt` revenu dans son dossier, contenu intact, ligne `Annulée`, pas de nouvelle exécution. | ☑ |
+| 6 | Ouvrir une base v0.3 fabriquée pour le test. | Règles identiques, exécution identique ; copie `winflow-avant-0.4.db` faite au premier enregistrement. | Base faite par l'agent de la v0.3 (4 règles). Mêmes fichiers, étapes et chemins qu'avec la v0.3, avant et après enregistrement. Un travail v0.3 coupé entre ses deux actions est terminé une seule fois. Copie `winflow-avant-0.4.db` faite au premier enregistrement, avec les règles d'origine ; seule la règle enregistrée change de format. | ☑ |
+| 7 | Fichier verrouillé dans une branche. | Nouvel essai annoncé, puis réussite une fois le fichier libéré. | `Nouvel essai à 01:07 (3/5)` avec l'erreur ; traité une seule fois au nouvel essai qui suit la libération. | ☑ |
+| 8 | Créer une règle entière au clavier ; fenêtre à 800 × 560. | Possible sans souris ; rien n'est coupé. | Règle avec embranchement créée au clavier seul, puis exécutée ; rien ne dépasse. Long : 130 appuis sur Tab en tout. | ☑ |
+| 9 | Extinction dans une branche d'un lot, annulée à chaque fois. | Le compte à rebours part si un fichier l'a atteinte ou si la règle n'a pris aucun fichier ; pas si tous ont suivi un autre chemin. | Mise en veille à la place de l'extinction, 600 s. Lot dont deux fichiers l'atteignent : un seul compte à rebours, après le dernier fichier. Dossier vide : il part. Tous sur un autre chemin : rien. Annulé à chaque fois. | ☑ |
+| 10 | Agent v0.3 en marche sur le profil de test, puis ouverture de la nouvelle interface. | L'agent est remplacé, et une règle à branches s'exécute. | Essayé avec l'agent de la version publiée v0.3.0 et avec celui de `main` avant la v0.4 : remplacé, puis règle à branches exécutée. | ☑ |
+
+Vérifié en plus : « Réessayer » après avoir remplacé le cas suivi garde la règle figée (`Échec`, plus de faux `Réussi`) ; fermer la fenêtre avec des changements demande confirmation, sans changement elle se ferme aussitôt.
+
+Défaut trouvé et corrigé : dans la liste des règles, la dernière exécution ne se mettait pas à jour tant qu'on restait sur la page.
+
+**Reste à vérifier à la main :** l'apparence des notifications Windows, et une vraie mise à jour avec l'installateur par-dessus la v0.3.
 
 ## Limites connues (à ne pas considérer comme des échecs)
 
