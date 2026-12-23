@@ -46,6 +46,19 @@ pub struct RunRow {
     pub undone_at: Option<String>,
 }
 
+/// The newest run of a rule, for the rules list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LastRun {
+    #[ts(type = "number")]
+    pub rule_id: i64,
+    /// `"success"` or `"failed"`.
+    pub status: String,
+    /// RFC 3339, UTC.
+    pub started_at: String,
+}
+
 /// Inserts a run and prunes the history, inside the caller's transaction.
 /// `started_at` replaces the report's when given (a job's first claim).
 pub(crate) fn insert_run_in(
@@ -91,6 +104,22 @@ impl Store {
         let id = insert_run_in(&tx, report, None, None)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// The newest run of each rule that still exists.
+    pub fn last_runs(&self) -> Result<Vec<LastRun>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rule_id, status, started_at FROM runs WHERE id IN
+             (SELECT MAX(id) FROM runs WHERE rule_id IS NOT NULL GROUP BY rule_id)",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LastRun {
+                rule_id: r.get(0)?,
+                status: r.get(1)?,
+                started_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Newest first.

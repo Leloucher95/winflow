@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use winflow_core::actions::ActionContext;
 use winflow_core::convert::{ConvertError, PdfConverter};
-use winflow_core::engine::{run_chain_durable, ChainOutcome, ChainState};
+use winflow_core::engine::{run_flow_durable, ChainOutcome, ChainState};
 use winflow_core::testing::{
     CrashingJournal, FakeConverter, JournalCall, RecordingJournal, RecordingNotifier,
 };
-use winflow_core::{Action, Journal, NoJournal};
+use winflow_core::{Action, Flow, Journal, NoJournal};
 
 const TOKEN: &str = "job1";
 
@@ -88,13 +88,21 @@ fn run(
         script: None,
         rule_name: "",
     };
-    run_chain_durable(actions, state, &ctx, journal, TOKEN, &|_| {})
+    run_flow_durable(
+        &Flow::line(actions.to_vec()),
+        state,
+        &ctx,
+        journal,
+        TOKEN,
+        &|_| {},
+    )
 }
 
 fn fresh(start: &Path) -> ChainState {
     ChainState {
         next_index: 0,
         current: start.to_path_buf(),
+        after: None,
         intent: None,
     }
 }
@@ -165,11 +173,8 @@ fn every_crash_point_resumes_to_the_same_result() {
         assert_eq!(resumed.error, None, "crash_at={crash_at}");
         // The interrupted step was found finished: its step_done comes before any new intent.
         if had_intent
-            && resumed_journal.calls().first()
-                == Some(&JournalCall::StepDone {
-                    index: skipped,
-                    next: resumed.steps[0].output.clone().unwrap(),
-                })
+            && matches!(resumed_journal.calls().first(), Some(JournalCall::StepDone { index, next, .. })
+                if *index == skipped && Some(next) == resumed.steps[0].output.as_ref())
         {
             found_done += 1;
         }
@@ -263,6 +268,7 @@ fn resume_skips_completed_steps() {
         ChainState {
             next_index: 2,
             current: start.clone(),
+            after: Some(("n2".into(), "out".into())),
             intent: None,
         },
         &journal,
@@ -328,6 +334,7 @@ fn reconciled_source_missing_stops_the_chain() {
     }];
     let intent = winflow_core::StepIntent {
         index: 0,
+        node_id: Some("n1".into()),
         action: actions[0].clone(),
         input: gone.clone(),
         target: fx.p("out").join("gone.docx"),
@@ -340,6 +347,7 @@ fn reconciled_source_missing_stops_the_chain() {
         ChainState {
             next_index: 0,
             current: gone.clone(),
+            after: None,
             intent: Some(intent),
         },
         &journal,
@@ -391,7 +399,14 @@ fn durable_script_failure_is_permanent_and_never_replayed() {
         rule_name: "r",
     };
     let journal = RecordingJournal::default();
-    let out = run_chain_durable(&actions, fresh(&file), &ctx, &journal, TOKEN, &|_| {});
+    let out = run_flow_durable(
+        &Flow::line(actions.to_vec()),
+        fresh(&file),
+        &ctx,
+        &journal,
+        TOKEN,
+        &|_| {},
+    );
     assert_eq!(
         out.error.as_deref(),
         Some("Le script a échoué (code 1) : boum")
@@ -412,9 +427,17 @@ fn durable_script_failure_is_permanent_and_never_replayed() {
     let state = ChainState {
         next_index: 0,
         current: file.clone(),
+        after: None,
         intent: Some(intent),
     };
-    let out = run_chain_durable(&actions, state, &ctx, &journal, TOKEN, &|_| {});
+    let out = run_flow_durable(
+        &Flow::line(actions.to_vec()),
+        state,
+        &ctx,
+        &journal,
+        TOKEN,
+        &|_| {},
+    );
     assert!(out.error.unwrap().starts_with("Le script a été interrompu"));
     assert!(!out.transient);
     assert_eq!(*runner.0.lock().unwrap(), 1);

@@ -1,5 +1,6 @@
 // Default value of each action / condition type. Pure data (no React) so the draft reducer can use it.
 import type { Action } from "../bindings/Action";
+import type { Case } from "../bindings/Case";
 import type { Condition } from "../bindings/Condition";
 import type { Trigger } from "../bindings/Trigger";
 
@@ -29,6 +30,14 @@ export const CONDITION_DEFAULTS: { [K in ConditionType]: () => Extract<Condition
   sizeAtLeast: () => ({ type: "sizeAtLeast", bytes: 0 }),
   sizeAtMost: () => ({ type: "sizeAtMost", bytes: 0 }),
 };
+
+/** A case starts with the most common condition. */
+export const newCase = (id: string, label: string): Case => ({
+  id,
+  label,
+  matchMode: "all",
+  conditions: [{ negate: false, condition: CONDITION_DEFAULTS.extension() }],
+});
 
 export type TriggerType = Trigger["type"];
 

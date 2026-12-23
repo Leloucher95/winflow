@@ -1,15 +1,12 @@
 import type { JobRow } from "../../bindings/JobRow";
+import { baseName } from "../../lib/flow";
 import { jobStatusLabel } from "../../lib/jobs";
-
-function fileName(path: string): string {
-  return path.split(/[\\/]/).pop() ?? path;
-}
 
 export function QueueSection({ jobs }: { jobs: JobRow[] }) {
   if (jobs.length === 0) return null;
   return (
-    <section className="mb-6">
-      <h2 className="mb-2 text-sm font-medium">En file d'attente</h2>
+    <section>
+      <h3 className="mb-2 text-sm font-medium">En file d'attente</h3>
       <table className="w-full text-left text-sm">
         <thead className="text-muted-foreground">
           <tr>
@@ -21,7 +18,7 @@ export function QueueSection({ jobs }: { jobs: JobRow[] }) {
         <tbody>
           {jobs.map((job) => (
             <tr key={job.id} className="border-t">
-              <td className="py-2">{fileName(job.sourcePath)}</td>
+              <td className="py-2">{baseName(job.sourcePath)}</td>
               <td>{job.ruleName ?? "—"}</td>
               <td>
                 {jobStatusLabel(job)}

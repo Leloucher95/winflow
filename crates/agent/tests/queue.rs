@@ -1,5 +1,8 @@
 //! The dispatcher on the durable queue (spec §6.6.4 to §6.6.6): retries, dead jobs, resumed chains.
 
+#[path = "../../core/tests/common/mod.rs"]
+mod common;
+
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -11,7 +14,9 @@ use winflow_agent::StabilityOpts;
 use winflow_core::convert::{ConvertError, PdfConverter};
 use winflow_core::engine::StepRecord;
 use winflow_core::testing::{FakeConverter, FlakyConverter, RecordingNotifier};
-use winflow_core::{partial_path, Action, IntentPhase, MatchMode, Rule, StepIntent, Trigger};
+use winflow_core::{
+    partial_path, Action, Flow, IntentPhase, MatchMode, Rule, RuleV1, StepIntent, Trigger,
+};
 use winflow_store::{JobState, Store};
 
 struct Fx {
@@ -60,7 +65,7 @@ impl Fx {
     }
 
     fn rule(&self, actions: Vec<Action>) -> Rule {
-        let r = Rule {
+        let r: Rule = RuleV1 {
             id: None,
             name: "Règle".into(),
             enabled: true,
@@ -71,7 +76,8 @@ impl Fx {
             match_mode: MatchMode::All,
             conditions: vec![],
             actions,
-        };
+        }
+        .into();
         self.store.lock().unwrap().save_rule(&r).unwrap()
     }
 
@@ -416,7 +422,8 @@ async fn resumed_job_with_pending_move_intent_finishes() {
         store.freeze_rule(id, "ancienne", &rule, now).unwrap();
         let intent = StepIntent {
             index: 0,
-            action: rule.actions[0].clone(),
+            node_id: Some("n1".into()),
+            action: common::mv(&fx.p("out")),
             input: input.clone(),
             target: target.clone(),
             partial: Some(partial_path(&fx.p("out"), &id.to_string(), 0)),
@@ -494,6 +501,7 @@ async fn rule_edited_mid_chain_finishes_with_frozen_rule() {
             input: file.clone(),
             output: Some(renamed.clone()),
             error: None,
+            ..Default::default()
         };
         store
             .record_step(
@@ -507,9 +515,7 @@ async fn rule_edited_mid_chain_finishes_with_frozen_rule() {
             .unwrap();
         // The rule is edited before the restart.
         let mut edited = frozen.clone();
-        edited.actions[1] = Action::Move {
-            destination: fx.p("other"),
-        };
+        edited.flow = Flow::line(vec![rename.clone(), common::mv(&fx.p("other"))]);
         store.save_rule(&edited).unwrap();
         d.set_rules(store.list_rules().unwrap());
         assert_eq!(store.requeue_orphans(Utc::now()).unwrap(), 1);
@@ -583,4 +589,80 @@ async fn scheduler_cancelled_before_start_claims_nothing() {
     assert_eq!(never.first_started_at, None, "claimed after shutdown");
     assert!(fresh.exists());
     assert!(fx.runs().is_empty());
+}
+
+/// Killed while the photo is being converted inside its branch: the other branch is never taken, and nothing
+/// is done twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_inside_a_branch_then_restart_resumes() {
+    use common::{act, branch, case, contains, edge, flow_rule, mv, rename};
+    let fx = Fx::new();
+    let mut rule = flow_rule(Flow {
+        trigger_position: None,
+        nodes: vec![
+            branch("b", vec![case("c1", "Factures", vec![contains("facture")])]),
+            // The new name no longer satisfies the case: crossing the branch again would go elsewhere.
+            act("nom", rename("x")),
+            act("pdf", Action::ConvertToPdf { keep_source: false }),
+            act("autre", mv(&fx.p("other"))),
+            act("fin", mv(&fx.p("out"))),
+        ],
+        edges: vec![
+            edge("trigger", "out", "b"),
+            edge("b", "c1", "nom"),
+            edge("nom", "out", "pdf"),
+            edge("pdf", "out", "fin"),
+            edge("b", "else", "autre"),
+        ],
+    });
+    rule.trigger = fx.rule(vec![rename("x")]).trigger;
+    let rule = fx.store.lock().unwrap().save_rule(&rule).unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let a = fx.dispatcher(
+        Arc::new(BlockingConverter {
+            started: Mutex::new(started_tx),
+            release: Mutex::new(release_rx),
+        }),
+        vec![rule.clone()],
+    );
+    let file = fx.write("in/facture.docx");
+    let task_a = {
+        let a = a.clone();
+        tokio::spawn(async move { a.handle_path(file).await })
+    };
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("A started converting");
+    task_a.abort();
+    let _ = task_a.await;
+
+    let b = Dispatcher::new(
+        Arc::new(Mutex::new(Store::open(&fx.db()).unwrap())),
+        Some(Arc::new(FakeConverter::default())),
+        fx.notifier.clone(),
+        stability(),
+        queue_opts(),
+    );
+    b.set_rules(vec![rule]);
+    Store::open(&fx.db())
+        .unwrap()
+        .requeue_orphans(Utc::now())
+        .unwrap();
+    let results = b.drain().await;
+    let [JobResult::Done(report)] = results.as_slice() else {
+        panic!("{results:?}");
+    };
+    let walked: Vec<&str> = report
+        .steps
+        .iter()
+        .filter_map(|s| s.node_id.as_deref())
+        .collect();
+    assert_eq!(walked, ["b", "nom", "pdf", "fin"]);
+    assert_eq!(fx.files_in("out"), ["x.pdf"]);
+    assert!(fx.files_in("in").is_empty());
+    assert!(fx.files_in("other").is_empty());
+    assert_eq!(fx.runs().len(), 1);
+    let _ = release_tx.send(());
 }

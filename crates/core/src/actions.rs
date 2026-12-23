@@ -132,7 +132,7 @@ impl From<ConvertError> for ActionError {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PlannedStep {
-    /// `Action::kind()`.
+    /// `Action::kind()`, or `branch` for a crossed branch (then the file stays where it is).
     pub action: String,
     pub input: PathBuf,
     /// Where the effect lands: new name, destination, PDF.
@@ -140,6 +140,11 @@ pub struct PlannedStep {
     /// Path handed to the next action (spec §6.2: `Copy` hands the original on).
     pub next: PathBuf,
     pub note: Option<String>,
+    /// The flow node this step stands for; `None` outside a flow.
+    pub node_id: Option<String>,
+    /// A crossed branch only: the port taken, and its label.
+    pub port: Option<String>,
+    pub label: Option<String>,
 }
 
 pub const NOTE_UNCHANGED_NAME: &str = "Nom inchangé";
@@ -171,6 +176,9 @@ pub fn plan_action(
         target,
         next,
         note,
+        node_id: None,
+        port: None,
+        label: None,
     };
 
     Ok(match action {
@@ -272,6 +280,7 @@ pub fn apply_with(
         ctx,
         &StepEnv {
             index: 0,
+            node_id: None,
             token: &token,
             journal: &NoJournal,
             on_target,
@@ -283,6 +292,8 @@ pub fn apply_with(
 /// records its intents (spec §6.6.5).
 pub struct StepEnv<'a> {
     pub index: usize,
+    /// The flow node being run, copied into its intents.
+    pub node_id: Option<&'a str>,
     pub token: &'a str,
     pub journal: &'a dyn Journal,
     /// Called with every candidate name, before it is journaled and created (see [`apply_with`]).
@@ -316,6 +327,7 @@ pub fn apply_step(
     // whether the link works (same volume, NTFS) is only known once it has been tried.
     let intent_in = |dir: &Path| StepIntent {
         index: env.index,
+        node_id: env.node_id.map(Into::into),
         action: action.clone(),
         input: current.to_path_buf(),
         target: PathBuf::new(),
@@ -446,6 +458,7 @@ pub fn apply_step(
             env.journal
                 .intent(&StepIntent {
                     index: env.index,
+                    node_id: env.node_id.map(Into::into),
                     action: action.clone(),
                     input: current.to_path_buf(),
                     target: PathBuf::new(),

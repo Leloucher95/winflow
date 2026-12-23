@@ -2,7 +2,8 @@
 //! graph editor reuses for each branch (spec §14.3).
 
 use crate::actions::{apply_step, ActionContext, ActionError, StepEnv};
-use crate::conditions::{matches, FileFacts};
+use crate::conditions::FileFacts;
+use crate::flow::{choose, Flow, Node, NodeKind, BRANCH, OUT, TRIGGER};
 use crate::journal::{unique_token, Journal, NoJournal, StepIntent};
 use crate::model::{Action, Rule, Trigger};
 use crate::reconcile::{reconcile, Reconciled};
@@ -21,15 +22,35 @@ pub enum RunStatus {
     Skipped,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StepRecord {
-    /// `Action::kind()`.
+    /// `Action::kind()`, or `branch` for a crossed branch (then `output == input`).
     pub action: String,
     pub input: PathBuf,
     pub output: Option<PathBuf>,
     pub error: Option<String>,
+    /// The flow node this step ran. `None` in runs older than v0.4.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// A crossed branch only: the port taken, and its label.
+    #[serde(default)]
+    pub port: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Whether a step is an action (progress), not a crossed branch.
+pub fn is_action(step: &StepRecord) -> bool {
+    step.action != BRANCH
+}
+
+/// Where the recorded steps leave the file: the last node, and the port it left by.
+pub fn position_after(steps: &[StepRecord]) -> Option<(String, String)> {
+    let last = steps.last()?;
+    let port = last.port.clone().unwrap_or_else(|| OUT.into());
+    Some((last.node_id.clone()?, port))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,13 +80,16 @@ pub struct ChainOutcome {
     pub transient: bool,
 }
 
-/// Where a chain stands in the journal (spec §6.6.5): the next step to run, the path it receives, and the
-/// intent of a step that was started but not recorded as done (to reconcile first).
+/// Where a chain stands in the journal (spec §6.6.5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChainState {
+    /// Steps already recorded, crossed branches included; it names the steps' work files.
     pub next_index: usize,
     pub current: PathBuf,
-    /// Expected to be the intent of step `next_index`.
+    /// The last finished node and the port it left by ([`position_after`]); `None`: start at the trigger.
+    pub after: Option<(String, String)>,
+    /// A step started but not recorded as done. Reconciled first; its node is then the one to run, whatever
+    /// `after` says.
     pub intent: Option<StepIntent>,
 }
 
@@ -107,11 +131,22 @@ pub fn run_chain_with(
     ctx: &ActionContext,
     on_target: &dyn Fn(&Path),
 ) -> ChainOutcome {
-    run_chain_durable(
-        actions,
+    run_fresh(&Flow::line(actions.to_vec()), start, ctx, on_target)
+}
+
+/// The whole flow on `start`, outside the durable queue.
+fn run_fresh(
+    flow: &Flow,
+    start: &Path,
+    ctx: &ActionContext,
+    on_target: &dyn Fn(&Path),
+) -> ChainOutcome {
+    run_flow_durable(
+        flow,
         ChainState {
             next_index: 0,
             current: start.to_path_buf(),
+            after: None,
             intent: None,
         },
         ctx,
@@ -121,13 +156,13 @@ pub fn run_chain_with(
     )
 }
 
-/// Runs `actions` from `state.next_index` on `state.current`, each step framed by `journal` (spec §6.6.5).
-/// A started step (`state.intent`) is reconciled first: found finished, it is recorded as done; otherwise
-/// it is run again. Stops at the first error, a journal write included. `steps` and `produced` only hold
-/// what this call ran or found finished. `token` names the steps' work files: the same job must pass the
-/// same token on every attempt.
-pub fn run_chain_durable(
-    actions: &[Action],
+/// Walks `flow` from where `state` stands, each step framed by `journal` (spec §6.6.5). A branch looks at the
+/// file as it is when the walk reaches it, and is recorded as a step of its own. A started action
+/// (`state.intent`) is reconciled first: found finished, it is recorded as done; otherwise it is run again.
+/// Stops at the first error, a journal write included. `steps` and `produced` only hold what this call ran or
+/// found finished. `token` names the steps' work files: the same job must pass the same token on every attempt.
+pub fn run_flow_durable(
+    flow: &Flow,
     state: ChainState,
     ctx: &ActionContext,
     journal: &dyn Journal,
@@ -136,86 +171,130 @@ pub fn run_chain_durable(
 ) -> ChainOutcome {
     let mut index = state.next_index;
     let mut outcome = ChainOutcome {
-        steps: Vec::with_capacity(actions.len().saturating_sub(index)),
+        steps: Vec::new(),
         produced: Vec::new(),
         final_path: state.current,
         error: None,
         transient: false,
     };
+    let mut next = match &state.after {
+        Some((from, port)) => flow.next(from, port),
+        None => flow.next(TRIGGER, OUT),
+    };
 
     if let Some(intent) = state.intent {
         debug_assert_eq!(intent.index, index, "the intent belongs to the next step");
-        match reconcile(&intent) {
-            Ok(Reconciled::Redo) => {}
+        next = intent
+            .node_id
+            .as_deref()
+            .and_then(|id| flow.node(id))
+            .or(next);
+        let node_id = intent.node_id.clone();
+        let failed = match reconcile(&intent) {
+            Ok(Reconciled::Redo) => None,
             Ok(Reconciled::Done(step)) => {
                 let record = StepRecord {
                     action: intent.action.kind().into(),
                     input: intent.input.clone(),
                     output: Some(step.output.clone()),
-                    error: None,
+                    node_id: node_id.clone(),
+                    ..Default::default()
                 };
-                if !finish_step(
-                    &mut outcome,
-                    journal,
-                    index,
-                    record,
-                    step.produced,
-                    step.output,
-                ) {
+                if !finish_step(&mut outcome, journal, index, record, step.produced) {
                     return outcome;
                 }
                 index += 1;
+                next = next.and_then(|n| flow.next(&n.id, OUT));
+                None
             }
-            Ok(Reconciled::SourceMissing(p)) => {
-                fail(
-                    &mut outcome,
-                    &intent.action,
-                    intent.input,
-                    ActionError::SourceMissing(p),
-                );
-                return outcome;
-            }
-            Err(e) => {
-                fail(&mut outcome, &intent.action, intent.input, e);
-                return outcome;
-            }
+            Ok(Reconciled::SourceMissing(p)) => Some(ActionError::SourceMissing(p)),
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            fail(
+                &mut outcome,
+                intent.action.kind(),
+                node_id,
+                intent.input,
+                &e,
+            );
+            return outcome;
         }
     }
 
-    for (index, action) in actions.iter().enumerate().skip(index) {
+    // Bounded: a corrupt flow with a loop ends too.
+    for index in index..index + flow.nodes.len() {
+        let Some(node) = next else { break };
         let input = outcome.final_path.clone();
+        let node_id = Some(node.id.clone());
+        let kind = match &node.kind {
+            NodeKind::Action { action } => action.kind(),
+            NodeKind::Branch { .. } => BRANCH,
+        };
         let env = StepEnv {
             index,
+            node_id: Some(&node.id),
             token,
             journal,
             on_target,
         };
-        match apply_step(action, &input, ctx, &env) {
-            Ok(step) => {
-                let record = StepRecord {
-                    action: action.kind().into(),
-                    input,
-                    output: Some(step.output.clone()),
-                    error: None,
-                };
-                if !finish_step(
-                    &mut outcome,
-                    journal,
-                    index,
-                    record,
-                    step.produced,
-                    step.output,
-                ) {
+        match run_node(node, &input, ctx, &env) {
+            Ok((record, produced)) => {
+                next = flow.next(&node.id, record.port.as_deref().unwrap_or(OUT));
+                if !finish_step(&mut outcome, journal, index, record, produced) {
                     break;
                 }
             }
             Err(e) => {
-                fail(&mut outcome, action, input, e);
+                fail(&mut outcome, kind, node_id, input, &e);
                 break;
             }
         }
     }
     outcome
+}
+
+/// Runs one node on `input`: the record of the finished step, and the files it created.
+fn run_node(
+    node: &Node,
+    input: &Path,
+    ctx: &ActionContext,
+    env: &StepEnv,
+) -> Result<(StepRecord, Vec<PathBuf>), ActionError> {
+    let record = |action: &str, output: PathBuf| StepRecord {
+        action: action.into(),
+        input: input.to_path_buf(),
+        output: Some(output),
+        node_id: Some(node.id.clone()),
+        ..Default::default()
+    };
+    match &node.kind {
+        NodeKind::Action { action } => {
+            let step = apply_step(action, input, ctx, env)?;
+            Ok((record(action.kind(), step.output), step.produced))
+        }
+        NodeKind::Branch { cases } => {
+            let facts = FileFacts::from_path(input).map_err(|e| {
+                let gone = e.kind() == std::io::ErrorKind::NotFound;
+                let error = ActionError::from(e);
+                // Some unreachable shares are reported as `NotFound`: those are worth another try.
+                if gone && !error.is_transient() {
+                    ActionError::SourceMissing(input.to_path_buf())
+                } else {
+                    error
+                }
+            })?;
+            let (port, label) = choose(cases, &facts);
+            Ok((
+                StepRecord {
+                    port: Some(port.into()),
+                    label: Some(label.into()),
+                    ..record(BRANCH, input.to_path_buf())
+                },
+                vec![],
+            ))
+        }
+    }
 }
 
 /// Records a finished step in `journal`, then in `outcome`. If the journal refuses it, the step's effects are
@@ -226,8 +305,11 @@ fn finish_step(
     index: usize,
     mut record: StepRecord,
     produced: Vec<PathBuf>,
-    next: PathBuf,
 ) -> bool {
+    let next = record
+        .output
+        .clone()
+        .unwrap_or_else(|| record.input.clone());
     let written = journal.step_done(index, &record, &produced, &next);
     outcome.produced.extend(produced);
     outcome.final_path = next;
@@ -247,14 +329,21 @@ fn finish_step(
 }
 
 /// Records the failed step and stops the chain on `e`.
-fn fail(outcome: &mut ChainOutcome, action: &Action, input: PathBuf, e: ActionError) {
+fn fail(
+    outcome: &mut ChainOutcome,
+    action: &str,
+    node_id: Option<String>,
+    input: PathBuf,
+    e: &ActionError,
+) {
     outcome.steps.push(StepRecord {
-        action: action.kind().into(),
+        action: action.into(),
         input,
-        output: None,
         error: Some(e.to_string()),
+        node_id,
+        ..Default::default()
     });
-    stop(outcome, &e);
+    stop(outcome, e);
 }
 
 fn stop(outcome: &mut ChainOutcome, e: &ActionError) {
@@ -262,7 +351,7 @@ fn stop(outcome: &mut ChainOutcome, e: &ActionError) {
     outcome.transient = e.is_transient();
 }
 
-/// Evaluates the rule's conditions on `path`, then runs its actions.
+/// Sends `path` down the rule's flow; `Skipped` when it reaches no action.
 pub fn run_rule(rule: &Rule, path: &Path, ctx: &ActionContext) -> RunReport {
     run_rule_with(rule, path, ctx, &|_| {})
 }
@@ -294,9 +383,9 @@ pub fn run_rule_with(
             report.status = RunStatus::Failed;
             report.error = Some(format!("Lecture du fichier impossible : {e}"));
         }
-        Ok(facts) if !matches(rule.match_mode, &rule.conditions, &facts) => {}
+        Ok(facts) if !rule.flow.takes(&facts) => {}
         Ok(_) => {
-            let chain = run_chain_with(&rule.actions, path, ctx, on_target);
+            let chain = run_fresh(&rule.flow, path, ctx, on_target);
             report.status = if chain.error.is_some() {
                 RunStatus::Failed
             } else {

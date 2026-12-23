@@ -1,5 +1,6 @@
 //! Condition evaluation (spec §2, §5.1).
 
+use crate::flow::Check;
 use crate::model::{Condition, MatchMode};
 use globset::{GlobBuilder, GlobMatcher};
 use std::path::{Path, PathBuf};
@@ -82,12 +83,13 @@ pub fn evaluate(condition: &Condition, facts: &FileFacts) -> bool {
 }
 
 /// Combines conditions with `All` (AND) or `Any` (OR). No condition means "always true".
-pub fn matches(mode: MatchMode, conditions: &[Condition], facts: &FileFacts) -> bool {
-    if conditions.is_empty() {
+pub fn matches(mode: MatchMode, checks: &[Check], facts: &FileFacts) -> bool {
+    let holds = |c: &Check| evaluate(&c.condition, facts) != c.negate;
+    if checks.is_empty() {
         return true;
     }
     match mode {
-        MatchMode::All => conditions.iter().all(|c| evaluate(c, facts)),
-        MatchMode::Any => conditions.iter().any(|c| evaluate(c, facts)),
+        MatchMode::All => checks.iter().all(holds),
+        MatchMode::Any => checks.iter().any(holds),
     }
 }

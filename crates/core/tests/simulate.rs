@@ -1,3 +1,5 @@
+mod common;
+
 use chrono::{Local, TimeZone};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,7 +7,7 @@ use winflow_core::actions::ActionContext;
 use winflow_core::engine::run_rule;
 use winflow_core::simulate::*;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
-use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
+use winflow_core::{Action, Condition, Flow, MatchMode, Rule, RuleV1, Trigger};
 
 fn now() -> chrono::DateTime<Local> {
     Local.with_ymd_and_hms(2026, 3, 5, 10, 0, 0).unwrap()
@@ -19,7 +21,7 @@ fn setup() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn rule(conditions: Vec<Condition>, actions: Vec<Action>) -> Rule {
-    Rule {
+    RuleV1 {
         id: Some(1),
         name: "Essai".into(),
         enabled: true,
@@ -31,6 +33,7 @@ fn rule(conditions: Vec<Condition>, actions: Vec<Action>) -> Rule {
         conditions,
         actions,
     }
+    .into()
 }
 
 fn rename_then_move(d: &Path) -> Vec<Action> {
@@ -94,7 +97,9 @@ fn skipped_when_conditions_fail() {
     }];
     let sim = simulate_rule(&rule(docx, rename_then_move(d.path())), &scan, now());
     assert!(!sim.matched);
-    assert!(sim.steps.is_empty());
+    // Only the branch that said no.
+    assert_eq!(sim.steps.len(), 1);
+    assert_eq!(sim.steps[0].label.as_deref(), Some("Sinon"));
     assert_eq!(sim.final_path, None);
     assert_eq!(sim.error, None);
 }
@@ -264,4 +269,87 @@ fn simulation_marks_script_not_run() {
     assert_eq!(sim.steps[0].next, scan);
     assert_eq!(sim.final_path, Some(scan));
     assert_eq!(entries(d.path()), ["scan.pdf"]);
+}
+
+#[test]
+fn simulation_matches_the_real_run_on_every_path() {
+    let (d, _) = setup();
+    let flow = common::tri(&d.path().join("photos"));
+    for name in ["plage.jpg", "facture.pdf", "notes.txt"] {
+        let file = d.path().join(name);
+        std::fs::write(&file, "x").unwrap();
+        let r = common::flow_rule(flow.clone());
+        let sim = simulate_rule(&r, &file, now());
+        let converter = FakeConverter::default();
+        let notifier = RecordingNotifier::default();
+        let ctx = ActionContext {
+            now: now(),
+            converter: Some(&converter),
+            notifier: &notifier,
+            script: None,
+            rule_name: "",
+        };
+        let report = run_rule(&r, &file, &ctx);
+        assert_eq!(sim.final_path, report.final_path, "{name}");
+        assert_eq!(sim.matched, name != "notes.txt");
+        if sim.matched {
+            let nodes =
+                |ids: Vec<&Option<String>>| ids.into_iter().flatten().cloned().collect::<Vec<_>>();
+            assert_eq!(
+                nodes(sim.steps.iter().map(|s| &s.node_id).collect()),
+                nodes(report.steps.iter().map(|s| &s.node_id).collect()),
+            );
+        }
+    }
+}
+
+#[test]
+fn simulation_lists_the_branches_of_an_unmatched_file() {
+    let (d, scan) = setup();
+    let sim = simulate_rule(
+        &common::flow_rule(common::tri(&d.path().join("photos"))),
+        &scan,
+        now(),
+    );
+    assert!(!sim.matched);
+    assert_eq!(sim.final_path, None);
+    let step = &sim.steps[0];
+    assert_eq!(sim.steps.len(), 1);
+    assert_eq!(step.action, "branch");
+    assert_eq!(step.node_id.as_deref(), Some("b"));
+    assert_eq!(step.port.as_deref(), Some("else"));
+    assert_eq!(
+        (&step.target, &step.next),
+        (&step.input.clone(), &step.input.clone())
+    );
+}
+
+#[test]
+fn size_conditions_after_a_simulated_conversion_use_the_original_size() {
+    use common::{act, branch, case, edge, mv};
+    let (d, _) = setup();
+    let file = d.path().join("gros.docx");
+    std::fs::write(&file, vec![0; 5000]).unwrap();
+    let flow = Flow {
+        trigger_position: None,
+        nodes: vec![
+            act("pdf", Action::ConvertToPdf { keep_source: true }),
+            branch(
+                "taille",
+                vec![case(
+                    "c1",
+                    "Gros",
+                    vec![Condition::SizeAtLeast { bytes: 5000 }],
+                )],
+            ),
+            act("range", mv(&d.path().join("gros"))),
+        ],
+        edges: vec![
+            edge("trigger", "out", "pdf"),
+            edge("pdf", "out", "taille"),
+            edge("taille", "c1", "range"),
+        ],
+    };
+    let sim = simulate_rule(&common::flow_rule(flow), &file, now());
+    assert_eq!(sim.final_path, Some(d.path().join("gros").join("gros.pdf")));
 }

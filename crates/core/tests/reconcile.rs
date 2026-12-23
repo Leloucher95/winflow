@@ -27,6 +27,7 @@ impl Fx {
     fn intent(&self, action: Action, phase: IntentPhase) -> StepIntent {
         StepIntent {
             index: 0,
+            node_id: None,
             action,
             input: self.p("in.txt"),
             target: self.p("out.txt"),

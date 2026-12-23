@@ -25,9 +25,13 @@ export function AutostartToggle() {
   }
 
   return (
-    <div className="flex items-center gap-2 text-sm">
-      <Checkbox id={id} checked={enabled} onCheckedChange={(v) => change(v === true)} />
-      <Label htmlFor={id}>Lancer l'agent au démarrage de Windows</Label>
+    <div className="flex flex-col gap-1 text-xs">
+      <div className="flex items-start gap-2">
+        <Checkbox id={id} checked={enabled} onCheckedChange={(v) => change(v === true)} />
+        <Label htmlFor={id} className="text-xs leading-4 font-normal">
+          Lancer au démarrage de Windows
+        </Label>
+      </div>
       {error && <span className="text-destructive">{error}</span>}
     </div>
   );

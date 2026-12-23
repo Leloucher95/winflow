@@ -4,7 +4,7 @@ use std::path::Path;
 use winflow_core::actions::ActionContext;
 use winflow_core::engine::*;
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
-use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
+use winflow_core::{Action, Condition, MatchMode, Rule, RuleV1, Trigger};
 
 fn trigger(folder: &Path, recursive: bool) -> Trigger {
     Trigger::FileAppeared {
@@ -14,7 +14,7 @@ fn trigger(folder: &Path, recursive: bool) -> Trigger {
 }
 
 fn rule(folder: &Path, conditions: Vec<Condition>, actions: Vec<Action>) -> Rule {
-    Rule {
+    RuleV1 {
         id: Some(7),
         name: "Test".into(),
         enabled: true,
@@ -23,6 +23,7 @@ fn rule(folder: &Path, conditions: Vec<Condition>, actions: Vec<Action>) -> Rule
         conditions,
         actions,
     }
+    .into()
 }
 
 fn with_ctx<T>(f: impl FnOnce(&ActionContext) -> T) -> T {

@@ -1,14 +1,22 @@
-//! Rules table. `definition` holds `{schemaVersion, trigger, matchMode, conditions, actions}`.
+//! Rules table. `definition` holds `{schemaVersion, trigger, flow}`. Format 1 (v0.3: `{trigger, matchMode,
+//! conditions, actions}`) is converted when read, and rewritten only when its rule is saved.
 
 use crate::{Store, StoreError, DEFINITION_SCHEMA_VERSION};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use winflow_core::{Action, Condition, MatchMode, Rule, Trigger};
+use winflow_core::{Action, Condition, Flow, MatchMode, Rule, RuleV1, Trigger};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Definition {
     schema_version: u32,
+    trigger: Trigger,
+    flow: Flow,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DefinitionV1 {
     trigger: Trigger,
     match_mode: MatchMode,
     conditions: Vec<Condition>,
@@ -25,28 +33,31 @@ fn encode(rule: &Rule) -> Result<String, StoreError> {
     Ok(serde_json::to_string(&Definition {
         schema_version: DEFINITION_SCHEMA_VERSION,
         trigger: rule.trigger.clone(),
-        match_mode: rule.match_mode,
-        conditions: rule.conditions.clone(),
-        actions: rule.actions.clone(),
+        flow: rule.flow.clone(),
     })?)
 }
 
 fn decode(id: i64, name: String, enabled: bool, definition: &str) -> Result<Rule, StoreError> {
     let version = serde_json::from_str::<VersionProbe>(definition)?
         .schema_version
-        .unwrap_or(DEFINITION_SCHEMA_VERSION);
+        .unwrap_or(1);
     if version > DEFINITION_SCHEMA_VERSION {
         return Err(StoreError::UnsupportedSchema(version));
     }
-    let d: Definition = serde_json::from_str(definition)?;
+    let (trigger, flow) = if version == 1 {
+        let d: DefinitionV1 = serde_json::from_str(definition)?;
+        let flow = RuleV1::into_flow(&d.trigger, d.match_mode, d.conditions, d.actions);
+        (d.trigger, flow)
+    } else {
+        let d: Definition = serde_json::from_str(definition)?;
+        (d.trigger, d.flow)
+    };
     Ok(Rule {
         id: Some(id),
         name,
         enabled,
-        trigger: d.trigger,
-        match_mode: d.match_mode,
-        conditions: d.conditions,
-        actions: d.actions,
+        trigger,
+        flow,
     })
 }
 
@@ -88,6 +99,7 @@ impl Store {
     pub fn save_rule(&self, rule: &Rule) -> Result<Rule, StoreError> {
         let mut rule = rule.clone().normalized();
         rule.validate().map_err(StoreError::Invalid)?;
+        self.backup_before_format_2()?;
         let definition = encode(&rule)?;
         let now = now();
         match rule.id {

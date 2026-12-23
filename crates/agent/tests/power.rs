@@ -7,7 +7,7 @@ use winflow_agent::power::{
     probe_from, Executor, InputProbe, PowerRunner, CANCELLED, RULE_GONE, STOPPED,
 };
 use winflow_core::testing::RecordingNotifier;
-use winflow_core::{Action, MatchMode, PowerMode, Rule, Trigger};
+use winflow_core::{Action, MatchMode, PowerMode, Rule, RuleV1, Trigger};
 use winflow_store::{RunRow, Store};
 
 /// `TRAY_LINK` is process-wide: tests that read or set it run one at a time.
@@ -66,7 +66,7 @@ impl Fx {
 }
 
 fn unsaved_rule() -> Rule {
-    Rule {
+    RuleV1 {
         id: None,
         name: "Nuit".into(),
         enabled: true,
@@ -84,6 +84,7 @@ fn unsaved_rule() -> Rule {
             countdown_secs: 30,
         }],
     }
+    .into()
 }
 
 async fn runs(fx: &Fx, n: usize) -> Vec<RunRow> {

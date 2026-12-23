@@ -1,4 +1,5 @@
 import { Fragment, useRef, useState } from "react";
+import { CheckIcon, ChevronRightIcon, TriangleAlertIcon } from "lucide-react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -9,24 +10,18 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
 import { listJobs, listRuns, retryJob, undoRun } from "../../api";
 import type { JobRow } from "../../bindings/JobRow";
 import type { RunRow } from "../../bindings/RunRow";
-import { stepLabel } from "../../lib/kinds";
+import { baseName } from "../../lib/flow";
+import { formatDate } from "../../lib/format";
 import { usePolling } from "../../lib/usePolling";
 import { QueueSection } from "./QueueSection";
+import { RunTrail } from "./RunTrail";
 
 const POLL_MS = 2000;
 const LIMIT = 200;
-
-function fileName(path: string): string {
-  return path.split(/[\\/]/).pop() ?? path;
-}
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString("fr-FR");
-}
 
 export function HistoryPage() {
   const [runs, setRuns] = useState<RunRow[] | null>(null);
@@ -88,19 +83,25 @@ export function HistoryPage() {
   if (error) return <p className="text-sm text-destructive">{error}</p>;
   if (runs === null) return null;
   if (runs.length === 0 && jobs.length === 0) {
-    return <p className="text-muted-foreground">Aucune exécution pour l'instant.</p>;
+    return (
+      <div className="mx-auto flex max-w-4xl flex-col gap-4">
+        <h2 className="text-xl font-semibold">Historique</h2>
+        <p className="text-muted-foreground">Aucune exécution pour l'instant.</p>
+      </div>
+    );
   }
 
   return (
-    <>
+    <div className="mx-auto flex max-w-4xl flex-col gap-4">
+      <h2 className="text-xl font-semibold">Historique</h2>
       <QueueSection jobs={jobs} />
-      {retryError && <p className="mb-2 text-sm text-destructive">{retryError}</p>}
+      {retryError && <p className="text-sm text-destructive">{retryError}</p>}
       {runs.length > 0 && (
         <table className="w-full text-left text-sm">
           <thead className="text-muted-foreground">
             <tr>
-              <th className="py-2">Date</th>
-              <th>Règle</th>
+              <th className="py-2 pr-4">Date</th>
+              <th className="pr-4">Règle</th>
               <th>Fichier</th>
               <th>Résultat</th>
             </tr>
@@ -109,66 +110,71 @@ export function HistoryPage() {
             {runs.map((run) => (
               <Fragment key={run.id}>
                 <tr className="border-t">
-                  <td className="py-2">{formatDate(run.startedAt)}</td>
-                  <td>{run.ruleName}</td>
-                  <td>
+                  <td className="py-2 pr-4">{formatDate(run.startedAt)}</td>
+                  <td className="pr-4">{run.ruleName}</td>
+                  <td className="pr-4">
                     <button
                       type="button"
-                      className="underline-offset-2 hover:underline"
+                      className="flex items-center gap-1 rounded-md text-left break-all underline-offset-2 outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50"
                       aria-expanded={open === run.id}
                       onClick={() => setOpen(open === run.id ? null : run.id)}
                     >
-                      {fileName(run.sourcePath) || "—"}
+                      <ChevronRightIcon
+                        className={`size-4 shrink-0 text-muted-foreground transition-transform ${open === run.id ? "rotate-90" : ""}`}
+                        aria-hidden="true"
+                      />
+                      {baseName(run.sourcePath) || "—"}
                     </button>
                   </td>
-                  <td>
-                    {run.status === "success" ? (
-                      <span className="rounded bg-emerald-100 px-2 py-0.5 text-emerald-800">Réussi</span>
-                    ) : (
-                      <span className="rounded bg-red-100 px-2 py-0.5 text-red-800">Échec</span>
-                    )}
-                    {run.canRetry && run.jobId !== null && (
-                      <button
-                        type="button"
-                        disabled={retryingId !== null}
-                        className="ml-2 rounded border px-2 py-0.5 hover:bg-muted disabled:opacity-50"
-                        onClick={() => void retry(run.jobId as number)}
-                      >
-                        Réessayer
-                      </button>
-                    )}
-                    {run.undoneAt && (
-                      <span className="ml-2 rounded bg-muted px-2 py-0.5 text-muted-foreground">Annulée</span>
-                    )}
-                    {run.canUndo && (
-                      <button
-                        type="button"
-                        disabled={undoing}
-                        className="ml-2 rounded border px-2 py-0.5 hover:bg-muted disabled:opacity-50"
-                        onClick={() => {
-                          setToUndo(run);
-                          setUndoOpen(true);
-                        }}
-                      >
-                        Annuler
-                      </button>
-                    )}
+                  <td className="py-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {run.status === "success" ? (
+                        <span className="inline-flex items-center gap-1 text-walk">
+                          <CheckIcon className="size-3.5" aria-hidden="true" />
+                          <span>Réussi</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-destructive">
+                          <TriangleAlertIcon className="size-3.5" aria-hidden="true" />
+                          <span>Échec</span>
+                        </span>
+                      )}
+                      {run.canRetry && run.jobId !== null && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={retryingId !== null}
+                          onClick={() => void retry(run.jobId as number)}
+                        >
+                          Réessayer
+                        </Button>
+                      )}
+                      {run.undoneAt && (
+                        <span className="rounded bg-muted px-2 py-0.5 text-muted-foreground">Annulée</span>
+                      )}
+                      {run.canUndo && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={undoing}
+                          onClick={() => {
+                            setToUndo(run);
+                            setUndoOpen(true);
+                          }}
+                        >
+                          Annuler
+                        </Button>
+                      )}
+                    </div>
                     {undoError?.id === run.id && <p className="text-destructive">{undoError.message}</p>}
                   </td>
                 </tr>
                 {open === run.id && (
                   <tr>
-                    <td colSpan={4} className="pb-3 pl-4">
-                      <ol className="list-decimal pl-5">
-                        {run.steps.map((step, i) => (
-                          <li key={i}>
-                            {stepLabel(step.action)} :{" "}
-                            {step.error ? <span className="text-destructive">{step.error}</span> : step.output}
-                          </li>
-                        ))}
-                      </ol>
-                      {run.error && run.steps.length === 0 && <p className="text-destructive">{run.error}</p>}
-                      {run.finalPath && <p className="text-muted-foreground">Fichier final : {run.finalPath}</p>}
+                    <td colSpan={4} className="pt-1 pb-4 pl-6">
+                      <RunTrail run={run} />
                     </td>
                   </tr>
                 )}
@@ -180,7 +186,7 @@ export function HistoryPage() {
       <AlertDialog open={undoOpen} onOpenChange={(o) => !o && !undoing && setUndoOpen(false)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Annuler l'exécution de « {toUndo && fileName(toUndo.sourcePath)} » ?</AlertDialogTitle>
+            <AlertDialogTitle>Annuler l'exécution de « {toUndo && baseName(toUndo.sourcePath)} » ?</AlertDialogTitle>
             <AlertDialogDescription>
               Les fichiers déplacés ou renommés reprennent leur place ; les copies et PDF créés partent à la Corbeille.
             </AlertDialogDescription>
@@ -199,6 +205,6 @@ export function HistoryPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </>
+    </div>
   );
 }

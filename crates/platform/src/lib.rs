@@ -3,6 +3,7 @@
 
 pub mod autostart;
 pub mod convert;
+pub mod process;
 pub mod script;
 pub mod system;
 pub mod toast;
@@ -10,6 +11,7 @@ pub mod trash;
 
 pub use autostart::{is_autostart_enabled, set_autostart};
 pub use convert::detect_converter;
+pub use process::stop_process;
 pub use script::PowerShellRunner;
 pub use system::{input_idle_secs, power, sample, KeepAwake};
 pub use toast::ToastNotifier;

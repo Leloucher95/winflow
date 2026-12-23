@@ -1,19 +1,47 @@
-// Registry of action and condition types: label, default value, one-line summary and configuration form.
+// Registry of step types: label, icon, default value, short detail and configuration form.
 // The ONLY place that switches on `type` for the UI (spec §14.3). The mapped types below make `tsc` fail if a
 // variant added on the Rust side is not described here.
-import { useEffect, useId, useState, type ComponentType } from "react";
+import { useId, useState, type ComponentType } from "react";
+import {
+  BellIcon,
+  CaseSensitiveIcon,
+  ClockIcon,
+  CopyIcon,
+  FileBadgeIcon,
+  FileTypeIcon,
+  FolderDownIcon,
+  FolderInputIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  MonitorOffIcon,
+  MoonIcon,
+  PowerIcon,
+  RegexIcon,
+  ReplaceIcon,
+  RotateCcwIcon,
+  SnowflakeIcon,
+  SplitIcon,
+  TerminalIcon,
+  TextCursorInputIcon,
+  type LucideIcon,
+} from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Action } from "../bindings/Action";
 import type { Condition } from "../bindings/Condition";
 import type { PowerMode } from "../bindings/PowerMode";
+import type { Rule } from "../bindings/Rule";
+import type { Trigger } from "../bindings/Trigger";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { NativeSelect } from "@/components/ui/native-select";
+import { Segmented } from "@/components/ui/segmented";
+import { TagInput } from "@/components/ui/tag-input";
 import { Textarea } from "@/components/ui/textarea";
 import { TemplatePreview } from "@/features/rules/TemplatePreview";
-import { ACTION_DEFAULTS, CONDITION_DEFAULTS, type ActionType, type ConditionType } from "./defaults";
+import { ACTION_DEFAULTS, CONDITION_DEFAULTS, type ActionType, type ConditionType, type TriggerType } from "./defaults";
+import { baseName, nodeOf, TRIGGER } from "./flow";
+import { triggerSummary } from "./triggerSummary";
 
 export type FormProps<T> = { value: T; onChange: (value: T) => void };
 
@@ -21,16 +49,24 @@ export type ActionKindDef<K extends ActionType> = {
   label: string;
   /** Verb used in the simulation and the history (« Déplacer », not « Déplacer vers »). */
   stepLabel: string;
+  icon: LucideIcon;
   create: () => Extract<Action, { type: K }>;
-  summary: (value: Extract<Action, { type: K }>) => string;
+  /** What tells this step from another of its kind, in a few words; empty while it is not set. */
+  detail: (value: Extract<Action, { type: K }>) => string;
   Form: ComponentType<FormProps<Extract<Action, { type: K }>>>;
 };
 
 export type ConditionKindDef<K extends ConditionType> = {
   label: string;
+  negatedLabel: string;
+  /** « est » / « n'est pas ». */
+  verbs: [string, string];
+  /** On the button that adds it. */
+  short: string;
+  icon: LucideIcon;
   create: () => Extract<Condition, { type: K }>;
-  summary: (value: Extract<Condition, { type: K }>) => string;
-  Form: ComponentType<FormProps<Extract<Condition, { type: K }>>>;
+  /** `label`: the label, or its negation. */
+  Form: ComponentType<FormProps<Extract<Condition, { type: K }>> & { label: string }>;
 };
 
 const KIB = 1024;
@@ -83,47 +119,58 @@ function CheckField({ label, checked, onChange }: { label: string; checked: bool
   );
 }
 
-/** Kilobytes in the UI, bytes in the rule. Local text state so that typing is never fought by re-renders. */
+/** Kilobytes in the UI, bytes in the rule. The typed text is kept as long as it says the same number. */
 function KibField({ label, bytes, onChange }: { label: string; bytes: number; onChange: (bytes: number) => void }) {
   const id = useId();
-  const [text, setText] = useState(bytes ? String(bytes / KIB) : "");
+  const [text, setText] = useState("");
+  const toBytes = (t: string) => Math.round(Number(t.replace(",", ".")) * KIB);
   return (
     <div className="flex flex-col gap-1">
       <Label htmlFor={id}>{label}</Label>
       <Input
         id={id}
         inputMode="numeric"
-        value={text}
+        value={toBytes(text) === bytes ? text : String(bytes / KIB)}
         onChange={(e) => {
+          const next = toBytes(e.target.value);
+          if (!Number.isFinite(next) || next < 0) return;
           setText(e.target.value);
-          const kib = Number(e.target.value.replace(",", "."));
-          if (Number.isFinite(kib) && kib >= 0) onChange(Math.round(kib * KIB));
+          onChange(next);
         }}
       />
     </div>
   );
 }
 
-function ExtensionsField({ value, onChange }: FormProps<Extract<Condition, { type: "extension" }>>) {
-  const id = useId();
-  const [text, setText] = useState(value.anyOf.join(", "));
-  useEffect(() => {
-    // Keep the field in sync if the draft is replaced from outside.
-    if (value.anyOf.join(", ") !== parseList(text).join(", ")) setText(value.anyOf.join(", "));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value.anyOf]);
+export const EXTENSION_SETS: Record<string, string[]> = {
+  Images: ["jpg", "jpeg", "png", "gif", "webp", "heic"],
+  Documents: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "txt"],
+  Vidéos: ["mp4", "mkv", "avi", "mov", "webm"],
+  Archives: ["zip", "rar", "7z", "tar", "gz"],
+};
+
+function ExtensionsField({
+  label,
+  value,
+  onChange,
+}: FormProps<Extract<Condition, { type: "extension" }>> & { label: string }) {
+  const set = (anyOf: string[]) => onChange({ ...value, anyOf });
   return (
-    <div className="flex flex-col gap-1">
-      <Label htmlFor={id}>L'extension est</Label>
-      <Input
-        id={id}
-        value={text}
-        placeholder="pdf, docx"
-        onChange={(e) => {
-          setText(e.target.value);
-          onChange({ ...value, anyOf: parseList(e.target.value) });
-        }}
-      />
+    <div className="flex flex-col gap-1.5">
+      <TagInput label={label} value={value.anyOf} onChange={set} parse={parseList} placeholder="pdf, docx" />
+      <div className="flex flex-wrap gap-1">
+        {Object.entries(EXTENSION_SETS).map(([name, extensions]) => (
+          <Button
+            key={name}
+            type="button"
+            size="xs"
+            variant="secondary"
+            onClick={() => set([...new Set([...value.anyOf, ...extensions])])}
+          >
+            {name}
+          </Button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -135,8 +182,6 @@ function parseList(text: string): string[] {
     .filter((s) => s !== "");
 }
 
-const sizeText = (bytes: number) => `${Math.round(bytes / KIB)} Ko`;
-
 export const POWER_MODE_LABELS: Record<PowerMode, string> = {
   shutdown: "Éteindre le PC",
   restart: "Redémarrer le PC",
@@ -144,25 +189,28 @@ export const POWER_MODE_LABELS: Record<PowerMode, string> = {
   hibernate: "Mettre en veille prolongée",
 };
 
+const POWER_MODE_ICONS: Record<PowerMode, LucideIcon> = {
+  shutdown: PowerIcon,
+  restart: RotateCcwIcon,
+  sleep: MoonIcon,
+  hibernate: SnowflakeIcon,
+};
+
 function PowerForm({ value, onChange }: FormProps<Extract<Action, { type: "power" }>>) {
-  const modeId = useId();
   const secsId = useId();
   return (
-    <div className="grid grid-cols-2 gap-2">
-      <div className="flex flex-col gap-1">
-        <Label htmlFor={modeId}>Action</Label>
-        <NativeSelect
-          id={modeId}
-          value={value.mode}
-          onChange={(e) => onChange({ ...value, mode: e.target.value as PowerMode })}
-        >
-          {(Object.keys(POWER_MODE_LABELS) as PowerMode[]).map((m) => (
-            <option key={m} value={m}>
-              {POWER_MODE_LABELS[m]}
-            </option>
-          ))}
-        </NativeSelect>
-      </div>
+    <div className="flex flex-col gap-3">
+      <Segmented
+        label="Action"
+        columns={1}
+        options={(Object.keys(POWER_MODE_LABELS) as PowerMode[]).map((m) => ({
+          value: m,
+          label: POWER_MODE_LABELS[m],
+          icon: POWER_MODE_ICONS[m],
+        }))}
+        value={value.mode}
+        onChange={(mode) => onChange({ ...value, mode })}
+      />
       <div className="flex flex-col gap-1">
         <Label htmlFor={secsId}>Compte à rebours (secondes)</Label>
         <Input
@@ -219,8 +267,9 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   rename: {
     stepLabel: "Renommer",
     label: "Renommer",
+    icon: TextCursorInputIcon,
     create: ACTION_DEFAULTS.rename,
-    summary: (a) => `Renommer en « ${a.template} »`,
+    detail: (a) => `en ${a.template}`,
     Form: ({ value, onChange }) => (
       <div className="flex flex-col gap-1">
         <TextField label="Gabarit" value={value.template} onChange={(template) => onChange({ ...value, template })} />
@@ -231,8 +280,9 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   move: {
     stepLabel: "Déplacer",
     label: "Déplacer vers",
+    icon: FolderInputIcon,
     create: ACTION_DEFAULTS.move,
-    summary: (a) => `Déplacer vers ${a.destination}`,
+    detail: (a) => a.destination && `vers ${baseName(a.destination)}`,
     Form: ({ value, onChange }) => (
       <FolderField label="Destination" value={value.destination} onChange={(destination) => onChange({ ...value, destination })} />
     ),
@@ -240,8 +290,9 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   copy: {
     stepLabel: "Copier",
     label: "Copier vers",
+    icon: CopyIcon,
     create: ACTION_DEFAULTS.copy,
-    summary: (a) => `Copier vers ${a.destination}`,
+    detail: (a) => a.destination && `vers ${baseName(a.destination)}`,
     Form: ({ value, onChange }) => (
       <FolderField label="Destination" value={value.destination} onChange={(destination) => onChange({ ...value, destination })} />
     ),
@@ -249,8 +300,9 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   convertToPdf: {
     stepLabel: "Convertir en PDF",
     label: "Convertir en PDF",
+    icon: FileBadgeIcon,
     create: ACTION_DEFAULTS.convertToPdf,
-    summary: (a) => (a.keepSource ? "Convertir en PDF" : "Convertir en PDF (sans conserver l'original)"),
+    detail: (a) => (a.keepSource ? "original conservé" : "sans conserver l'original"),
     Form: ({ value, onChange }) => (
       <CheckField label="Conserver l'original" checked={value.keepSource} onChange={(keepSource) => onChange({ ...value, keepSource })} />
     ),
@@ -258,8 +310,9 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   changeExtension: {
     stepLabel: "Changer l'extension",
     label: "Changer l'extension",
+    icon: ReplaceIcon,
     create: ACTION_DEFAULTS.changeExtension,
-    summary: (a) => `Changer l'extension en .${a.extension}`,
+    detail: (a) => a.extension && `en .${a.extension.replace(/^[\s.]+/, "").toLowerCase()}`,
     Form: ({ value, onChange }) => (
       <TextField label="Nouvelle extension" value={value.extension} onChange={(extension) => onChange({ ...value, extension })} />
     ),
@@ -267,10 +320,11 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   notify: {
     stepLabel: "Notifier",
     label: "Notifier",
+    icon: BellIcon,
     create: ACTION_DEFAULTS.notify,
-    summary: (a) => `Notifier « ${a.title} »`,
+    detail: (a) => a.title,
     Form: ({ value, onChange }) => (
-      <div className="grid grid-cols-2 gap-2">
+      <div className="flex flex-col gap-3">
         <TextField label="Titre" value={value.title} onChange={(title) => onChange({ ...value, title })} />
         <TextField label="Message" value={value.body} onChange={(body) => onChange({ ...value, body })} />
       </div>
@@ -279,15 +333,17 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   power: {
     stepLabel: "Éteindre / redémarrer / veille",
     label: "Éteindre / redémarrer / veille",
+    icon: PowerIcon,
     create: ACTION_DEFAULTS.power,
-    summary: (a) => `${POWER_MODE_LABELS[a.mode]} (après ${a.countdownSecs} s)`,
+    detail: (a) => `après ${a.countdownSecs} s`,
     Form: PowerForm,
   },
   runScript: {
     stepLabel: "Exécuter un script",
     label: "Exécuter un script",
+    icon: TerminalIcon,
     create: ACTION_DEFAULTS.runScript,
-    summary: (a) => `Exécuter un script (${a.script.split(/\r?\n/).length} ligne(s))`,
+    detail: (a) => a.script.trim() && `${a.script.trim().split(/\r?\n/).length} ligne(s)`,
     Form: ScriptForm,
   },
 };
@@ -295,17 +351,23 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
 export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
   extension: {
     label: "L'extension est",
+    negatedLabel: "L'extension n'est pas",
+    verbs: ["est", "n'est pas"],
+    short: "Extension",
+    icon: FileTypeIcon,
     create: CONDITION_DEFAULTS.extension,
-    summary: (c) => `extension ${c.anyOf.join(", ")}`,
     Form: ExtensionsField,
   },
   nameContains: {
     label: "Le nom contient",
+    negatedLabel: "Le nom ne contient pas",
+    verbs: ["contient", "ne contient pas"],
+    short: "Nom contient",
+    icon: CaseSensitiveIcon,
     create: CONDITION_DEFAULTS.nameContains,
-    summary: (c) => `nom contenant « ${c.text} »`,
-    Form: ({ value, onChange }) => (
+    Form: ({ label, value, onChange }) => (
       <div className="flex flex-col gap-2">
-        <TextField label="Le nom contient" value={value.text} onChange={(text) => onChange({ ...value, text })} />
+        <TextField label={label} value={value.text} onChange={(text) => onChange({ ...value, text })} />
         <CheckField
           label="Respecter la casse"
           checked={value.caseSensitive}
@@ -316,29 +378,46 @@ export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
   },
   nameGlob: {
     label: "Le nom correspond au motif",
+    negatedLabel: "Le nom ne correspond pas au motif",
+    verbs: ["correspond", "ne correspond pas"],
+    short: "Motif de nom",
+    icon: RegexIcon,
     create: CONDITION_DEFAULTS.nameGlob,
-    summary: (c) => `nom correspondant à « ${c.pattern} »`,
-    Form: ({ value, onChange }) => (
-      <TextField label="Le nom correspond au motif" value={value.pattern} onChange={(pattern) => onChange({ ...value, pattern })} />
+    Form: ({ label, value, onChange }) => (
+      <TextField label={label} value={value.pattern} onChange={(pattern) => onChange({ ...value, pattern })} />
     ),
   },
   sizeAtLeast: {
     label: "Taille minimale (Ko)",
+    negatedLabel: "Plus petit que (Ko)",
+    verbs: ["au moins", "moins de"],
+    short: "Taille minimale",
+    icon: Maximize2Icon,
     create: CONDITION_DEFAULTS.sizeAtLeast,
-    summary: (c) => `au moins ${sizeText(c.bytes)}`,
-    Form: ({ value, onChange }) => (
-      <KibField label="Taille minimale (Ko)" bytes={value.bytes} onChange={(bytes) => onChange({ ...value, bytes })} />
+    Form: ({ label, value, onChange }) => (
+      <KibField label={label} bytes={value.bytes} onChange={(bytes) => onChange({ ...value, bytes })} />
     ),
   },
   sizeAtMost: {
     label: "Taille maximale (Ko)",
+    negatedLabel: "Plus grand que (Ko)",
+    verbs: ["au plus", "plus de"],
+    short: "Taille maximale",
+    icon: Minimize2Icon,
     create: CONDITION_DEFAULTS.sizeAtMost,
-    summary: (c) => `au plus ${sizeText(c.bytes)}`,
-    Form: ({ value, onChange }) => (
-      <KibField label="Taille maximale (Ko)" bytes={value.bytes} onChange={(bytes) => onChange({ ...value, bytes })} />
+    Form: ({ label, value, onChange }) => (
+      <KibField label={label} bytes={value.bytes} onChange={(bytes) => onChange({ ...value, bytes })} />
     ),
   },
 };
+
+export const TRIGGER_KINDS: Record<TriggerType, { label: string; title: string; icon: LucideIcon }> = {
+  fileAppeared: { label: "Quand un fichier apparaît", title: "Fichier arrivé", icon: FolderDownIcon },
+  atTime: { label: "À une heure", title: "À une heure", icon: ClockIcon },
+  idle: { label: "Quand le PC est inactif", title: "PC inactif", icon: MonitorOffIcon },
+};
+
+export const BRANCH_KIND = { label: "Embranchement", icon: SplitIcon };
 
 /** Type-safe lookups for a value of unknown variant. */
 export function actionKind(action: Action): ActionKindDef<ActionType> {
@@ -351,5 +430,40 @@ export function conditionKind(condition: Condition): ConditionKindDef<ConditionT
 
 /** Step verb for an action kind coming from the backend as a plain string (history, simulation). */
 export function stepLabel(kind: string): string {
+  if (kind === "branch") return BRANCH_KIND.label;
   return kind in ACTION_KINDS ? ACTION_KINDS[kind as ActionType].stepLabel : kind;
+}
+
+/** Its icon; an action this version does not know gets the script's. */
+export function stepIcon(kind: string): LucideIcon {
+  if (kind === "branch") return BRANCH_KIND.icon;
+  return kind in ACTION_KINDS ? ACTION_KINDS[kind as ActionType].icon : TerminalIcon;
+}
+
+/** « Quand », « Si » or « Alors »: the color a step has everywhere. */
+export type Tone = "when" | "if" | "then";
+
+export const TONE_CLASS: Record<Tone, string> = {
+  when: "bg-when-soft text-when",
+  if: "bg-if-soft text-if",
+  then: "bg-then-soft text-then",
+};
+
+export type StepLook = { title: string; detail: string; icon: LucideIcon; tone: Tone };
+
+const triggerDetail = (t: Trigger) => (t.type === "fileAppeared" ? t.folder && `dans ${baseName(t.folder)}` : triggerSummary(t));
+
+/** How a step (or the trigger) shows on the canvas, in the panel and in the lists. */
+export function lookOf(rule: Rule, id: string): StepLook {
+  if (id === TRIGGER) {
+    const { title, icon } = TRIGGER_KINDS[rule.trigger.type];
+    return { title, icon, detail: triggerDetail(rule.trigger), tone: "when" };
+  }
+  const kind = nodeOf(rule.flow, id)?.kind;
+  if (kind?.type === "action") {
+    const { stepLabel: title, icon, detail } = actionKind(kind.action);
+    const power = kind.action.type === "power" ? POWER_MODE_LABELS[kind.action.mode] : null;
+    return { title: power ?? title, icon, detail: detail(kind.action), tone: "then" };
+  }
+  return { title: BRANCH_KIND.label, icon: BRANCH_KIND.icon, detail: `${(kind?.cases.length ?? 0) + 1} chemins`, tone: "if" };
 }

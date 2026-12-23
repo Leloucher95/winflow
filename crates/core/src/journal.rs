@@ -21,6 +21,9 @@ pub enum IntentPhase {
 #[serde(rename_all = "camelCase")]
 pub struct StepIntent {
     pub index: usize,
+    /// The flow node being run. `None` in jobs started by v0.3 (the store then finds it by rank).
+    #[serde(default)]
+    pub node_id: Option<String>,
     pub action: Action,
     pub input: PathBuf,
     /// The candidate name about to be created.

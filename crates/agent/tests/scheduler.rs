@@ -1,3 +1,6 @@
+#[path = "../../core/tests/common/mod.rs"]
+mod common;
+
 use chrono::{DateTime, Local, TimeZone, Utc};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +17,7 @@ use winflow_agent::StabilityOpts;
 use winflow_core::schedule::{IdleTracker, Sample};
 use winflow_core::script::ScriptRunner;
 use winflow_core::testing::RecordingNotifier;
-use winflow_core::{Action, MatchMode, PowerMode, Rule, Trigger};
+use winflow_core::{Action, Flow, MatchMode, PowerMode, Rule, RuleV1, Trigger};
 use winflow_store::Store;
 
 fn at(d: u32, h: u32, m: u32, s: u32) -> DateTime<Local> {
@@ -118,15 +121,18 @@ impl Fx {
             .store
             .lock()
             .unwrap()
-            .save_rule(&Rule {
-                id: None,
-                name: "Planifiée".into(),
-                enabled: true,
-                trigger,
-                match_mode: MatchMode::All,
-                conditions: vec![],
-                actions,
-            })
+            .save_rule(
+                &RuleV1 {
+                    id: None,
+                    name: "Planifiée".into(),
+                    enabled: true,
+                    trigger,
+                    match_mode: MatchMode::All,
+                    conditions: vec![],
+                    actions,
+                }
+                .into(),
+            )
             .unwrap();
         let rules = self.store.lock().unwrap().list_rules().unwrap();
         self.ctx.dispatcher.set_rules(rules);
@@ -692,7 +698,55 @@ fn file_rule(fx: &Fx) -> Trigger {
     }
 }
 
+/// trigger → « Vidéos » (mkv): notify, then power off ; « Images » (jpg): `other` ; « Sinon »: nothing.
+/// With `join`, the images power off too.
+fn videos_then_power(other: Action, join: bool) -> Flow {
+    use common::{act, branch, case, edge, ext};
+    let mut flow = Flow {
+        trigger_position: None,
+        nodes: vec![
+            branch(
+                "b",
+                vec![
+                    case("c1", "Vidéos", vec![ext("mkv")]),
+                    case("c2", "Images", vec![ext("jpg")]),
+                ],
+            ),
+            act("video", notify()),
+            act("image", other),
+            act("off", power().remove(0)),
+        ],
+        edges: vec![
+            edge("trigger", "out", "b"),
+            edge("b", "c1", "video"),
+            edge("b", "c2", "image"),
+            edge("video", "out", "off"),
+        ],
+    };
+    if join {
+        flow.edges.push(edge("image", "out", "off"));
+    }
+    flow
+}
+
 impl Fx {
+    /// A scheduled folder rule with this flow, fired on time over `files`. Returns the batch's jobs.
+    fn fire_batch(&self, flow: Flow, files: &[&str]) -> Vec<i64> {
+        for f in files {
+            self.file(f);
+        }
+        let folder = Some(self.dir.path().to_path_buf());
+        let id = self.add(at_time("22:00", None, folder), vec![notify()]);
+        let mut rule = self.store.lock().unwrap().get_rule(id).unwrap().unwrap();
+        rule.flow = flow;
+        self.store.lock().unwrap().save_rule(&rule).unwrap();
+        let rules = self.store.lock().unwrap().list_rules().unwrap();
+        self.ctx.dispatcher.set_rules(rules);
+        self.set_last(id, at(4, 21, 59, 0));
+        tick(&self.ctx, at(4, 22, 0, 5));
+        self.job_ids()
+    }
+
     /// Active job ids, ordered by source file name.
     fn job_ids(&self) -> Vec<i64> {
         let mut jobs = self.store.lock().unwrap().list_active_jobs().unwrap();
@@ -724,12 +778,9 @@ impl Fx {
     }
 
     fn replace_rule(&self, id: i64, actions: Vec<Action>) {
-        let rule = self.store.lock().unwrap().get_rule(id).unwrap().unwrap();
-        self.store
-            .lock()
-            .unwrap()
-            .save_rule(&Rule { actions, ..rule })
-            .unwrap();
+        let mut rule = self.store.lock().unwrap().get_rule(id).unwrap().unwrap();
+        rule.flow = Flow::line(actions);
+        self.store.lock().unwrap().save_rule(&rule).unwrap();
         let rules = self.store.lock().unwrap().list_rules().unwrap();
         self.ctx.dispatcher.set_rules(rules);
     }
@@ -1031,7 +1082,7 @@ async fn remove_rule_keeps_the_others() {
 
 #[test]
 fn keep_awake_only_while_an_idle_tracker_is_armed() {
-    let idle = Rule {
+    let idle: Rule = RuleV1 {
         id: Some(1),
         name: "Inactif".into(),
         enabled: true,
@@ -1043,7 +1094,8 @@ fn keep_awake_only_while_an_idle_tracker_is_armed() {
         match_mode: MatchMode::All,
         conditions: vec![],
         actions: power(),
-    };
+    }
+    .into();
     let mut trackers: HashMap<i64, IdleTracker> = HashMap::new();
     // No tracker yet: it starts armed.
     assert!(needs_keep_awake(&trackers, std::slice::from_ref(&idle)));
@@ -1079,4 +1131,62 @@ async fn a_file_written_by_the_rules_script_does_not_retrigger_it() {
     let second = fx.run_one(second).await;
     assert!(matches!(second, JobResult::Ignored), "{second:?}");
     assert_eq!(fx.scripts.ran.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_power_follows_the_branches() {
+    for (files, fires) in [
+        (vec!["a.jpg", "b.mkv"], true),  // one file reached it
+        (vec!["a.jpg", "b.jpg"], false), // all handled, elsewhere
+        (vec!["a.txt"], true),           // no file taken: nothing to tidy tonight
+        (vec!["a.jpg", "b.txt"], false), // the only file taken went elsewhere
+    ] {
+        let fx = fx(u64::MAX);
+        for id in fx.fire_batch(videos_then_power(notify(), false), &files) {
+            fx.run_one(id).await;
+        }
+        assert_eq!(fx.ctx.power.pending().is_some(), fires, "{files:?}");
+        fx.wait_calls(usize::from(fires)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merged_power_fires_once_per_batch() {
+    let fx = fx(u64::MAX);
+    let ids = fx.fire_batch(
+        videos_then_power(notify(), true),
+        &["a.jpg", "b.mkv", "c.jpg"],
+    );
+    for id in &ids[..2] {
+        fx.run_one(*id).await;
+        assert!(fx.ctx.power.pending().is_none(), "before the batch is over");
+    }
+    fx.run_one(ids[2]).await;
+    fx.wait_calls(1).await;
+    let runs = fx.store.lock().unwrap().list_runs(100).unwrap();
+    let systems = runs.iter().filter(|r| r.source_path.is_empty()).count();
+    assert_eq!(systems, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn system_rule_runs_scripts_in_link_order() {
+    let fx = fx(u64::MAX);
+    let mut actions = vec![script("one"), script("two")];
+    actions.extend(power());
+    let id = fx.add(at_time("22:00", None, None), actions);
+    let mut rule = fx.store.lock().unwrap().get_rule(id).unwrap().unwrap();
+    rule.flow.nodes.reverse();
+    fx.store.lock().unwrap().save_rule(&rule).unwrap();
+    fx.ctx.dispatcher.set_rules(vec![rule]);
+    fx.set_last(id, at(4, 21, 59, 30));
+    tick(&fx.ctx, at(4, 22, 0, 10));
+    fx.wait_calls(1).await;
+    let ran = fx.scripts.ran.lock().unwrap().clone();
+    assert_eq!(ran, [("one".to_string(), None), ("two".to_string(), None)]);
+    let runs = fx.wait_runs(2).await;
+    let scripts = runs
+        .iter()
+        .find(|r| r.steps[0].action == "runScript")
+        .unwrap();
+    assert_eq!(scripts.steps[1].node_id.as_deref(), Some("n2"));
 }

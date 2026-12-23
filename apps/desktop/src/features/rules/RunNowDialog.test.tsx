@@ -5,6 +5,7 @@ import * as api from "../../api";
 import type { Rule } from "../../bindings/Rule";
 import type { Simulation } from "../../bindings/Simulation";
 import { RunNowDialog } from "./RunNowDialog";
+import { line, move } from "../../test/flows";
 
 vi.mock("../../api", () => ({
   previewRunNow: vi.fn(),
@@ -21,9 +22,7 @@ const rule: Rule = {
   name: "Comics",
   enabled: true,
   trigger: { type: "fileAppeared", folder: "C:\\Entree", recursive: false },
-  matchMode: "all",
-  conditions: [],
-  actions: [{ type: "move", destination: "C:\\Classes" }],
+  flow: line(move("C:\\Classes")),
 };
 
 function sim(name: string, final: string): Simulation {

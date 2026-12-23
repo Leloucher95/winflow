@@ -1,13 +1,14 @@
 //! SQLite store: rules and run history (spec §5.3). The database is the source of truth shared
 //! by the UI and the agent; each process opens its own connection (WAL mode).
 
+mod backup;
 mod jobs;
 mod migrations;
 mod rules;
 mod runs;
 
 pub use jobs::{Enqueued, Job, JobEnd, JobRow, JobState, MAX_ATTEMPTS};
-pub use runs::{RunRow, MAX_RUNS};
+pub use runs::{LastRun, RunRow, MAX_RUNS};
 
 use rusqlite::Connection;
 use std::ffi::OsString;
@@ -15,7 +16,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Version of the `definition` JSON format written by this build (spec §14.3).
-pub const DEFINITION_SCHEMA_VERSION: u32 = 1;
+pub const DEFINITION_SCHEMA_VERSION: u32 = 2;
 
 /// Owns one SQLite connection. `Send`, not `Sync`: share it behind a `Mutex`.
 pub struct Store {
@@ -33,6 +34,8 @@ pub enum StoreError {
     SkippedRun,
     /// A rule written by a newer Winflow; never read with the wrong format.
     UnsupportedSchema(u32),
+    /// The copy made before the first rule in format 2 failed: nothing was saved.
+    Backup(String),
     /// A worker write touched no row: the job is not `running`, or another owner holds it.
     LostJob(i64),
     /// « Réessayer » refused: an active job already exists for this file.
@@ -53,6 +56,7 @@ impl fmt::Display for StoreError {
                 f,
                 "Cette règle a été créée par une version plus récente de Winflow (format {v})."
             ),
+            StoreError::Backup(e) => write!(f, "Copie de sauvegarde impossible : {e}"),
             StoreError::AlreadyQueued => write!(f, "Ce fichier est déjà en file d'attente."),
             StoreError::NotRetryable(_) => write!(f, "Ce travail ne peut pas être relancé."),
             StoreError::LostJob(id) => write!(

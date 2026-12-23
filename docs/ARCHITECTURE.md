@@ -93,10 +93,19 @@ pub struct Rule {
     pub name: String,
     pub enabled: bool,
     pub trigger: Trigger,
-    pub match_mode: MatchMode,    // All | Any
-    pub conditions: Vec<Condition>, // vide = toujours vrai
-    pub actions: Vec<Action>,     // au moins une
+    pub flow: Flow,
 }
+
+pub struct Flow {                 // le flux : nœuds reliés par des liens
+    pub trigger_position: Option<Position>,
+    pub nodes: Vec<Node>,         // le déclencheur n'y est pas : il reste un champ de la règle
+    pub edges: Vec<Edge>,
+}
+pub struct Node { pub id: String, pub position: Option<Position>, pub kind: NodeKind }
+pub enum NodeKind { Action { action: Action }, Branch { cases: Vec<Case> } }
+pub struct Case  { pub id: String, pub label: String, pub match_mode: MatchMode, pub conditions: Vec<Check> }
+pub struct Check { pub negate: bool, pub condition: Condition }
+pub struct Edge  { pub from: String, pub port: String, pub to: String }
 
 pub enum Trigger {
     FileAppeared { folder: PathBuf, recursive: bool },
@@ -124,7 +133,11 @@ pub enum Action {
 }
 ```
 
-> **Évolution prévue :** une règle linéaire comme celle-ci est un cas particulier de graphe (déclencheur → condition → action 1 → … → action n). Les garanties qui permettent de passer plus tard à un éditeur en nœuds sans perdre les règles existantes sont décrites au §14.
+**Ports.** Le déclencheur (identifiant `trigger` dans les liens) et une action ont une sortie `out`. Un embranchement a une sortie par cas (l'identifiant du cas) et une sortie `else` (« Sinon »). Un port sans lien est permis : le chemin s'arrête là, normalement.
+
+**Un fichier suit toujours un seul chemin** : à un embranchement, le premier cas vrai, de haut en bas, sinon « Sinon ». Une exécution reste donc une *suite* d'étapes, même si la règle est un graphe, et deux branches peuvent se rejoindre.
+
+**Règles de la v0.3** (`schemaVersion` 1 : `matchMode`, `conditions`, `actions`). Converties à la lecture, sans perte (`rule_v1`) : un embranchement à un cas « Correspond » s'il y a des conditions, puis les actions en ligne, identifiants `n1`, `n2`… Une règle n'est réécrite au format 2 (`schemaVersion` 2) que lorsqu'on l'enregistre. La v0.3 ne sait pas lire ce format : avant la première écriture, la base est copiée une fois dans `winflow-avant-0.4.db`, jamais écrasée ; si la copie échoue, rien n'est enregistré. Une règle figée au format 1 dans un job en cours est convertie de la même façon, et ses étapes déjà faites sont rattachées à l'action de même rang.
 
 Sérialisation JSON : `serde` avec `#[serde(tag = "type", rename_all = "camelCase")]` sur les enums et `rename_all = "camelCase"` sur les structs ; sur les enums, `rename_all_fields = "camelCase"` est aussi nécessaire (`rename_all` ne renomme que les variantes, pas leurs champs). Les types TypeScript sont **générés** par `ts-rs` dans `apps/desktop/src/bindings/`. Ils ne sont jamais écrits à la main.
 
@@ -137,9 +150,18 @@ Messages en français, renvoyés tels quels à l'UI :
 | `name.trim()` non vide | `Le nom de la règle est obligatoire.` |
 | dossier surveillé absolu | `Le dossier surveillé doit être un chemin absolu.` |
 | au moins une action | `Ajoutez au moins une action.` |
+| tout nœud atteignable depuis le déclencheur | `L'étape « {étape} » n'est reliée à rien.` |
+| pas de cycle | `Le flux contient une boucle.` |
+| au plus un lien par sortie | `Une sortie ne peut mener qu'à une étape.` |
+| tout lien mène à une étape connue | `Un lien mène à une étape inconnue.` |
+| chaque cas a un nom | `Donnez un nom à chaque cas.` |
+| chaque cas a au moins une condition | `Le cas « {cas} » n'a aucune condition.` |
+| pas de condition vide (extensions, texte ou motif) ; refusée à l'enregistrement seulement, une règle de la v0.3 qui en a une continue de tourner | `Le cas « {cas} » a une condition vide.` |
+| une seule action `Power` | `Une seule action « Éteindre / redémarrer / veille » par règle.` |
+| règle système : pas d'embranchement | `Cette règle ne porte sur aucun fichier : l'embranchement n'est pas possible.` |
 | destination Move/Copy absolue | `La destination doit être un chemin absolu.` |
 | gabarit Rename non vide et rendu valide | `Gabarit invalide : {détail}` |
-| au plus un `ConvertToPdf` | `Une seule conversion PDF par règle.` |
+| au plus un `ConvertToPdf` **par chemin** | `Une seule conversion PDF par chemin.` |
 | motif `NameGlob` valide | `Motif invalide : {pattern}` |
 | extension cible de `ChangeExtension` non vide | `Indiquez la nouvelle extension.` |
 | extension cible sans `< > : " / \ \| ? *`, espace, point ni caractère de contrôle | `Extension invalide : {valeur}` |
@@ -160,7 +182,7 @@ CREATE TABLE rules (
   id          INTEGER PRIMARY KEY,
   name        TEXT    NOT NULL,
   enabled     INTEGER NOT NULL,
-  definition  TEXT    NOT NULL,   -- JSON {schemaVersion, trigger, matchMode, conditions, actions}
+  definition  TEXT    NOT NULL,   -- JSON {schemaVersion: 2, trigger, flow} ; le format 1 est converti à la lecture (§5.1)
   created_at  TEXT    NOT NULL,   -- RFC 3339
   updated_at  TEXT    NOT NULL
 );
@@ -224,8 +246,8 @@ Emplacement : `%APPDATA%\Winflow\` (`dirs::data_dir()/Winflow`), surchargeable p
 4. **Mise en file** : le chemin devient un **job** enregistré en base (§6.6.3) avant toute autre chose. Dès cet instant, un arrêt brutal de l'agent ou de Windows ne le perd plus. Un événement pour un fichier qui a déjà un job actif, ou dont l'empreinte a déjà été traitée, est absorbé.
 5. **Prise en charge** : un worker réclame le job (`queued` → `running`, §6.6.4).
 6. **Stabilité** : attend que la taille soit inchangée sur **2 relevés consécutifs espacés de 500 ms**, qu'aucun autre programme ne tienne le fichier **en écriture** (Windows : ouverture qui ne partage que la lecture ; un lecteur, comme une visionneuse PDF, ne bloque pas) et qu'aucun fichier `<nom>.part` voisin n'existe (téléchargement Firefox). Le délai de **60 s** ne court que **sans progression** : un fichier qui grossit (copie lente de plusieurs Go) est attendu jusqu'à un plafond de **30 min**. Si le fichier disparaît pendant l'attente : job `ignored`, sans historique. Si le délai ou le plafond expire : **nouvel essai programmé** (erreur passagère, §6.6.6). L'attente de stabilité n'occupe pas de place d'exécution.
-7. **Sélection** : au moment de l'exécution, avec les règles **du moment**, parcourt les règles actives **par id croissant**. Seules les règles `FileAppeared` sont candidates (les règles `AtTime` et `Idle` sont déclenchées par le planificateur, §8 ; un job épinglé accepte aussi le dossier d'une règle `AtTime`). La **première** règle dont le déclencheur couvre le chemin et dont les conditions sont vraies est exécutée. Les suivantes sont ignorées (« la première règle gagne »). Aucune règle ne correspond : job `ignored`, rien dans l'historique. La règle choisie est **figée** dans le job (`rule_snapshot`) : une reprise termine la chaîne commencée, même si la règle a été modifiée entre-temps. Un job **épinglé** à une règle (« Exécuter maintenant », §6.6.3) ne considère que cette règle : si elle n'est plus active, le job est `ignored` ; ses conditions et son déclencheur sont revérifiés comme pour toute sélection.
-8. **Exécution durable** : actions en séquence, dans `spawn_blocking`, chacune encadrée par le journal d'étapes (§6.6.5). Arrêt à la première erreur. Les fichiers produits sont ajoutés à `RecentWrites` et au job.
+7. **Sélection** : au moment de l'exécution, avec les règles **du moment**, parcourt les règles actives **par id croissant**. Seules les règles `FileAppeared` sont candidates (les règles `AtTime` et `Idle` sont déclenchées par le planificateur, §8 ; un job épinglé accepte aussi le dossier d'une règle `AtTime`). La **première** règle dont le déclencheur couvre le chemin et dont le flux mène ce fichier à **au moins une action** est exécutée. Les suivantes sont ignorées (« la première règle gagne »). Aucune règle ne correspond : job `ignored`, rien dans l'historique. La règle choisie est **figée** dans le job (`rule_snapshot`) : une reprise termine la chaîne commencée, même si la règle a été modifiée entre-temps. Un job **épinglé** à une règle (« Exécuter maintenant », §6.6.3) ne considère que cette règle : si elle n'est plus active, le job est `ignored` ; ses conditions et son déclencheur sont revérifiés comme pour toute sélection.
+8. **Exécution durable** : étapes du chemin en séquence, dans `spawn_blocking`, chacune encadrée par le journal d'étapes (§6.6.5). Arrêt à la première erreur. Les fichiers produits sont ajoutés à `RecentWrites` et au job.
 9. **Issue** : succès → job `done` ; erreur passagère → nouvel essai avec délai croissant, puis `dead` après **5** tentatives ; autre erreur → `failed` (§6.6.6). À l'issue finale (`done`, `failed`, `dead`), un `run` est enregistré dans la même transaction que le changement d'état du job. Un essai intermédiaire n'est pas un `run`.
 10. **Échec** : à l'issue finale seulement, notification Windows `Winflow — échec` / `{rule_name} : {erreur}` (suffixe « (abandonné après 5 tentatives) » pour `dead`).
 
@@ -246,6 +268,12 @@ Concurrence : au plus **4** exécutions simultanées (sémaphore Tokio) et au pl
 **Invariant absolu : Winflow n'écrase jamais un fichier existant.** Toute collision est résolue par `unique_destination` : `nom.ext`, puis `nom (1).ext`, `nom (2).ext`… Le fichier est ensuite posé par une opération qui échoue si le nom a été pris entre-temps (lien physique puis suppression, ou copie en création exclusive), et Winflow passe alors au numéro suivant. Le nom du PDF est choisi après la conversion.
 
 **Aucun fichier tronqué sous un vrai nom.** Toute écriture qui copie des octets (`Copy`, `Move` vers un autre volume, pose du PDF, renommage sur un volume sans liens physiques) écrit d'abord un fichier de travail `.winflow-{job}-{étape}.partial` dans le dossier cible (ignoré par le filtre, §6.1-2), le vide sur le disque (`sync_all`, comme toute copie d'octets avant la suppression d'une source), puis le pose sous le nom final par lien physique, et supprime le fichier de travail. Une erreur supprime le fichier de travail. Limite assumée : sur un volume sans liens physiques (FAT32, exFAT, certains partages), la pose finale est une copie en création exclusive ; un arrêt brutal pendant cette copie peut laisser un fichier tronqué sous le nom final (jamais à la place d'un fichier existant, et la source est conservée).
+
+**Embranchement.** Il ne touche pas au disque. Ses conditions regardent le fichier **tel qu'il est à ce moment du chemin** : nom après un renommage, `.pdf` après une conversion ; après `Copy`, c'est toujours l'original. Il est journalisé comme une étape : `action = "branch"`, entrée et sortie identiques, `port` et `label` du cas suivi. L'annulation l'ignore. `StepRecord` porte `nodeId`, `port` et `label`, tous facultatifs (absents des exécutions de la v0.3).
+
+**L'avancement se compte en actions**, jamais en embranchements : « En cours (étape k/n) », « rien n'est commencé » et l'anti-boucle ignorent les étapes `branch`.
+
+**Action système sur un lot** (dossier planifié, « Exécuter maintenant ») : elle part en fin de lot si aucun fichier n'a échoué, et si au moins un fichier l'a atteinte, ou si la règle n'a pris aucun fichier. Elle ne part pas quand tous les fichiers traités ont suivi un autre chemin.
 
 ### 6.3 Gabarits
 
@@ -275,9 +303,9 @@ Jeton inconnu → `TemplateError::UnknownToken(nom)`. Accolade non fermée → `
 
 ### 6.5 Simulation
 
-Avant d'activer une règle, l'utilisateur peut la **simuler** sur un fichier de son choix (« Tester sur un fichier… »). La simulation évalue les conditions, puis calcule pour chaque action le chemin qu'elle produirait, avec les mêmes fonctions que l'exécution réelle (`plan_action`, partagée avec `apply`), y compris la résolution des collisions (§6.2). Elle n'écrit **rien** sur le disque : ni création de dossier, ni copie, ni conversion, ni notification.
+Avant d'activer une règle, l'utilisateur peut la **simuler** sur un fichier de son choix (« Tester sur un fichier… »). La simulation suit le chemin du fichier à travers les embranchements et calcule pour chaque action le nom qu'elle produirait, avec les mêmes fonctions que l'exécution réelle (`plan_action`, partagée avec `apply`), y compris la résolution des collisions (§6.2). Elle n'écrit **rien** sur le disque : ni création de dossier, ni copie, ni conversion, ni notification.
 
-Limites assumées : le déclencheur est ignoré (le fichier d'essai peut être n'importe où) ; les collisions entre deux étapes d'une même chaîne sont approximatives, puisque le disque n'est pas modifié entre les étapes ; la présence d'un convertisseur PDF n'est pas vérifiée (l'éditeur l'indique déjà, §7).
+Limites assumées : le déclencheur est ignoré (le fichier d'essai peut être n'importe où) ; les collisions entre deux étapes d'une même chaîne sont approximatives, puisque le disque n'est pas modifié entre les étapes ; la présence d'un convertisseur PDF n'est pas vérifiée (l'éditeur l'indique déjà, §7) ; après une conversion ou un script, la taille et le contenu sont inconnus, et une condition de taille utilise ceux d'origine (l'interface le dit).
 
 ### 6.6 File de tâches durable
 
@@ -335,6 +363,8 @@ Le moteur (`core`) exécute la chaîne à partir de `step_index` sur `current_pa
 | `ConvertToPdf` : PDF posé, avant de supprimer l'original | `placed(StepIntent)` | `step_intent.phase = placed` |
 | étape terminée | `step_done(record, produced, next)` | **une transaction** : `steps` += record, `produced` += fichiers, `current_path = next`, `step_index += 1`, `step_intent = NULL` |
 
+Une étape `branch` n'a pas d'intention : elle est seulement enregistrée par `step_done`. À la reprise, l'étape suivante est celle que désigne l'intention en cours, sinon celle que relie la dernière étape enregistrée ; rejouer un embranchement est sans danger.
+
 Une écriture du journal qui échoue arrête la chaîne (erreur passagère) : Winflow ne touche jamais au disque sans que l'intention correspondante soit validée.
 
 **Réconciliation** (`reconcile`, avant toute étape dont `step_intent` n'est pas `NULL` : après un arrêt brutal, avant un nouvel essai, avant un « Réessayer »). On constate le disque ; `I` = entrée de l'étape, `T` = cible prévue, `P` = fichier de travail ; « identiques » = même taille et même contenu octet par octet.
@@ -388,8 +418,8 @@ Le fichier de travail `P` porte un nom déterministe (`.winflow-{job}-{étape}.p
 - Un `run` par **issue finale** d'un job, avec `runs.job_id`. `steps` contient toutes les étapes terminées, quel que soit l'essai, plus l'étape en échec. `started_at` = première prise en charge (`first_started_at`).
 - **Historique**, en haut : section « En file d'attente » (jobs `queued` et `running`, du plus ancien au plus récent) : nom du fichier, règle (figée, sinon « — »), et un état : « En attente », « Attente de fin d'écriture », « En cours (étape k/n) », ou « Nouvel essai à HH:MM (n/5) » suivi de la dernière erreur. Section masquée quand la file est vide.
 - **« Réessayer »** sur une exécution échouée dont le job existe encore, est `failed` ou `dead`, et dont c'est la dernière exécution. Commande Tauri `retry_job(job_id)`, dans une transaction : refusée si un job actif existe déjà pour ce fichier (« Ce fichier est déjà en file d'attente. ») ; sinon `queued`, `attempts = 0`, `next_attempt_at` = maintenant, `last_error = NULL`, `first_started_at = NULL` : le nouvel essai est daté de sa propre première prise en charge. Version de la règle :
-  - aucune étape terminée ni commencée (`step_index = 0` et `step_intent = NULL`) : `rule_snapshot = NULL`, la sélection est refaite avec les règles du moment (stabilité comprise) ;
-  - sinon : si la règle existe encore et que ses `step_index` premières actions sont **identiques** à celles de la version figée, la version actuelle devient la version figée (une correction de la règle s'applique aux étapes restantes) ; sinon la version figée est gardée. La chaîne reprend à `step_index`, sur `current_path`, après réconciliation.
+  - aucune **action** terminée ni commencée : les embranchements traversés sont oubliés, `rule_snapshot = NULL`, la sélection est refaite avec les règles du moment (stabilité comprise) ;
+  - sinon : si la règle existe encore et que les actions déjà faites et les liens suivis y sont **identiques** à ceux de la version figée (les conditions d'un embranchement déjà traversé ne comptent pas : le fichier l'a passé ; mais la sortie prise doit encore exister), la version actuelle devient la version figée (une correction de la règle s'applique aux étapes restantes) ; sinon la version figée est gardée. La chaîne reprend à `step_index`, sur `current_path`, après réconciliation.
 - **« Exécuter maintenant »** (`run_now`) : aucun IPC vers l'agent. Comme « Réessayer », la commande écrit les jobs en base ; la boucle les voit au plus tard 2 s après, ou au prochain démarrage si l'agent est arrêté.
 - Commandes Tauri : `list_jobs()` → `Vec<JobRow>` (jobs actifs) ; `list_runs` renvoie aussi `jobId` et `canRetry`. Types générés par `ts-rs`.
 
@@ -457,13 +487,15 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 ## 10. Application desktop
 
 - Tauri 2, React 18 + TypeScript + Vite, Tailwind + shadcn/ui, Vitest + Testing Library.
-- Deux onglets sans routeur : **Règles** (la liste, d'où s'ouvre l'**Éditeur**) et **Historique**, plus une bannière d'état de l'agent (interrogée toutes les 5 s). Quand l'interface voit un agent actif s'arrêter, elle affiche aussi une notification Windows « Winflow — agent arrêté » (une seule par arrêt ; rien si l'agent était déjà arrêté à l'ouverture).
-- **Historique** : section « En file d'attente » (jobs en attente, en cours, en nouvel essai) au-dessus des exécutions, et bouton « Réessayer » sur une exécution échouée (§6.6.8).
-- **Règles** : bouton « Exécuter maintenant » sur une règle activée. Une boîte de dialogue montre d'abord l'aperçu (commande `preview_run_now`, simulation de chaque fichier du dossier, rien n'est modifié), puis `run_now` met en file les fichiers confirmés.
-- L'éditeur est un **formulaire en trois sections** (Quand / Si / Alors), pas un graphe : la cible est non technique.
+- Une barre latérale (Règles, Historique ; en bas, l'état de l'agent, interrogé une fois toutes les 5 s pour toute l'application, et « Lancer au démarrage de Windows »), sans routeur. L'**éditeur** prend toute la fenêtre. Quand l'interface voit un agent actif s'arrêter, elle affiche aussi une notification Windows « Winflow — agent arrêté » (une seule par arrêt ; rien si l'agent était déjà arrêté à l'ouverture). Le compte à rebours d'une action système est une bannière au-dessus de tous les écrans.
+- **Couleurs** : une pour « Quand », une pour « Si », une pour « Alors », les mêmes partout ; vert et rouge sont réservés à réussi et échec. Jamais la couleur seule : toujours une icône et un texte. Contraste ≥ 4,5:1.
+- **Historique** : section « En file d'attente » (jobs en attente, en cours, en nouvel essai) au-dessus des exécutions, et bouton « Réessayer » sur une exécution échouée (§6.6.8). Le détail d'une exécution est le **trajet** du fichier, dessiné depuis ses étapes : le cas suivi à chaque embranchement, son nom là où il change, l'étape en échec à sa place.
+- **Règles** : une ligne par règle, avec son mini-flux d'icônes et sa dernière exécution (`last_runs`) ; bouton « Exécuter maintenant » sur une règle activée. Une boîte de dialogue montre d'abord l'aperçu (commande `preview_run_now`, simulation de chaque fichier du dossier, rien n'est modifié), puis `run_now` met en file les fichiers confirmés.
+- L'éditeur est un **canevas** de nœuds (`@xyflow/react`) avec un panneau de réglage. Le brouillon (`ruleDraft`, reducer pur, avec annuler et rétablir) est la seule source de vérité ; le canevas ne fait que le dessiner. Un « + » sur chaque lien et chaque sortie libre ajoute une étape déjà reliée : une règle simple ne demande jamais de tirer un lien. Aucun menu déroulant. Tout se fait aussi au clavier (le panneau liste les sorties d'une étape et permet de les changer). « Tester » allume le chemin d'un fichier réel (§6.5).
+- **Agent resté à une autre version** après une mise à jour : l'interface attend qu'aucun travail ne soit en cours, vérifie que le `pid` donné par `Status` est bien un `winflow-agent.exe`, l'arrête et lance le sien. Tant que ce n'est pas fait, l'enregistrement est refusé avec un message.
 - Sélection de dossiers via `tauri-plugin-dialog`.
 - L'agent est embarqué comme `externalBin` (sidecar) et lancé en processus **détaché** (`DETACHED_PROCESS | CREATE_NO_WINDOW`) pour survivre à la fermeture de l'UI.
-- Installateur NSIS.
+- Installateur NSIS. Tauri n'arrête que le programme principal : `installer-hooks.nsh` arrête aussi l'agent **de ce dossier** (repéré par son chemin) avant de le remplacer ou de le désinstaller, sinon l'ancien agent resterait en place sans aucun message. L'agent repart à l'ouverture de Winflow ou de la session.
 
 ## 11. Contraintes globales
 
@@ -495,7 +527,7 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 1. ✅ Fait : **Déclencheurs planifiés et d'inactivité, action « Éteindre / redémarrer / veille »** (`AtTime`, `Idle`, `Power` ; §5, §8). Bannière « {libellé} à HH:MM:SS » avec `Annuler`.
 2. ✅ Fait : **Action « Exécuter un script »** (PowerShell) avec avertissement explicite (`RunScript`, §6.2).
 3. Classement intelligent : OCR + extraction (fournisseur, date, montant) pour nommer les factures.
-4. Éditeur graphique React Flow avec branchements (préparé dès la v1, voir §14).
+4. ✅ Fait (v0.4) : **Éditeur en canevas avec embranchements** (§5.1, §10, §14).
 5. Connecteurs HTTP / webhooks.
 6. Système de plugins (WASM).
 7. ✅ Fait : **Annuler une exécution** : l'historique garde déjà, pour chaque étape, l'entrée et la sortie ; l'annulation remet les fichiers déplacés ou renommés à leur place (en refusant si le fichier a changé depuis). Inspiré de Mouzi et FolderFresh.
@@ -504,7 +536,9 @@ pub struct AgentStatus { pub version: String, pub pid: u32, pub started_at: Stri
 10. **Export / import de workflows** avec paramètres de dossiers, résumé lisible et activation manuelle (voir §15.7, phase 1).
 11. **Extensions et partage de workflows** : partage libre, puis soumission à un site, relecture et signature par l'administrateur (voir §15).
 
-## 14. Préparation de l'éditeur graphique (après la v1)
+## 14. Éditeur graphique : ce qui était prévu, ce qui a été fait
+
+> Construit en v0.4 ([design](superpowers/specs/2026-12-22-canvas-branches-design.md)). Les chapitres 5, 6 et 10 décrivent l'état actuel ; celui-ci garde le raisonnement de départ. **Écarts décidés :** le déclencheur reste un champ de la règle au lieu d'être un nœud (il y en a toujours un et un seul) ; un embranchement porte plusieurs cas ordonnés et « Sinon », au lieu d'un nœud « Si » à deux sorties ; **la fusion de branches est permise**, puisqu'un fichier suit un seul chemin ; le formulaire Quand/Si/Alors est remplacé, pas gardé comme « mode simple » ; le rangement automatique va de gauche à droite.
 
 Objectif : offrir plus tard un éditeur en nœuds, façon n8n, avec enchaînement et branchements, **sans réécrire le moteur et sans perdre les règles déjà créées**. Rien de ce chapitre n'est construit en v1, sauf les garanties du §14.3, qui coûtent peu et évitent une migration douloureuse.
 

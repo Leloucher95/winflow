@@ -34,3 +34,7 @@ test("running avec règle figée", () => {
   const job = { ...base, state: "running", frozen: true, stepIndex: 1, stepCount: 3 };
   expect(jobStatusLabel(job)).toBe("En cours (étape 2/3)");
 });
+
+test("running dont le nombre d'étapes dépend du chemin", () => {
+  expect(jobStatusLabel({ ...base, state: "running", frozen: true, stepIndex: 1 })).toBe("En cours (étape 2)");
+});

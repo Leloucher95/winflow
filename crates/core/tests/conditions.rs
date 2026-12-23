@@ -1,6 +1,14 @@
 mod common;
 
-use winflow_core::{conditions::*, Condition as C, MatchMode, Rule};
+use winflow_core::{
+    conditions::{self, *},
+    Check, Condition as C, MatchMode, Rule, RuleV1,
+};
+
+fn matches(mode: MatchMode, conditions: &[C], facts: &FileFacts) -> bool {
+    let checks: Vec<Check> = conditions.iter().cloned().map(Check::from).collect();
+    conditions::matches(mode, &checks, facts)
+}
 
 fn f(name: &str, size: u64) -> FileFacts {
     FileFacts::new(std::env::temp_dir().join(name), size)
@@ -115,7 +123,7 @@ fn evaluate_checks_one_condition() {
 
 #[test]
 fn system_rule_ignores_its_hidden_conditions() {
-    let r = Rule {
+    let r: Rule = RuleV1 {
         trigger: winflow_core::Trigger::Idle {
             minutes: 5,
             max_network_kib_per_s: None,
@@ -128,19 +136,21 @@ fn system_rule_ignores_its_hidden_conditions() {
             mode: winflow_core::PowerMode::Shutdown,
             countdown_secs: 60,
         }],
-        ..common::sample_rule()
-    };
+        ..common::sample_v1()
+    }
+    .into();
     assert_eq!(r.validate(), Ok(()));
 }
 
 #[test]
 fn validate_rejects_invalid_glob() {
-    let r = Rule {
+    let r: Rule = RuleV1 {
         conditions: vec![C::NameGlob {
             pattern: "[".into(),
         }],
-        ..common::sample_rule()
-    };
+        ..common::sample_v1()
+    }
+    .into();
     let errors = r.validate().unwrap_err();
     assert!(
         errors.contains(&"Motif invalide : [".to_string()),

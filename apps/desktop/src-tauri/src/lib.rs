@@ -5,7 +5,8 @@ use commands::AppState;
 use std::sync::Mutex;
 use winflow_store::{data_dir, default_db_path, Store};
 
-/// First launch: enable autostart. Every launch: start the agent if it does not answer.
+/// First launch: enable autostart. Every launch: start the agent if it does not answer, replace it if it is
+/// outdated.
 fn bootstrap_agent() {
     let marker = data_dir().join(".initialized");
     // A development build must not register target/debug/winflow-agent.exe to run at logon.
@@ -15,12 +16,8 @@ fn bootstrap_agent() {
         }
         let _ = std::fs::write(&marker, "");
     }
-    tauri::async_runtime::spawn(async {
-        if commands::agent_status().await.is_none() {
-            if let Err(e) = agent_process::spawn_detached(&agent_process::agent_exe_path()) {
-                eprintln!("agent: {e}");
-            }
-        }
+    std::thread::spawn(|| {
+        agent_process::ensure_current(|| tauri::async_runtime::block_on(commands::agent_status()));
     });
 }
 
@@ -53,6 +50,7 @@ pub fn run() {
             commands::delete_rule,
             commands::set_rule_enabled,
             commands::list_runs,
+            commands::last_runs,
             commands::list_jobs,
             commands::retry_job,
             commands::undo_run,

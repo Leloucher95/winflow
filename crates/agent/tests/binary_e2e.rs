@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use winflow_core::{Action, MatchMode, Rule, Trigger};
+use winflow_core::{Action, MatchMode, RuleV1, Trigger};
 use winflow_ipc::{request_on, Request, Response};
 use winflow_store::{JobState, Store};
 
@@ -87,20 +87,23 @@ fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let (inp, out) = (d.path().join("in"), d.path().join("out"));
     std::fs::create_dir_all(&inp).unwrap();
     db(d.path())
-        .save_rule(&Rule {
-            id: None,
-            name: "Tri".into(),
-            enabled: true,
-            trigger: Trigger::FileAppeared {
-                folder: inp.clone(),
-                recursive: false,
-            },
-            match_mode: MatchMode::All,
-            conditions: vec![],
-            actions: vec![Action::Move {
-                destination: out.clone(),
-            }],
-        })
+        .save_rule(
+            &RuleV1 {
+                id: None,
+                name: "Tri".into(),
+                enabled: true,
+                trigger: Trigger::FileAppeared {
+                    folder: inp.clone(),
+                    recursive: false,
+                },
+                match_mode: MatchMode::All,
+                conditions: vec![],
+                actions: vec![Action::Move {
+                    destination: out.clone(),
+                }],
+            }
+            .into(),
+        )
         .unwrap();
     (d, inp, out)
 }

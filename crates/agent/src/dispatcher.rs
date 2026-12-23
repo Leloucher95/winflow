@@ -17,17 +17,17 @@ use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use winflow_core::actions::{ActionContext, ActionError};
-use winflow_core::conditions::{matches, FileFacts};
+use winflow_core::conditions::FileFacts;
 use winflow_core::convert::PdfConverter;
 use winflow_core::engine::{
-    folder_covers, run_chain_durable, trigger_covers, ChainOutcome, ChainState, RunReport,
-    RunStatus, StepRecord,
+    folder_covers, is_action, position_after, run_flow_durable, trigger_covers, ChainOutcome,
+    ChainState, RunReport, RunStatus, StepRecord,
 };
 use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
 use winflow_core::script::ScriptRunner;
 use winflow_core::undo::UndoData;
-use winflow_core::{Action, Journal, PowerMode, Rule, StepIntent};
+use winflow_core::{Journal, PowerMode, Rule, StepIntent};
 use winflow_store::{Enqueued, Job, JobEnd, Store, StoreError};
 
 pub const FAILURE_TITLE: &str = "Winflow — échec";
@@ -187,7 +187,7 @@ impl Dispatcher {
     /// edited without one. Power is always requested from this, never from an older copy of the rule.
     pub fn live_power(&self, id: i64) -> Option<(Rule, PowerMode, u32)> {
         let rule = lock(&self.rules).iter().find(|r| r.id == Some(id))?.clone();
-        let (mode, secs) = power_action(&rule)?;
+        let (mode, secs) = rule.flow.power()?;
         Some((rule, mode, secs))
     }
 
@@ -634,16 +634,14 @@ impl Dispatcher {
                 tracing::info!(%file, "ignoré : la règle demandée est désactivée ou supprimée");
                 return self.ignore(job).map(Selection::Over);
             };
-            (folder_covers(&rule.trigger, path)
-                && matches(rule.match_mode, &rule.conditions, &facts))
-            .then_some(rule)
+            (folder_covers(&rule.trigger, path) && rule.flow.takes(&facts)).then_some(rule)
         } else {
-            self.rules().into_iter().find(|r| {
-                trigger_covers(&r.trigger, path) && matches(r.match_mode, &r.conditions, &facts)
-            })
+            self.rules()
+                .into_iter()
+                .find(|r| trigger_covers(&r.trigger, path) && r.flow.takes(&facts))
         };
         let Some(rule) = selected else {
-            tracing::info!(%file, "ignoré : aucune règle dont les conditions correspondent");
+            tracing::info!(%file, "ignoré : aucune règle ne mène ce fichier à une action");
             return self.ignore(job).map(Selection::Over);
         };
 
@@ -664,13 +662,14 @@ impl Dispatcher {
         let state = ChainState {
             next_index: job.step_index,
             current: job.current_path.clone(),
+            after: position_after(&job.steps),
             intent: job.step_intent.clone(),
         };
         let lost = Arc::new(AtomicBool::new(false));
         let joined = {
             let this = Arc::clone(self);
             let lost = Arc::clone(&lost);
-            let (id, actions, rule_name) = (job.id, rule.actions.clone(), rule.name.clone());
+            let (id, flow, rule_name) = (job.id, rule.flow.clone(), rule.name.clone());
             tokio::task::spawn_blocking(move || {
                 let ctx = ActionContext {
                     now: Local::now(),
@@ -687,7 +686,7 @@ impl Dispatcher {
                 // Each target is known to the loop guard before it exists on disk, so the watcher event that
                 // follows is ignored even while the rest of the chain is still running.
                 let record = |target: &Path| lock(&this.recent).record(target);
-                run_chain_durable(&actions, state, &ctx, &journal, &id.to_string(), &record)
+                run_flow_durable(&flow, state, &ctx, &journal, &id.to_string(), &record)
             })
             .await
         };
@@ -701,7 +700,17 @@ impl Dispatcher {
                 return self.conclude(job, &rule, Some(Failure::transient(ENGINE_PANIC)), None);
             }
         };
-        // Steps found finished by reconciliation never reported their targets: record every output here.
+        let acted = job.steps.iter().chain(&outcome.steps).any(is_action);
+        if !acted && outcome.error.is_none() {
+            // The file changed since the selection: its path now ends before any action.
+            return self.ignore(job);
+        }
+        // Steps found finished by reconciliation never reported their targets: record every output here. A file
+        // no action finished on is still the user's: a new save of it must be seen.
+        if outcome
+            .steps
+            .iter()
+            .any(|s| is_action(s) && s.error.is_none())
         {
             let mut recent = lock(&self.recent);
             for produced in outcome.produced.iter().chain([&outcome.final_path]) {
@@ -832,7 +841,7 @@ impl Dispatcher {
         }
         let finished_at = Local::now();
         let final_path =
-            (outcome.is_some() || stored.step_index > 0).then_some(stored.current_path);
+            (outcome.is_some() || steps.iter().any(is_action)).then_some(stored.current_path);
         // Nothing ran: nothing to undo.
         let undo = final_path
             .is_some()
@@ -877,7 +886,7 @@ impl Dispatcher {
         let Some(power) = self.power.get() else {
             return;
         };
-        if rule.is_some_and(|r| power_action(r).is_none()) {
+        if rule.is_some_and(|r| r.flow.power().is_none()) {
             return;
         }
         let Some((current, mode, secs)) = job
@@ -888,14 +897,15 @@ impl Dispatcher {
             return;
         };
         let begun = match job.pinned_rule_id {
-            None if !done => return,
+            None if !done || !self.reached_power(job) => return,
             None => job.first_started_at,
             Some(id) => {
-                let (active, failed) = {
+                let (active, failed, wanted) = {
                     let store = lock(&self.store);
                     (
                         store.active_pinned_jobs(id),
                         store.failed_pinned_jobs(id, job.created_at),
+                        store.batch_wants_power(id, job.created_at),
                     )
                 };
                 if !active.is_ok_and(|n| n == 0) {
@@ -904,6 +914,10 @@ impl Dispatcher {
                 }
                 if !failed.is_ok_and(|n| n == 0) {
                     tracing::info!(rule = %current.name, "action système ignorée : un fichier du lot a échoué");
+                    return;
+                }
+                if !wanted.is_ok_and(|w| w) {
+                    tracing::info!(rule = %current.name, "action système ignorée : aucun fichier du lot ne l'a atteinte");
                     return;
                 }
                 if lock(&self.missed)
@@ -925,22 +939,17 @@ impl Dispatcher {
         power.request(&current, mode, countdown, false);
     }
 
+    /// Whether the job's own path went through the system action.
+    fn reached_power(&self, job: &Job) -> bool {
+        let stored = lock(&self.store).get_job(job.id);
+        stored.is_ok_and(|j| j.is_some_and(|j| j.steps.iter().any(|s| s.action == "power")))
+    }
+
     /// Gives the job back without counting the attempt (the dispatcher is shutting down).
     fn release(&self, job: &Job) -> Result<JobResult, Lost> {
         let released = lock(&self.store).release_job(job.id, &self.owner);
         lost_or_log(released, "file d'attente")?;
         Ok(JobResult::Released)
-    }
-}
-
-/// The rule's final `Power` action (spec: `Power` is always the last one).
-fn power_action(rule: &Rule) -> Option<(PowerMode, u32)> {
-    match rule.actions.last()? {
-        Action::Power {
-            mode,
-            countdown_secs,
-        } => Some((*mode, *countdown_secs)),
-        _ => None,
     }
 }
 
@@ -995,7 +1004,8 @@ impl Journal for StoreJournal<'_> {
         next: &Path,
     ) -> Result<(), String> {
         let d = self.dispatcher;
-        {
+        // Crossing a branch leaves the user's file where it is: a new save of it must be seen.
+        if is_action(record) {
             let mut recent = lock(&d.recent);
             for p in produced.iter().map(PathBuf::as_path).chain([next]) {
                 recent.record(p);

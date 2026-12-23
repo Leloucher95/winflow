@@ -1,9 +1,12 @@
 use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use winflow_core::engine::{RunReport, RunStatus, StepRecord};
+use winflow_core::engine::{position_after, RunReport, RunStatus, StepRecord};
 use winflow_core::paths::path_key;
-use winflow_core::{Action, IntentPhase, MatchMode, Rule, StepIntent, Trigger};
+use winflow_core::{
+    Action, Case, Condition, Edge, Flow, IntentPhase, MatchMode, Node, NodeKind, Rule, RuleV1,
+    StepIntent, Trigger,
+};
 use winflow_store::*;
 
 fn t0() -> DateTime<Utc> {
@@ -215,6 +218,7 @@ fn converted(store: &Store, source: &str, pdf: &str, keep_source: bool) {
         input: source.into(),
         output: Some(pdf.into()),
         error: None,
+        ..Default::default()
     };
     store
         .record_step(id, "w", &step, &[PathBuf::from(pdf)], Path::new(pdf), t0())
@@ -281,6 +285,7 @@ fn kept_source_then_pdf_moved_is_already_processed() {
             input: input.into(),
             output: Some(output.into()),
             error: None,
+            ..Default::default()
         };
         store
             .record_step(id, "w", &step, &[], Path::new(output), t0())
@@ -397,7 +402,7 @@ fn last_alive_roundtrip() {
 }
 
 fn rule_with(name: &str, actions: Vec<Action>) -> Rule {
-    Rule {
+    RuleV1 {
         id: None,
         name: name.into(),
         enabled: true,
@@ -409,6 +414,7 @@ fn rule_with(name: &str, actions: Vec<Action>) -> Rule {
         conditions: vec![],
         actions,
     }
+    .into()
 }
 
 fn rename(t: &str) -> Action {
@@ -424,6 +430,7 @@ fn mv(d: &str) -> Action {
 fn intent(index: usize) -> StepIntent {
     StepIntent {
         index,
+        node_id: Some(format!("n{}", index + 1)),
         action: rename("x"),
         input: PathBuf::from("a.txt"),
         target: PathBuf::from("b.txt"),
@@ -438,6 +445,7 @@ fn record(out: &str) -> StepRecord {
         input: "a.txt".into(),
         output: Some(out.into()),
         error: None,
+        ..Default::default()
     }
 }
 
@@ -802,12 +810,12 @@ fn retry_mid_chain_uses_current_rule_when_prefix_unchanged() {
     let store = Store::open_in_memory().unwrap();
     let (id, rid) = failed_mid_chain(&store, "a.txt");
     let mut edited = store.get_rule(rid).unwrap().unwrap();
-    edited.actions = vec![rename("A"), mv("Y")];
+    edited.flow = Flow::line(vec![rename("A"), mv("Y")]);
     store.save_rule(&edited).unwrap();
     store.retry_job(id, t0()).unwrap();
     let job = store.get_job(id).unwrap().unwrap();
     assert_eq!(
-        job.rule_snapshot.unwrap().actions,
+        actions(&job.rule_snapshot.unwrap()),
         vec![rename("A"), mv("Y")]
     );
     assert_eq!(job.step_index, 1);
@@ -820,12 +828,12 @@ fn retry_mid_chain_keeps_frozen_when_prefix_changed_or_rule_deleted() {
     let store = Store::open_in_memory().unwrap();
     let (id, rid) = failed_mid_chain(&store, "a.txt");
     let mut edited = store.get_rule(rid).unwrap().unwrap();
-    edited.actions = vec![rename("B"), mv("Y")];
+    edited.flow = Flow::line(vec![rename("B"), mv("Y")]);
     store.save_rule(&edited).unwrap();
     store.retry_job(id, t0()).unwrap();
     let job = store.get_job(id).unwrap().unwrap();
     assert_eq!(
-        job.rule_snapshot.unwrap().actions,
+        actions(&job.rule_snapshot.unwrap()),
         vec![rename("A"), mv("X")]
     );
 
@@ -834,7 +842,7 @@ fn retry_mid_chain_keeps_frozen_when_prefix_changed_or_rule_deleted() {
     store.retry_job(id2, t0()).unwrap();
     let job = store.get_job(id2).unwrap().unwrap();
     assert_eq!(
-        job.rule_snapshot.unwrap().actions,
+        actions(&job.rule_snapshot.unwrap()),
         vec![rename("A"), mv("X")]
     );
 }
@@ -873,12 +881,12 @@ fn retry_with_intent_but_no_step_takes_the_edited_rule() {
         .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
         .unwrap();
     let mut edited = saved.clone();
-    edited.actions = vec![mv("Y")];
+    edited.flow = Flow::line(vec![mv("Y")]);
     store.save_rule(&edited).unwrap();
 
     store.retry_job(id, t0()).unwrap();
     let job = store.get_job(id).unwrap().unwrap();
-    assert_eq!(job.rule_snapshot.unwrap().actions, vec![mv("Y")]);
+    assert_eq!(actions(&job.rule_snapshot.unwrap()), vec![mv("Y")]);
     assert_eq!(job.step_index, 0);
     assert_eq!(job.step_intent, Some(pending));
 }
@@ -1174,4 +1182,381 @@ fn restart_keeps_a_script_intent() {
     let job = store.get_job(id).unwrap().unwrap();
     assert_eq!(job.state, JobState::Queued);
     assert_eq!(job.step_intent, Some(script_intent()));
+}
+
+fn actions(r: &Rule) -> Vec<Action> {
+    r.flow.actions().map(|(_, a)| a.clone()).collect()
+}
+
+/// « Photos » (jpg) → A ; « Sinon » → rename then B.
+fn forked() -> Rule {
+    let node = |id: &str, kind| Node {
+        id: id.into(),
+        position: None,
+        kind,
+    };
+    let action = |id: &str, action| node(id, NodeKind::Action { action });
+    let edge = |from: &str, port: &str, to: &str| Edge {
+        from: from.into(),
+        port: port.into(),
+        to: to.into(),
+    };
+    let jpg = Condition::Extension {
+        any_of: vec!["jpg".into()],
+    };
+    Rule {
+        flow: Flow {
+            trigger_position: None,
+            nodes: vec![
+                node(
+                    "b",
+                    NodeKind::Branch {
+                        cases: vec![Case {
+                            id: "c1".into(),
+                            label: "Photos".into(),
+                            match_mode: MatchMode::All,
+                            conditions: vec![jpg.into()],
+                        }],
+                    },
+                ),
+                action("photo", mv("A")),
+                action("nom", rename("x_{name}")),
+                action("autre", mv("B")),
+            ],
+            edges: vec![
+                edge("trigger", "out", "b"),
+                edge("b", "c1", "photo"),
+                edge("b", "else", "nom"),
+                edge("nom", "out", "autre"),
+            ],
+        },
+        ..rule_with("Tri", vec![rename("x")])
+    }
+}
+
+fn crossed(path: &str) -> StepRecord {
+    StepRecord {
+        action: "branch".into(),
+        input: path.into(),
+        output: Some(path.into()),
+        node_id: Some("b".into()),
+        port: Some("else".into()),
+        label: Some("Sinon".into()),
+        ..Default::default()
+    }
+}
+
+fn step_on(node: &str, action: &str, input: &str, output: &str) -> StepRecord {
+    StepRecord {
+        action: action.into(),
+        input: input.into(),
+        output: Some(output.into()),
+        node_id: Some(node.into()),
+        ..Default::default()
+    }
+}
+
+/// A failed job of [`forked`] that crossed the branch, then ran `steps`.
+fn failed_after(store: &Store, steps: &[StepRecord]) -> (i64, Rule) {
+    let saved = store.save_rule(&forked()).unwrap();
+    let id = running(store, "a.txt");
+    store.freeze_rule(id, "w", &saved, t0()).unwrap();
+    for s in [crossed("a.txt")].iter().chain(steps) {
+        let next = s.output.clone().unwrap();
+        store.record_step(id, "w", s, &[], &next, t0()).unwrap();
+    }
+    store
+        .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+        .unwrap();
+    (id, saved)
+}
+
+fn renamed() -> StepRecord {
+    step_on("nom", "rename", "a.txt", "x_a.txt")
+}
+
+fn set_action(r: &mut Rule, id: &str, new: Action) {
+    let node = r.flow.nodes.iter_mut().find(|n| n.id == id).unwrap();
+    node.kind = NodeKind::Action { action: new };
+}
+
+const V03_RULE: &str = r#"{"id":null,"name":"R","enabled":true,
+    "trigger":{"type":"fileAppeared","folder":"C:\\in","recursive":false},
+    "matchMode":"all","conditions":[{"type":"extension","anyOf":["txt"]}],
+    "actions":[{"type":"rename","template":"A"},{"type":"move","destination":"C:\\X"}]}"#;
+
+/// A database as v0.3 leaves it: one queued job, its first action done, its second started.
+fn v03_job(db: &Path, steps: &str, step_index: i64, intent: Option<&str>) -> i64 {
+    let store = Store::open(db).unwrap();
+    let id = new_id(store.enqueue_job(Path::new("a.txt"), "f", t0()).unwrap());
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET rule_snapshot = ?2, steps = ?3, step_index = ?4, step_intent = ?5 WHERE id = ?1",
+            rusqlite::params![id, V03_RULE, steps, step_index, intent],
+        )
+        .unwrap();
+    id
+}
+
+const V03_STEP: &str = r#"[{"action":"rename","input":"a.txt","output":"A.txt","error":null}]"#;
+
+#[test]
+fn v03_job_in_flight_resumes_on_the_right_action() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("w.db");
+    let id = v03_job(&db, V03_STEP, 1, None);
+    let job = Store::open(&db).unwrap().get_job(id).unwrap().unwrap();
+    let flow = job.rule_snapshot.unwrap().flow;
+    // n1 is the converted conditions: the first action is n2.
+    assert_eq!(job.steps[0].node_id.as_deref(), Some("n2"));
+    let (from, port) = position_after(&job.steps).unwrap();
+    assert_eq!(flow.next(&from, &port).unwrap().id, "n3");
+}
+
+#[test]
+fn v03_intent_is_attached_to_its_action() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("w.db");
+    let intent = r#"{"index":1,"action":{"type":"move","destination":"C:\\X"},"input":"A.txt",
+        "target":"C:\\X\\A.txt","partial":null,"phase":"planned"}"#;
+    let id = v03_job(&db, V03_STEP, 1, Some(intent));
+    let job = Store::open(&db).unwrap().get_job(id).unwrap().unwrap();
+    assert_eq!(job.step_intent.unwrap().node_id.as_deref(), Some("n3"));
+}
+
+#[test]
+fn v03_failed_job_is_retried_with_its_edited_rule() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("w.db");
+    let id = v03_job(&db, V03_STEP, 1, None);
+    let store = Store::open(&db).unwrap();
+    let mut edited: Rule = winflow_core::rule_from_json(V03_RULE).unwrap();
+    edited.trigger = rule_with("R", vec![]).trigger;
+    set_action(&mut edited, "n3", mv("Y"));
+    let rid = store.save_rule(&edited).unwrap().id;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE jobs SET state = 'failed', rule_id = ?1", [rid])
+        .unwrap();
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(
+        actions(&job.rule_snapshot.unwrap()),
+        vec![rename("A"), mv("Y")]
+    );
+}
+
+#[test]
+fn retry_after_only_branches_reselects_the_rule() {
+    let store = Store::open_in_memory().unwrap();
+    let (id, _) = failed_after(&store, &[]);
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.rule_snapshot, None);
+    assert_eq!(job.steps, []);
+    assert_eq!(job.step_index, 0);
+}
+
+#[test]
+fn retry_takes_the_edited_rule_when_the_walked_path_is_unchanged() {
+    let store = Store::open_in_memory().unwrap();
+    let (id, mut edited) = failed_after(&store, &[renamed()]);
+    set_action(&mut edited, "autre", mv("C")); // the step to come
+    set_action(&mut edited, "photo", mv("D")); // a path not taken
+    for n in &mut edited.flow.nodes {
+        n.position = Some(winflow_core::Position { x: 1.0, y: 2.0 });
+    }
+    let edited = store.save_rule(&edited).unwrap();
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.rule_snapshot, Some(edited));
+    assert_eq!(job.step_index, 2);
+}
+
+/// As v0.3 did: the file already went through, so new conditions do not put the frozen rule back.
+#[test]
+fn retry_takes_the_edited_rule_when_only_conditions_changed() {
+    let store = Store::open_in_memory().unwrap();
+    let (id, mut edited) = failed_after(&store, &[renamed()]);
+    let NodeKind::Branch { cases } = &mut edited.flow.nodes[0].kind else {
+        panic!("a branch comes first");
+    };
+    cases[0].conditions[0].negate = true;
+    let edited = store.save_rule(&edited).unwrap();
+    store.retry_job(id, t0()).unwrap();
+    let job = store.get_job(id).unwrap().unwrap();
+    assert_eq!(job.rule_snapshot, Some(edited));
+}
+
+#[test]
+fn retry_keeps_the_frozen_rule_when_a_walked_node_or_link_changed() {
+    type Edit = fn(&mut Rule);
+    let edits: [(&str, Edit); 3] = [
+        ("walked action", |r| set_action(r, "nom", rename("y"))),
+        ("walked link", |r| r.flow.edges[2].to = "autre".into()),
+        ("first link", |r| {
+            r.flow.nodes.push(Node {
+                id: "avant".into(),
+                position: None,
+                kind: NodeKind::Action {
+                    action: rename("z"),
+                },
+            });
+            r.flow.edges[0].to = "avant".into();
+            r.flow.edges.push(Edge {
+                from: "avant".into(),
+                port: "out".into(),
+                to: "b".into(),
+            });
+        }),
+    ];
+    for (what, edit) in edits {
+        let store = Store::open_in_memory().unwrap();
+        let (id, frozen) = failed_after(&store, &[renamed()]);
+        let mut edited = frozen.clone();
+        edit(&mut edited);
+        if what == "walked link" {
+            edited.flow.nodes.retain(|n| n.id != "nom");
+            edited.flow.edges.retain(|e| e.from != "nom");
+        }
+        store.save_rule(&edited).unwrap();
+        store.retry_job(id, t0()).unwrap();
+        let job = store.get_job(id).unwrap().unwrap();
+        assert_eq!(job.rule_snapshot, Some(frozen), "{what}");
+    }
+}
+
+/// Resuming at an output that is gone would end the run at once, as a success, with the file left unprocessed.
+#[test]
+fn retry_keeps_the_frozen_rule_when_the_output_taken_last_is_gone() {
+    let edit_case = |edit: fn(&mut Case)| {
+        let store = Store::open_in_memory().unwrap();
+        // trigger → nom (rename) → b: « Photos » → photo
+        let mut rule = forked();
+        rule.flow.nodes.retain(|n| n.id != "autre");
+        for (edge, (from, port, to)) in rule.flow.edges.iter_mut().zip([
+            ("trigger", "out", "nom"),
+            ("nom", "out", "b"),
+            ("b", "c1", "photo"),
+        ]) {
+            (edge.from, edge.port, edge.to) = (from.into(), port.into(), to.into());
+        }
+        rule.flow.edges.truncate(3);
+        let frozen = store.save_rule(&rule).unwrap();
+        let id = running(&store, "a.jpg");
+        store.freeze_rule(id, "w", &frozen, t0()).unwrap();
+        let branch = StepRecord {
+            port: Some("c1".into()),
+            ..crossed("x_a.jpg")
+        };
+        for s in [step_on("nom", "rename", "a.jpg", "x_a.jpg"), branch] {
+            let next = s.output.clone().unwrap();
+            store.record_step(id, "w", &s, &[], &next, t0()).unwrap();
+        }
+        store
+            .finish_job(id, "w", JobEnd::Failed(&failed_report()), t0())
+            .unwrap();
+        let mut edited = frozen.clone();
+        for node in &mut edited.flow.nodes {
+            if let NodeKind::Branch { cases } = &mut node.kind {
+                edit(&mut cases[0]);
+                edited.flow.edges[2].port = cases[0].id.clone();
+            }
+        }
+        let edited = store.save_rule(&edited).unwrap();
+        store.retry_job(id, t0()).unwrap();
+        let snapshot = store.get_job(id).unwrap().unwrap().rule_snapshot.unwrap();
+        (snapshot == frozen, snapshot == edited)
+    };
+    assert_eq!(edit_case(|c| c.id = "c2".into()), (true, false));
+    assert_eq!(edit_case(|c| c.label = "Images".into()), (false, true));
+}
+
+#[test]
+fn engine_outputs_ignores_crossed_branches() {
+    let store = Store::open_in_memory().unwrap();
+    failed_after(&store, &[]);
+    let a = path_key(Path::new("a.txt"));
+    assert!(!store.engine_outputs().unwrap().contains(&a));
+
+    let store = Store::open_in_memory().unwrap();
+    failed_after(&store, &[renamed()]);
+    let outputs = store.engine_outputs().unwrap();
+    assert!(outputs.contains(&path_key(Path::new("x_a.txt"))));
+}
+
+#[test]
+fn kept_source_after_convert_in_a_branch_is_already_processed() {
+    for keep_source in [true, false] {
+        let store = Store::open_in_memory().unwrap();
+        let mut rule = forked();
+        set_action(&mut rule, "nom", Action::ConvertToPdf { keep_source });
+        let id = running(&store, "a.docx");
+        store.freeze_rule(id, "w", &rule, t0()).unwrap();
+        for s in [
+            crossed("a.docx"),
+            step_on("nom", "convertToPdf", "a.docx", "a.pdf"),
+        ] {
+            let next = s.output.clone().unwrap();
+            store.record_step(id, "w", &s, &[], &next, t0()).unwrap();
+        }
+        let done = report(RunStatus::Success, None);
+        store
+            .finish_job(id, "w", JobEnd::Done(&done), t0())
+            .unwrap();
+        let again = store.enqueue_job(Path::new("a.docx"), "f", t0()).unwrap();
+        assert_eq!(again == Enqueued::AlreadyProcessed, keep_source);
+    }
+}
+
+#[test]
+fn queue_counts_actions_not_branches() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store.freeze_rule(id, "w", &forked(), t0()).unwrap();
+    store
+        .record_step(id, "w", &crossed("a.txt"), &[], Path::new("a.txt"), t0())
+        .unwrap();
+    let row = &store.list_active_jobs().unwrap()[0];
+    assert_eq!((row.step_index, row.step_count), (0, None));
+
+    // A converted v0.3 rule keeps its « étape 1/2 ».
+    let converted = winflow_core::rule_from_json(V03_RULE).unwrap();
+    store.freeze_rule(id, "w", &converted, t0()).unwrap();
+    let row = &store.list_active_jobs().unwrap()[0];
+    assert_eq!(row.step_count, Some(2));
+}
+
+#[test]
+fn batch_wants_power_table() {
+    let store = Store::open_in_memory().unwrap();
+    let wants = |s: &Store| s.batch_wants_power(7, t0()).unwrap();
+    assert!(wants(&store), "empty batch");
+
+    let pinned = |name: &str, steps: &[StepRecord], ignored: bool| {
+        let id = new_id(
+            store
+                .enqueue_pinned_job(Path::new(name), "f", 7, t0())
+                .unwrap(),
+        );
+        store.claim_job(id, "w", t0()).unwrap().unwrap();
+        for s in steps {
+            let next = s.output.clone().unwrap();
+            store.record_step(id, "w", s, &[], &next, t0()).unwrap();
+        }
+        let done = report(RunStatus::Success, None);
+        let end = if ignored {
+            JobEnd::Ignored
+        } else {
+            JobEnd::Done(&done)
+        };
+        store.finish_job(id, "w", end, t0()).unwrap();
+    };
+    pinned("i.txt", &[], true);
+    assert!(wants(&store), "no file taken");
+    pinned("a.txt", &[step_on("m", "move", "a.txt", "b.txt")], false);
+    assert!(!wants(&store), "handled, but elsewhere");
+    pinned("c.txt", &[step_on("p", "power", "c.txt", "c.txt")], false);
+    assert!(wants(&store), "one file reached it");
 }

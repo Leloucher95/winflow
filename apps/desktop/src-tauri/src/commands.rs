@@ -13,7 +13,7 @@ use winflow_core::simulate::Simulation;
 use winflow_core::template::{render, TemplateContext};
 use winflow_core::Rule;
 use winflow_ipc::{AgentStatus, IpcError, Request, Response};
-use winflow_store::{Enqueued, JobRow, RunRow, Store, StoreError};
+use winflow_store::{Enqueued, JobRow, LastRun, RunRow, Store, StoreError};
 
 pub struct AppState {
     pub store: Mutex<Store>,
@@ -31,6 +31,16 @@ pub fn list_jobs_impl(store: &Store) -> Result<Vec<JobRow>, String> {
 /// « Réessayer » on a failed or dead job (spec §6.6.8); the error is the French message from the store.
 pub fn retry_job_impl(store: &Store, job_id: i64, now: DateTime<Utc>) -> Result<(), String> {
     store.retry_job(job_id, now).map_err(store_error)
+}
+
+/// An agent of another version could not read the saved rule and would go on with the old ones.
+fn refuse_outdated(agent: Option<AgentStatus>) -> Result<(), String> {
+    match agent {
+        Some(a) if a.version != env!("CARGO_PKG_VERSION") => {
+            Err("L'agent se met à jour : réessayez dans quelques secondes.".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn save_rule_impl(store: &Store, rule: Rule) -> Result<Rule, String> {
@@ -188,7 +198,8 @@ pub fn list_rules(state: State<'_, AppState>) -> Result<Vec<Rule>, String> {
 }
 
 #[tauri::command]
-pub fn save_rule(state: State<'_, AppState>, rule: Rule) -> Result<Rule, String> {
+pub async fn save_rule(state: State<'_, AppState>, rule: Rule) -> Result<Rule, String> {
+    refuse_outdated(agent_status().await)?;
     let saved = with_store(&state, |s| save_rule_impl(s, rule))?;
     reload_agent_in_background();
     Ok(saved)
@@ -211,6 +222,11 @@ pub fn set_rule_enabled(state: State<'_, AppState>, id: i64, enabled: bool) -> R
 #[tauri::command]
 pub fn list_runs(state: State<'_, AppState>, limit: u32) -> Result<Vec<RunRow>, String> {
     with_store(&state, |s| s.list_runs(limit).map_err(store_error))
+}
+
+#[tauri::command]
+pub fn last_runs(state: State<'_, AppState>) -> Result<Vec<LastRun>, String> {
+    with_store(&state, |s| s.last_runs().map_err(store_error))
 }
 
 #[tauri::command]
@@ -315,7 +331,7 @@ pub fn converter_name() -> Option<String> {
 mod tests {
     use super::*;
     use chrono::{Local, TimeZone};
-    use winflow_core::{Action, MatchMode, Rule, Trigger};
+    use winflow_core::{Action, MatchMode, Rule, RuleV1, Trigger};
     use winflow_store::Store;
 
     #[test]
@@ -337,8 +353,32 @@ mod tests {
         );
     }
 
+    fn status(version: &str) -> AgentStatus {
+        AgentStatus {
+            version: version.into(),
+            pid: 1,
+            started_at: String::new(),
+            active_rules: 0,
+            watched_folders: vec![],
+            pending_power: None,
+        }
+    }
+
+    #[test]
+    fn save_is_refused_while_the_agent_is_outdated() {
+        assert_eq!(refuse_outdated(None), Ok(()));
+        assert_eq!(
+            refuse_outdated(Some(status(env!("CARGO_PKG_VERSION")))),
+            Ok(())
+        );
+        assert_eq!(
+            refuse_outdated(Some(status("0.0.1"))).unwrap_err(),
+            "L'agent se met à jour : réessayez dans quelques secondes."
+        );
+    }
+
     fn rule(name: &str) -> Rule {
-        Rule {
+        RuleV1 {
             id: None,
             name: name.into(),
             enabled: true,
@@ -352,6 +392,7 @@ mod tests {
                 destination: std::env::temp_dir().join("classes"),
             }],
         }
+        .into()
     }
 
     #[test]
@@ -452,9 +493,11 @@ mod tests {
             folder: folder.to_path_buf(),
             recursive: false,
         };
-        r.conditions = vec![winflow_core::Condition::Extension {
+        let zip = winflow_core::Condition::Extension {
             any_of: vec!["zip".into()],
-        }];
+        };
+        let actions = r.flow.actions().map(|(_, a)| a.clone()).collect();
+        r.flow = RuleV1::into_flow(&r.trigger, MatchMode::All, vec![zip], actions);
         store.save_rule(&r).unwrap()
     }
 
