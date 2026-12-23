@@ -15,7 +15,8 @@ export type Lit = "on" | "off" | undefined;
 
 export type StepNodeData = {
   look: StepLook;
-  ports: (Port & { free: boolean })[];
+  /** `brief`: what a case expects; only shown on a branch. */
+  ports: (Port & { free: boolean; brief: string })[];
   isTrigger: boolean;
   problem: boolean;
   lit: Lit;
@@ -80,11 +81,12 @@ export function StepNodeView({ id, data, selected }: NodeProps<StepNode>) {
           <div key={port.id}>
             {branch && (
               <span
-                className="absolute right-4 left-3 truncate text-right text-xs leading-[28px] text-muted-foreground"
-                style={{ top: top - PORT_ROW / 2 }}
-                title={port.label}
+                className="absolute right-4 left-3 flex items-center gap-2 text-xs"
+                style={{ top: top - PORT_ROW / 2, height: PORT_ROW }}
+                title={`${port.label} : ${port.brief}`}
               >
-                {port.label}
+                <span className="min-w-0 flex-1 truncate text-if">{port.brief}</span>
+                <span className="max-w-1/2 truncate text-muted-foreground">{port.label}</span>
               </span>
             )}
             <Handle type="source" id={port.id} position={Position.Right} className={HANDLE} style={{ top }} />

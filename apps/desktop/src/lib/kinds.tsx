@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Action } from "../bindings/Action";
+import type { Case } from "../bindings/Case";
 import type { Condition } from "../bindings/Condition";
 import type { PowerMode } from "../bindings/PowerMode";
 import type { Rule } from "../bindings/Rule";
@@ -41,6 +42,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { TemplatePreview } from "@/features/rules/TemplatePreview";
 import { ACTION_DEFAULTS, CONDITION_DEFAULTS, type ActionType, type ConditionType, type TriggerType } from "./defaults";
 import { baseName, nodeOf, TRIGGER } from "./flow";
+import { formatSize } from "./format";
 import { triggerSummary } from "./triggerSummary";
 
 export type FormProps<T> = { value: T; onChange: (value: T) => void };
@@ -65,6 +67,8 @@ export type ConditionKindDef<K extends ConditionType> = {
   short: string;
   icon: LucideIcon;
   create: () => Extract<Condition, { type: K }>;
+  /** In a few words, as it holds then negated; empty while it is not filled in. */
+  brief: (value: Extract<Condition, { type: K }>) => [string, string] | null;
   /** `label`: the label, or its negation. */
   Form: ComponentType<FormProps<Extract<Condition, { type: K }>> & { label: string }>;
 };
@@ -348,6 +352,8 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   },
 };
 
+const orExcept = (what: string): [string, string] => [what, `sauf ${what}`];
+
 export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
   extension: {
     label: "L'extension est",
@@ -356,6 +362,7 @@ export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
     short: "Extension",
     icon: FileTypeIcon,
     create: CONDITION_DEFAULTS.extension,
+    brief: ({ anyOf }) => (anyOf.length > 0 ? orExcept(anyOf.map((e) => `.${e}`).join(", ")) : null),
     Form: ExtensionsField,
   },
   nameContains: {
@@ -365,6 +372,7 @@ export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
     short: "Nom contient",
     icon: CaseSensitiveIcon,
     create: CONDITION_DEFAULTS.nameContains,
+    brief: ({ text }) => (text ? [`contient « ${text} »`, `sans « ${text} »`] : null),
     Form: ({ label, value, onChange }) => (
       <div className="flex flex-col gap-2">
         <TextField label={label} value={value.text} onChange={(text) => onChange({ ...value, text })} />
@@ -383,6 +391,7 @@ export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
     short: "Motif de nom",
     icon: RegexIcon,
     create: CONDITION_DEFAULTS.nameGlob,
+    brief: ({ pattern }) => (pattern ? orExcept(pattern) : null),
     Form: ({ label, value, onChange }) => (
       <TextField label={label} value={value.pattern} onChange={(pattern) => onChange({ ...value, pattern })} />
     ),
@@ -394,6 +403,7 @@ export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
     short: "Taille minimale",
     icon: Maximize2Icon,
     create: CONDITION_DEFAULTS.sizeAtLeast,
+    brief: ({ bytes }) => [`≥ ${formatSize(bytes)}`, `< ${formatSize(bytes)}`],
     Form: ({ label, value, onChange }) => (
       <KibField label={label} bytes={value.bytes} onChange={(bytes) => onChange({ ...value, bytes })} />
     ),
@@ -405,6 +415,7 @@ export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
     short: "Taille maximale",
     icon: Minimize2Icon,
     create: CONDITION_DEFAULTS.sizeAtMost,
+    brief: ({ bytes }) => [`≤ ${formatSize(bytes)}`, `> ${formatSize(bytes)}`],
     Form: ({ label, value, onChange }) => (
       <KibField label={label} bytes={value.bytes} onChange={(bytes) => onChange({ ...value, bytes })} />
     ),
@@ -438,6 +449,12 @@ export function stepLabel(kind: string): string {
 export function stepIcon(kind: string): LucideIcon {
   if (kind === "branch") return BRANCH_KIND.icon;
   return kind in ACTION_KINDS ? ACTION_KINDS[kind as ActionType].icon : TerminalIcon;
+}
+
+/** What a case expects, short enough for its node. */
+export function caseBrief({ conditions, matchMode }: Case): string {
+  const parts = conditions.map(({ condition, negate }) => conditionKind(condition).brief(condition)?.[negate ? 1 : 0] ?? "à régler");
+  return parts.join(matchMode === "all" ? " et " : " ou ") || "à régler";
 }
 
 /** « Quand », « Si » or « Alors »: the color a step has everywhere. */

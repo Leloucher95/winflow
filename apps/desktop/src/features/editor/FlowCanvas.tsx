@@ -12,8 +12,8 @@ import { LayoutGridIcon, Redo2Icon, Undo2Icon } from "lucide-react";
 import type { Position } from "../../bindings/Position";
 import type { Rule } from "../../bindings/Rule";
 import { Button } from "@/components/ui/button";
-import { linkKey, ports, target, TRIGGER, wouldLoop, type Walk } from "../../lib/flow";
-import { lookOf } from "../../lib/kinds";
+import { linkKey, nodeOf, ports, target, TRIGGER, wouldLoop, type Walk } from "../../lib/flow";
+import { caseBrief, lookOf } from "../../lib/kinds";
 import { layout, NODE_WIDTH, nodeHeight } from "../../lib/layout";
 import type { PortRef, RuleDraftAction } from "../../lib/ruleDraft";
 import { FlowEdge, type LinkEdge } from "./FlowEdge";
@@ -77,6 +77,8 @@ export function FlowCanvas({
       [TRIGGER, ...flow.nodes.map((n) => n.id)].map((id): StepNode => {
         const look = lookOf(rule, id);
         const problem = problemIds.has(id);
+        const kind = nodeOf(flow, id)?.kind;
+        const cases = kind?.type === "branch" ? kind.cases : [];
         return {
           id,
           type: "step",
@@ -89,7 +91,10 @@ export function FlowCanvas({
             look,
             problem,
             isTrigger: id === TRIGGER,
-            ports: ports(flow, id).map((p) => ({ ...p, free: target(flow, id, p.id) === null })),
+            ports: ports(flow, id).map((p) => {
+              const own = cases.find((c) => c.id === p.id);
+              return { ...p, free: target(flow, id, p.id) === null, brief: own ? caseBrief(own) : "tout le reste" };
+            }),
             lit: walk ? (walk.nodes.has(id) ? "on" : "off") : undefined,
           },
         };
