@@ -188,7 +188,7 @@ export function HistoryPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Annuler l'exécution de « {toUndo && baseName(toUndo.sourcePath)} » ?</AlertDialogTitle>
             <AlertDialogDescription>
-              Les fichiers déplacés ou renommés reprennent leur place ; les copies et PDF créés partent à la Corbeille.
+              Les fichiers déplacés ou renommés reprennent leur place ; les copies, PDF, archives et dossiers créés partent à la Corbeille.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

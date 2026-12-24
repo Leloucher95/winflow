@@ -70,8 +70,10 @@ impl Fx {
             name: "Règle".into(),
             enabled: true,
             trigger: Trigger::FileAppeared {
-                folder: self.p("in"),
+                folders: vec![self.p("in")],
                 recursive: false,
+                changes: false,
+                replace: false,
             },
             match_mode: MatchMode::All,
             conditions: vec![],
@@ -428,6 +430,7 @@ async fn resumed_job_with_pending_move_intent_finishes() {
             target: target.clone(),
             partial: Some(partial_path(&fx.p("out"), &id.to_string(), 0)),
             phase: IntentPhase::Planned,
+            made_from: None,
         };
         store.record_intent(id, "ancienne", &intent, now).unwrap();
         std::fs::hard_link(&input, &target).unwrap();

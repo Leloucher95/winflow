@@ -7,7 +7,7 @@ mod migrations;
 mod rules;
 mod runs;
 
-pub use jobs::{Enqueued, Job, JobEnd, JobRow, JobState, MAX_ATTEMPTS};
+pub use jobs::{Arrival, Enqueued, Job, JobEnd, JobRow, JobState, MAX_ATTEMPTS};
 pub use runs::{LastRun, RunRow, MAX_RUNS};
 
 use rusqlite::Connection;
@@ -16,7 +16,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Version of the `definition` JSON format written by this build (spec §14.3).
-pub const DEFINITION_SCHEMA_VERSION: u32 = 2;
+pub const DEFINITION_SCHEMA_VERSION: u32 = 3;
 
 /// Owns one SQLite connection. `Send`, not `Sync`: share it behind a `Mutex`.
 pub struct Store {
@@ -34,7 +34,7 @@ pub enum StoreError {
     SkippedRun,
     /// A rule written by a newer Winflow; never read with the wrong format.
     UnsupportedSchema(u32),
-    /// The copy made before the first rule in format 2 failed: nothing was saved.
+    /// The copy made before the first rule in a new format failed: nothing was saved.
     Backup(String),
     /// A worker write touched no row: the job is not `running`, or another owner holds it.
     LostJob(i64),

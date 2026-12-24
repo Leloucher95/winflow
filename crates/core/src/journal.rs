@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub enum IntentPhase {
     /// The target may or may not have been created yet.
     Planned,
-    /// `ConvertToPdf` only: the PDF is in place, the original may not have been deleted yet.
+    /// `Extract` only: the work folder is full, it may or may not have been renamed to the target yet.
+    Filled,
+    /// `ConvertToPdf` and `Compress`: the result is in place, the original may not have been deleted yet.
     Placed,
 }
 
@@ -31,13 +33,16 @@ pub struct StepIntent {
     /// The work file the step may write its bytes to before placing them at `target`.
     pub partial: Option<PathBuf>,
     pub phase: IntentPhase,
+    /// `ConvertToPdf`: fingerprint of the original as it was converted. `None` in intents older than v0.5.
+    #[serde(default)]
+    pub made_from: Option<String>,
 }
 
 /// Durable record of a chain's progress. An `Err` stops the step before any further disk change.
 pub trait Journal {
     /// Before creating `i.target` (every candidate name) and before creating `i.partial`.
     fn intent(&self, i: &StepIntent) -> Result<(), String>;
-    /// `ConvertToPdf`: the PDF is placed, the original is not deleted yet.
+    /// `ConvertToPdf`, `Compress`: the result is placed, the original is not deleted yet.
     fn placed(&self, i: &StepIntent) -> Result<(), String>;
     /// The step is over: `next` is the path handed to the following step.
     fn step_done(

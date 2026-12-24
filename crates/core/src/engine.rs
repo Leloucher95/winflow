@@ -1,9 +1,9 @@
 //! Running a rule on one file (spec §6.1-5 to 7). The chain runner is the building block a future
 //! graph editor reuses for each branch (spec §14.3).
 
-use crate::actions::{apply_step, ActionContext, ActionError, StepEnv};
+use crate::actions::{apply_step, ActionContext, ActionError, PreviousResult, StepEnv};
 use crate::conditions::FileFacts;
-use crate::flow::{choose, Flow, Node, NodeKind, BRANCH, OUT, TRIGGER};
+use crate::flow::{choose, look_inside, Flow, Node, NodeKind, BRANCH, OUT, TRIGGER};
 use crate::journal::{unique_token, Journal, NoJournal, StepIntent};
 use crate::model::{Action, Rule, Trigger};
 use crate::reconcile::{reconcile, Reconciled};
@@ -99,19 +99,23 @@ pub fn trigger_covers(trigger: &Trigger, path: &Path) -> bool {
     matches!(trigger, Trigger::FileAppeared { .. }) && folder_covers(trigger, path)
 }
 
-/// Whether `path` is inside the trigger's folder (directly, or at any depth when recursive), whatever the
+/// [`trigger_covers`], for a file already there that was saved again when `changed`.
+pub fn event_covers(trigger: &Trigger, path: &Path, changed: bool) -> bool {
+    (!changed || trigger.takes_changes()) && trigger_covers(trigger, path)
+}
+
+/// Whether `path` is inside one of the trigger's folders (directly, or at any depth when recursive), whatever the
 /// trigger type.
 pub fn folder_covers(trigger: &Trigger, path: &Path) -> bool {
-    let Some((folder, recursive)) = trigger.folder() else {
-        return false;
-    };
-    let folder = normalize(folder);
+    let (folders, recursive) = trigger.folders();
     let path = normalize(path);
-    if recursive {
-        path != folder && path.starts_with(&folder)
-    } else {
-        path.parent() == Some(folder.as_path())
-    }
+    folders.iter().map(|f| normalize(f)).any(|folder| {
+        if recursive {
+            path != folder && path.starts_with(&folder)
+        } else {
+            path.parent() == Some(folder.as_path())
+        }
+    })
 }
 
 /// Paths are case-insensitive on Windows.
@@ -152,6 +156,7 @@ fn run_fresh(
         ctx,
         &NoJournal,
         &unique_token(),
+        None,
         on_target,
     )
 }
@@ -167,6 +172,7 @@ pub fn run_flow_durable(
     ctx: &ActionContext,
     journal: &dyn Journal,
     token: &str,
+    previous: Option<&dyn PreviousResult>,
     on_target: &dyn Fn(&Path),
 ) -> ChainOutcome {
     let mut index = state.next_index;
@@ -236,6 +242,7 @@ pub fn run_flow_durable(
             node_id: Some(&node.id),
             token,
             journal,
+            previous,
             on_target,
         };
         match run_node(node, &input, ctx, &env) {
@@ -252,6 +259,16 @@ pub fn run_flow_durable(
         }
     }
     outcome
+}
+
+/// What the conditions need to know about `path`; what an archive holds only if one asks (`inside`).
+pub fn facts_for(path: &Path, inside: bool) -> std::io::Result<FileFacts> {
+    let facts = FileFacts::from_path(path)?;
+    if inside {
+        facts.with_entries()
+    } else {
+        Ok(facts)
+    }
 }
 
 /// Runs one node on `input`: the record of the finished step, and the files it created.
@@ -274,7 +291,7 @@ fn run_node(
             Ok((record(action.kind(), step.output), step.produced))
         }
         NodeKind::Branch { cases } => {
-            let facts = FileFacts::from_path(input).map_err(|e| {
+            let facts = facts_for(input, look_inside(cases)).map_err(|e| {
                 let gone = e.kind() == std::io::ErrorKind::NotFound;
                 let error = ActionError::from(e);
                 // Some unreachable shares are reported as `NotFound`: those are worth another try.
@@ -378,7 +395,7 @@ pub fn run_rule_with(
         undo: None,
     };
 
-    match FileFacts::from_path(path) {
+    match facts_for(path, rule.flow.looks_inside()) {
         Err(e) => {
             report.status = RunStatus::Failed;
             report.error = Some(format!("Lecture du fichier impossible : {e}"));

@@ -91,6 +91,7 @@ const running: JobRow = {
   stepIndex: 1,
   stepCount: 3,
   frozen: true,
+  held: false,
 };
 
 test("shows queue section when jobs are pending", async () => {
@@ -170,7 +171,7 @@ test("undo asks for confirmation then calls undoRun and refreshes", async () => 
   await user.click(await screen.findByRole("button", { name: "Annuler" }));
   expect(await screen.findByText("Annuler l'exécution de « Tome 1.zip » ?")).toBeInTheDocument();
   expect(
-    screen.getByText("Les fichiers déplacés ou renommés reprennent leur place ; les copies et PDF créés partent à la Corbeille."),
+    screen.getByText("Les fichiers déplacés ou renommés reprennent leur place ; les copies, PDF, archives et dossiers créés partent à la Corbeille."),
   ).toBeInTheDocument();
   expect(mocked.undoRun).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "Annuler l'exécution" }));

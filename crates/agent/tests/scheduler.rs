@@ -176,7 +176,7 @@ fn at_time(time: &str, date: Option<&str>, folder: Option<std::path::PathBuf>) -
         time: time.into(),
         days: vec![],
         date: date.map(Into::into),
-        folder,
+        folders: folder.into_iter().collect(),
         recursive: false,
     }
 }
@@ -693,8 +693,10 @@ fn then_power(mut actions: Vec<Action>) -> Vec<Action> {
 
 fn file_rule(fx: &Fx) -> Trigger {
     Trigger::FileAppeared {
-        folder: fx.dir.path().to_path_buf(),
+        folders: vec![fx.dir.path().to_path_buf()],
         recursive: false,
+        changes: false,
+        replace: false,
     }
 }
 
@@ -1189,4 +1191,23 @@ async fn system_rule_runs_scripts_in_link_order() {
         .find(|r| r.steps[0].action == "runScript")
         .unwrap();
     assert_eq!(scripts.steps[1].node_id.as_deref(), Some("n2"));
+}
+
+/// What 0.4 stored has the trigger in its old shape: an update must not make it look like an edited rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_written_by_v04_is_still_understood() {
+    let fx = fx(0);
+    let id = fx.add(at_time("22:00", None, None), power());
+    let old = format!(
+        r#"{}|{{"type":"atTime","time":"22:00","days":[],"date":null,"folder":null,"recursive":false}}"#,
+        at(4, 21, 59, 0).to_rfc3339()
+    );
+    let key = format!("schedule:{id}");
+    fx.store
+        .lock()
+        .unwrap()
+        .set_agent_value(&key, &old)
+        .unwrap();
+    tick(&fx.ctx, at(4, 22, 0, 30));
+    fx.wait_calls(1).await;
 }

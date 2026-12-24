@@ -14,11 +14,11 @@ use tokio_util::sync::CancellationToken;
 use winflow_core::engine::{RunReport, RunStatus, StepRecord};
 use winflow_core::notifier::Notifier;
 use winflow_core::paths::fingerprint;
-use winflow_core::scan::{files_in, ScanError};
+use winflow_core::scan::{files_in_all, Scan, ScanError};
 use winflow_core::schedule::{due, next_after, IdleTracker, Sample, MISSED_TOLERANCE};
 use winflow_core::script::ScriptRunner;
 use winflow_core::{Action, NodeKind, Rule, Trigger};
-use winflow_store::Store;
+use winflow_store::{Arrival, Store};
 
 /// Between two passes.
 const EVERY: Duration = Duration::from_secs(15);
@@ -81,7 +81,8 @@ pub fn state_value(trigger: &Trigger, last: DateTime<Local>) -> String {
 
 fn parse_state(value: &str, trigger: &Trigger) -> Option<DateTime<Local>> {
     let (last, seen) = value.split_once('|')?;
-    if seen != serde_json::to_string(trigger).ok()? {
+    // Compared as triggers: v0.4 wrote the same one differently.
+    if serde_json::from_str::<Trigger>(seen).ok()? != *trigger {
         return None;
     }
     DateTime::parse_from_rfc3339(last)
@@ -275,14 +276,16 @@ fn request_power(
     }
 }
 
-/// Queues the files of the rule's folder as jobs pinned to it, created at `now`; `false` if the folder could not
-/// be read.
-fn enqueue_folder(ctx: &SchedulerCtx, rule: &Rule, id: i64, now: DateTime<Utc>) -> bool {
-    let Some((folder, recursive)) = rule.trigger.folder() else {
-        return false;
-    };
-    let files = match files_in(folder, recursive, MAX_FILES) {
-        Ok(files) => files,
+/// The files the rule finds in its folders; `None` if there is nothing to go by (told, or logged).
+fn files_of(ctx: &SchedulerCtx, rule: &Rule) -> Option<Scan> {
+    let (folders, recursive) = rule.trigger.folders();
+    match files_in_all(folders, recursive, MAX_FILES) {
+        Ok(scan) => {
+            for folder in &scan.unreadable {
+                tracing::warn!(rule = %rule.name, folder = %folder.display(), "dossier planifié illisible");
+            }
+            Some(scan)
+        }
         Err(e) => {
             tracing::warn!(rule = %rule.name, "dossier planifié ignoré : {e:?}");
             if e == ScanError::TooMany {
@@ -291,25 +294,34 @@ fn enqueue_folder(ctx: &SchedulerCtx, rule: &Rule, id: i64, now: DateTime<Utc>) 
                     "Plus de 1000 fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier.",
                 );
             }
-            return false;
+            None
         }
+    }
+}
+
+/// Queues `files` as jobs pinned to rule `id`, created at `now`.
+fn enqueue_files(ctx: &SchedulerCtx, files: &[PathBuf], id: i64, held: bool, now: DateTime<Utc>) {
+    let arrival = Arrival {
+        pinned: Some(id),
+        held,
+        changed: false,
     };
     for file in files {
-        let Ok(meta) = std::fs::metadata(&file) else {
+        let Ok(meta) = std::fs::metadata(file) else {
             continue;
         };
         if !meta.is_file() {
             continue;
         }
-        if let Err(e) = lock(&ctx.store).enqueue_pinned_job(&file, &fingerprint(&meta), id, now) {
+        if let Err(e) = lock(&ctx.store).enqueue_arrival(file, &fingerprint(&meta), arrival, now) {
             tracing::error!(file = %file.display(), "file d'attente : {e}");
         }
     }
     ctx.dispatcher.wake();
-    true
 }
 
-/// One pass over the `AtTime` rules.
+/// One pass over the `AtTime` rules. A time that comes during a pause is a missed one: no system action; the files
+/// of a folder rule are held.
 pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
     for rule in ctx.dispatcher.rules() {
         let (
@@ -318,7 +330,7 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
                 time,
                 days,
                 date,
-                folder,
+                folders,
                 ..
             },
         ) = (rule.id, &rule.trigger)
@@ -348,7 +360,7 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             // countdown too: a reload before that would make the dispatcher ignore them (it keeps enabled rules
             // only), and the countdown ends once its rule is no longer live.
             if date.is_some()
-                && folder.is_some()
+                && !folders.is_empty()
                 && next_after(time, days, date.as_deref(), last).is_none()
                 && ctx.power.pending().is_none()
                 && lock(&ctx.store)
@@ -365,7 +377,8 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             continue;
         }
         let one_off = date.is_some();
-        let missed = (now - t).to_std().is_ok_and(|late| late > MISSED_TOLERANCE);
+        let paused = ctx.dispatcher.paused_at(t.with_timezone(&Utc));
+        let missed = paused || (now - t).to_std().is_ok_and(|late| late > MISSED_TOLERANCE);
         if rule.trigger.is_system() {
             if missed {
                 tracing::info!(rule = %rule.name, "heure manquée : action système ignorée");
@@ -388,14 +401,17 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
                 tracing::info!(rule = %rule.name, "heure atteinte : dossier planifié");
             }
             let at = Utc::now();
-            ctx.dispatcher.set_missed(id, missed.then_some(at));
+            let Some(scan) = files_of(ctx, &rule) else {
+                continue;
+            };
+            // Part of the work could not be done: no power off after it either.
+            let quiet = missed || !scan.unreadable.is_empty();
+            ctx.dispatcher.set_missed(id, quiet.then_some(at));
+            enqueue_files(ctx, &scan.files, id, paused, at);
             // Nothing to tidy on time still means « then power off »; otherwise the batch's last job asks.
-            if enqueue_folder(ctx, &rule, id, at)
-                && !missed
+            if !quiet
                 && rule.flow.power().is_some()
-                && lock(&ctx.store)
-                    .active_pinned_jobs(id)
-                    .is_ok_and(|n| n == 0)
+                && lock(&ctx.store).due_pinned_jobs(id).is_ok_and(|n| n == 0)
             {
                 request_power(&ctx.power, &ctx.dispatcher, id, false, None);
             }
@@ -471,7 +487,12 @@ pub fn spawn(ctx: Arc<SchedulerCtx>, stop: CancellationToken) -> tokio::task::Jo
             if ctx.reloaded.swap(false, Ordering::SeqCst) {
                 trackers.clear();
             }
-            let idle_rule = has_idle_rule(&ctx);
+            // A pause starts the quiet period over, and lets the PC sleep.
+            let paused = ctx.dispatcher.is_paused();
+            if paused {
+                trackers.clear();
+            }
+            let idle_rule = !paused && has_idle_rule(&ctx);
             if idle_rule {
                 match winflow_platform::sample() {
                     Ok(sample) => idle_tick(&mut trackers, &sample, &ctx),
@@ -480,7 +501,7 @@ pub fn spawn(ctx: Arc<SchedulerCtx>, stop: CancellationToken) -> tokio::task::Jo
             }
             // Scripts or a countdown under way: no sleep under them either.
             let busy = !lock(&ctx.scripting).is_empty() || ctx.power.pending().is_some();
-            if needs_keep_awake(&trackers, &ctx.dispatcher.rules()) || (idle_rule && busy) {
+            if idle_rule && (busy || needs_keep_awake(&trackers, &ctx.dispatcher.rules())) {
                 keep_awake.get_or_insert_with(winflow_platform::KeepAwake::new);
             } else {
                 keep_awake = None;

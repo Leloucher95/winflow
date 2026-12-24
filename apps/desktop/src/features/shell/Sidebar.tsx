@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { HistoryIcon, WorkflowIcon, type LucideIcon } from "lucide-react";
+import { HistoryIcon, PauseIcon, WorkflowIcon, type LucideIcon } from "lucide-react";
 import { startAgent } from "../../api";
 import type { AgentStatus } from "../../bindings/AgentStatus";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { AutostartToggle } from "./AutostartToggle";
+import { untilText } from "./pause";
+import { PauseControl } from "./PauseControl";
 
 export type Page = "rules" | "history";
 
@@ -78,9 +80,18 @@ function AgentState({ status, refresh }: { status: AgentStatus | null | undefine
     );
   }
   return (
-    <p role="status" className="flex gap-2 text-xs text-muted-foreground">
-      <span className="mt-1 size-2 shrink-0 rounded-full bg-walk" aria-hidden="true" />
-      {`Agent actif · ${status.activeRules} règle(s) · ${status.watchedFolders.length} dossier(s) surveillé(s)`}
-    </p>
+    <div className="flex flex-col gap-2">
+      <p role="status" className="flex gap-2 text-xs text-muted-foreground">
+        {status.pause ? (
+          <PauseIcon className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+        ) : (
+          <span className="mt-1 size-2 shrink-0 rounded-full bg-walk" aria-hidden="true" />
+        )}
+        {status.pause
+          ? `En pause${untilText(status.pause.until)}`
+          : `Agent actif · ${status.activeRules} règle(s) · ${status.watchedFolders.length} dossier(s) surveillé(s)`}
+      </p>
+      <PauseControl paused={status.pause !== null} refresh={refresh} />
+    </div>
   );
 }

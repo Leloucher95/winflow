@@ -159,7 +159,7 @@ export function RuleEditor({
     const file = await open({
       directory: false,
       multiple: false,
-      defaultPath: (trigger.type !== "idle" && trigger.folder) || undefined,
+      defaultPath: trigger.type === "idle" ? undefined : trigger.folders.find(Boolean),
     });
     if (typeof file !== "string") return;
     try {
@@ -246,7 +246,7 @@ export function RuleEditor({
               dispatch={dispatch}
             />
           </div>
-          {tested && <TestResult result={tested.result} onClose={() => setTest(null)} />}
+          {tested && <TestResult result={tested.result} trigger={rule.trigger} onClose={() => setTest(null)} />}
         </div>
         {(selected !== null || adding !== null) && (
           <aside

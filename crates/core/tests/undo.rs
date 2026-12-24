@@ -130,10 +130,7 @@ fn undo_refuses_when_pdf_source_deleted() {
     let steps = vec![step("convertToPdf", &docx, &pdf)];
     let data = UndoData::capture(Some(&pdf), std::slice::from_ref(&pdf));
     let err = check(&plan(&steps, &data), &data).unwrap_err();
-    assert_eq!(
-        err,
-        "L'original a été supprimé par la conversion PDF : annulation impossible."
-    );
+    assert_eq!(err, "L'original a été supprimé : annulation impossible.");
     assert!(pdf.exists());
 }
 

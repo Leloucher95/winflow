@@ -40,6 +40,18 @@ pub enum StabilityError {
 /// placeholder). Growth counts as progress: `timeout` only runs while nothing changes, so a multi-GB copy from a
 /// slow USB drive is processed once it ends, up to the `max_wait` cap.
 pub async fn wait_until_stable(path: &Path, opts: &StabilityOpts) -> Result<(), StabilityError> {
+    wait_until_readable(path, opts, false).await
+}
+
+/// [`wait_until_stable`]; with `in_office`, a document open in Word, Excel or PowerPoint does not wait to be closed.
+/// They write a save beside, then rename it: what is there is always whole. Only for who leaves the file in place:
+/// it cannot be moved while it is open.
+pub async fn wait_until_readable(
+    path: &Path,
+    opts: &StabilityOpts,
+    in_office: bool,
+) -> Result<(), StabilityError> {
+    let no_writer = |path: &Path| no_writer(path) || (in_office && is_open_in_office(path));
     let started = Instant::now();
     let mut last_progress = started;
     let mut last_size: Option<u64> = None;
@@ -84,6 +96,17 @@ pub async fn wait_until_stable(path: &Path, opts: &StabilityOpts) -> Result<(), 
         }
         tokio::time::sleep(opts.poll).await;
     }
+}
+
+/// Office keeps an owner file beside an open document: `~$budget.xlsx`, or without the first two letters of a longer
+/// name for Word (`~$pport.docx`).
+fn is_open_in_office(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let short: String = name.chars().skip(2).collect();
+    [&*name, &*short]
+        .iter()
+        .any(|n| path.with_file_name(format!("~${n}")).exists())
+        && std::fs::File::open(path).is_ok()
 }
 
 fn has_part_sibling(path: &Path) -> bool {

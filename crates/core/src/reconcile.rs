@@ -50,8 +50,17 @@ fn remove_if_exists(p: &Path) -> io::Result<()> {
 
 fn remove_partial(i: &StepIntent) -> io::Result<()> {
     match &i.partial {
+        Some(p) if i.action == Action::Extract => remove_tree(p),
         Some(p) => remove_if_exists(p),
         None => Ok(()),
+    }
+}
+
+/// Removes a work folder, if it is there.
+pub(crate) fn remove_tree(p: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(p) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -82,7 +91,8 @@ pub fn identical(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-fn fill(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+/// Fills `buf`, short only at the end.
+pub(crate) fn fill(f: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match f.read(&mut buf[n..]) {
@@ -93,6 +103,23 @@ fn fill(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// Whether the original is still what the result in place was made from.
+fn still_the_same(intent: &StepIntent) -> Result<bool, ActionError> {
+    let (original, result) = (&intent.input, &intent.target);
+    if matches!(intent.action, Action::Compress { .. }) {
+        return match crate::archive::holds(result, original) {
+            Err(ActionError::Archive(_)) => Ok(false),
+            held => held,
+        };
+    }
+    if let Some(print) = &intent.made_from {
+        return Ok(crate::paths::fingerprint_path(original)? == *print);
+    }
+    // Begun by an older version: at least, not saved since.
+    let saved = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
+    Ok(saved(original)? <= saved(result)?)
 }
 
 /// Applies the §6.6.5 table to the interrupted step, including its cleanups.
@@ -140,16 +167,39 @@ pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
                 Reconciled::Redo
             })
         }
-        Action::ConvertToPdf { keep_source } => {
+        Action::Extract => {
+            // Named in one go, once full: the work folder is gone only if that was done.
+            let unpacked = intent.phase == IntentPhase::Filled
+                && t_there
+                && match &intent.partial {
+                    Some(p) => !exists(p)?,
+                    None => false,
+                };
+            if unpacked {
+                return Ok(done(i, t));
+            }
+            remove_partial(intent)?;
+            Ok(if i_there {
+                Reconciled::Redo
+            } else {
+                Reconciled::SourceMissing(i.to_path_buf())
+            })
+        }
+        Action::ConvertToPdf { keep_source } | Action::Compress { keep_source } => {
             // Without a target there is no PDF in place: never delete the original on that supposition.
             let placed = t_there
                 && match intent.phase {
                     IntentPhase::Placed => true,
-                    IntentPhase::Planned => match &intent.partial {
+                    _ => match &intent.partial {
                         Some(p) if exists(p)? => identical(p, t)?,
                         _ => false,
                     },
                 };
+            // Changed since (it could not be deleted at once): its new content is nowhere else.
+            if placed && !keep_source && i_there && !still_the_same(intent)? {
+                remove_partial(intent)?;
+                return Ok(Reconciled::Redo);
+            }
             if placed {
                 remove_partial(intent)?;
                 if !keep_source {
@@ -216,6 +266,7 @@ mod tests {
             target: d.path().join("out"),
             partial: Some(partial.clone()),
             phase: IntentPhase::Planned,
+            made_from: None,
         };
         if exists(&input).is_err() {
             assert!(matches!(reconcile(&intent), Err(ActionError::Io(_))));

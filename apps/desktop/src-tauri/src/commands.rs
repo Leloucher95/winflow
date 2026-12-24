@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use tauri::State;
 use winflow_core::paths::fingerprint;
 use winflow_core::paths::sanitize_file_stem;
-use winflow_core::scan::{files_in, RunNowPreview, RunNowResult, ScanError};
+use winflow_core::scan::{files_in_all, RunNowPreview, RunNowResult, ScanError};
 use winflow_core::simulate::Simulation;
 use winflow_core::template::{render, TemplateContext};
 use winflow_core::Rule;
@@ -87,7 +87,8 @@ pub fn simulate_rule_impl(
     Ok(winflow_core::simulate::simulate_rule(&rule, file, now))
 }
 
-#[tauri::command(rename_all = "camelCase")]
+/// `async`: off the window's thread, a file or an archive may be slow to read.
+#[tauri::command(async, rename_all = "camelCase")]
 pub fn simulate_rule(rule: Rule, file: String) -> Result<Simulation, String> {
     simulate_rule_impl(rule, Path::new(&file), Local::now())
 }
@@ -119,10 +120,11 @@ pub fn preview_run_now_impl(
 
 /// The folder scan and the simulations, without the store (the command releases its lock before this).
 fn scan_and_simulate(rule: &Rule, now: DateTime<Local>) -> Result<RunNowPreview, String> {
-    let Some((folder, recursive)) = rule.trigger.folder() else {
+    let (folders, recursive) = rule.trigger.folders();
+    if folders.is_empty() {
         return Err("Cette règle ne porte sur aucun dossier.".into());
-    };
-    let files = files_in(folder, recursive, RUN_NOW_MAX_FILES).map_err(|e| match e {
+    }
+    let scan = files_in_all(folders, recursive, RUN_NOW_MAX_FILES).map_err(|e| match e {
         ScanError::TooMany => format!(
             "Plus de {RUN_NOW_MAX_FILES} fichiers dans ce dossier : affinez la règle ou choisissez un sous-dossier."
         ),
@@ -130,15 +132,20 @@ fn scan_and_simulate(rule: &Rule, now: DateTime<Local>) -> Result<RunNowPreview,
     })?;
     let mut matched = vec![];
     let mut unmatched = 0u32;
-    for file in files {
+    for file in scan.files {
         let sim = winflow_core::simulate::simulate_rule(rule, &file, now);
-        if sim.matched {
+        // Unreadable for now: shown with its error, and the agent tries again.
+        if sim.matched || sim.error.is_some() {
             matched.push(sim);
         } else {
             unmatched += 1;
         }
     }
-    Ok(RunNowPreview { matched, unmatched })
+    Ok(RunNowPreview {
+        matched,
+        unmatched,
+        unreadable: scan.unreadable,
+    })
 }
 
 /// Queues `files` as jobs pinned to `rule_id`; vanished, already queued or already processed files are skipped.
@@ -239,7 +246,7 @@ pub fn retry_job(state: State<'_, AppState>, job_id: i64) -> Result<(), String> 
     with_store(&state, |s| retry_job_impl(s, job_id, Utc::now()))
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command(async, rename_all = "camelCase")]
 pub fn preview_run_now(state: State<'_, AppState>, rule_id: i64) -> Result<RunNowPreview, String> {
     // The store lock is held only to read the rule, not during the scan and the simulations.
     let rule = with_store(&state, |s| runnable_rule(s, rule_id))?;
@@ -277,6 +284,30 @@ fn undo_result(r: Result<Response, IpcError>) -> Result<(), String> {
 pub async fn undo_run(run_id: i64) -> Result<(), String> {
     let req = Request::UndoRun { run_id };
     undo_result(winflow_ipc::request_with_timeout(&req, std::time::Duration::from_secs(60)).await)
+}
+
+#[tauri::command]
+pub async fn pause_agent(minutes: Option<u32>) -> Result<(), String> {
+    agent_answer(&Request::Pause { minutes }).await
+}
+
+#[tauri::command]
+pub async fn resume_agent() -> Result<(), String> {
+    agent_answer(&Request::Resume).await
+}
+
+#[tauri::command]
+pub async fn decide_held(process: bool) -> Result<(), String> {
+    agent_answer(&Request::DecideHeld { process }).await
+}
+
+/// The agent's own message is shown as is.
+async fn agent_answer(request: &Request) -> Result<(), String> {
+    match winflow_ipc::request(request).await {
+        Ok(Response::Error { message }) => Err(message),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -361,6 +392,8 @@ mod tests {
             active_rules: 0,
             watched_folders: vec![],
             pending_power: None,
+            pause: None,
+            held_files: 0,
         }
     }
 
@@ -383,8 +416,10 @@ mod tests {
             name: name.into(),
             enabled: true,
             trigger: Trigger::FileAppeared {
-                folder: std::env::temp_dir().join("entree"),
+                folders: vec![std::env::temp_dir().join("entree")],
                 recursive: false,
+                changes: false,
+                replace: false,
             },
             match_mode: MatchMode::All,
             conditions: vec![],
@@ -490,8 +525,10 @@ mod tests {
         let mut r = rule("Zips");
         r.enabled = enabled;
         r.trigger = Trigger::FileAppeared {
-            folder: folder.to_path_buf(),
+            folders: vec![folder.to_path_buf()],
             recursive: false,
+            changes: false,
+            replace: false,
         };
         let zip = winflow_core::Condition::Extension {
             any_of: vec!["zip".into()],

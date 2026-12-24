@@ -3,12 +3,13 @@
 
 use crate::catchup::{catch_up, CatchUp};
 use crate::dispatcher::Dispatcher;
+use crate::pause::Pauser;
 use crate::power::{probe_from, Executor, InputProbe, PowerRunner};
 use crate::queue::QueueOpts;
 use crate::scheduler::{self, SchedulerCtx};
 use crate::stability::StabilityOpts;
 use crate::undo::undo_run;
-use crate::watcher::{start_watching, watched_folders, WatchHandle};
+use crate::watcher::{start_watching, watched_folders, FileEvent, Known, WatchHandle};
 use anyhow::Context;
 use chrono::{DateTime, TimeDelta, Utc};
 use std::path::PathBuf;
@@ -38,9 +39,12 @@ struct Agent {
     store: Arc<Mutex<Store>>,
     dispatcher: Arc<Dispatcher>,
     power: Arc<PowerRunner>,
+    pauser: Arc<Pauser>,
     schedule: Arc<SchedulerCtx>,
-    events: UnboundedSender<PathBuf>,
-    watching: Mutex<(Vec<PathBuf>, Option<WatchHandle>)>,
+    events: UnboundedSender<FileEvent>,
+    /// Held during a whole reload, which may read a large folder: `folders` is for `Status`.
+    watching: Mutex<Option<WatchHandle>>,
+    folders: Mutex<Vec<PathBuf>>,
     started_at: String,
 }
 
@@ -55,17 +59,20 @@ impl Agent {
         let mut watching = lock(&self.watching);
         let rules = lock(&self.store).list_rules()?;
         let folders = watched_folders(&rules);
+        // Read while the old watcher still runs: it can take a while in a large folder.
+        let known = Known::of(&rules);
         scheduler::forget_disabled(&lock(&self.store), &rules);
         // A pending action whose rule is gone ends at its next countdown second (its liveness check).
         self.dispatcher.set_rules(rules);
         self.schedule.reloaded.store(true, Ordering::SeqCst);
         // Drop the old watcher before creating the new one.
-        watching.1 = None;
-        let handle = start_watching(&folders, self.events.clone())?;
-        *watching = (folders.into_iter().map(|(f, _)| f).collect(), Some(handle));
+        *watching = None;
+        let handle = start_watching(&folders, known, self.events.clone())?;
+        *watching = Some(handle);
+        *lock(&self.folders) = folders.into_iter().map(|(f, _)| f).collect();
         tracing::info!(
             rules = self.dispatcher.rules().len(),
-            folders = ?watching.0,
+            folders = ?lock(&self.folders),
             "règles rechargées"
         );
         Ok(())
@@ -77,15 +84,27 @@ impl Agent {
             pid: std::process::id(),
             started_at: self.started_at.clone(),
             active_rules: self.dispatcher.rules().len(),
-            watched_folders: lock(&self.watching).0.clone(),
+            watched_folders: lock(&self.folders).clone(),
             pending_power: self.power.pending(),
+            pause: self.pauser.info(),
+            held_files: self.pauser.held(),
         }
     }
 
-    async fn handle(&self, request: Request) -> Response {
+    fn answer(result: Result<(), String>) -> Response {
+        match result {
+            Ok(()) => Response::Ok,
+            Err(message) => Response::Error { message },
+        }
+    }
+
+    async fn handle(self: Arc<Self>, request: Request) -> Response {
         match request {
             Request::Ping => Response::Pong,
             Request::Status => Response::Status(self.status()),
+            Request::Pause { minutes } => Agent::answer(self.pauser.pause(minutes, Utc::now())),
+            Request::Resume => Agent::answer(self.pauser.resume(false, Utc::now())),
+            Request::DecideHeld { process } => Agent::answer(self.pauser.decide(process)),
             Request::CancelPower => {
                 if self.power.cancel() {
                     Response::Ok
@@ -95,12 +114,13 @@ impl Agent {
                     }
                 }
             }
-            Request::Reload => match self.reload() {
-                Ok(()) => Response::Ok,
-                Err(e) => Response::Error {
-                    message: e.to_string(),
-                },
-            },
+            Request::Reload => {
+                let reloaded = tokio::task::spawn_blocking(move || self.reload()).await;
+                Agent::answer(match reloaded {
+                    Ok(result) => result.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                })
+            }
             Request::UndoRun { run_id } => {
                 let (store, dispatcher) = (self.store.clone(), self.dispatcher.clone());
                 // File work off the async threads: Ping and Status keep answering.
@@ -188,6 +208,12 @@ pub async fn run_with_power(
     let script_runner = Arc::new(PowerShellRunner::new(tmp_dir));
     script_runner.purge_stale();
     dispatcher.set_script_runner(script_runner.clone());
+    let pauser = Arc::new(Pauser::new(
+        store.clone(),
+        dispatcher.clone(),
+        power.clone(),
+        notifier.clone(),
+    ));
     let schedule = Arc::new(SchedulerCtx::new(
         store.clone(),
         dispatcher.clone(),
@@ -195,14 +221,16 @@ pub async fn run_with_power(
         notifier.clone(),
         script_runner,
     ));
-    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<FileEvent>();
     let agent = Arc::new(Agent {
         store: store.clone(),
         dispatcher: dispatcher.clone(),
         power,
+        pauser: pauser.clone(),
         schedule: schedule.clone(),
         events,
-        watching: Mutex::new((vec![], None)),
+        watching: Mutex::new(None),
+        folders: Mutex::new(vec![]),
         started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
 
@@ -237,8 +265,8 @@ pub async fn run_with_power(
     let pump = {
         let dispatcher = dispatcher.clone();
         tokio::spawn(async move {
-            while let Some(path) = rx.recv().await {
-                dispatcher.enqueue_path(&path);
+            while let Some(FileEvent { path, changed }) = rx.recv().await {
+                dispatcher.enqueue(&path, changed);
             }
         })
     };
@@ -270,6 +298,20 @@ pub async fn run_with_power(
 
     let scheduler = dispatcher.spawn_scheduler(stop.clone());
     let timers = scheduler::spawn(schedule, stop.clone());
+    let pause_clock = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            while !stop.is_cancelled() {
+                let pauser = pauser.clone();
+                // The held files are looked up on the disk.
+                let _ = tokio::task::spawn_blocking(move || pauser.tick(Utc::now())).await;
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        })
+    };
     let heartbeat = caught_up.then(|| spawn_heartbeat(store.clone(), queue, stop.clone()));
     tracing::info!("agent démarré");
     // Until the shutdown request, or until the IPC server fails.
@@ -285,13 +327,15 @@ pub async fn run_with_power(
     let stopped_watching = Utc::now();
     stop.cancel();
     pump.abort();
-    lock(&agent.watching).1 = None;
+    *lock(&agent.watching) = None;
     if let Err(e) = scheduler.await {
         tracing::error!("file d'attente : {e}");
     }
     if let Err(e) = timers.await {
         tracing::error!("planificateur : {e}");
     }
+    // It may be looking for a file on an unreachable share.
+    let _ = tokio::time::timeout(Duration::from_secs(2), pause_clock).await;
     if let Some(heartbeat) = heartbeat {
         if let Err(e) = heartbeat.await {
             tracing::error!("battement : {e}");

@@ -6,7 +6,7 @@
 use crate::filter::{is_ignored, RecentWrites, ScriptWindows, RECENT_WRITES_TTL};
 use crate::power::PowerRunner;
 use crate::queue::{instance_id, retry_delay, QueueOpts};
-use crate::stability::{wait_until_stable, StabilityError, StabilityOpts};
+use crate::stability::{wait_until_readable, StabilityError, StabilityOpts};
 use chrono::{DateTime, Local, SubsecRound, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,19 +16,20 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use winflow_core::actions::{ActionContext, ActionError};
+use winflow_core::actions::{ActionContext, ActionError, PreviousResult};
+use winflow_core::archive::is_archive;
 use winflow_core::conditions::FileFacts;
 use winflow_core::convert::PdfConverter;
 use winflow_core::engine::{
-    folder_covers, is_action, position_after, run_flow_durable, trigger_covers, ChainOutcome,
+    event_covers, folder_covers, is_action, position_after, run_flow_durable, ChainOutcome,
     ChainState, RunReport, RunStatus, StepRecord,
 };
 use winflow_core::notifier::Notifier;
-use winflow_core::paths::fingerprint;
+use winflow_core::paths::{fingerprint, fingerprint_path, is_version_of, path_key};
 use winflow_core::script::ScriptRunner;
 use winflow_core::undo::UndoData;
 use winflow_core::{Journal, PowerMode, Rule, StepIntent};
-use winflow_store::{Enqueued, Job, JobEnd, Store, StoreError};
+use winflow_store::{Arrival, Enqueued, Job, JobEnd, Store, StoreError};
 
 pub const FAILURE_TITLE: &str = "Winflow — échec";
 const STILL_WRITING: &str = "Le fichier est resté en cours d'écriture";
@@ -68,6 +69,8 @@ pub struct Dispatcher {
     /// This instance's `owner` on the jobs it claims.
     owner: String,
     rules: Mutex<Vec<Rule>>,
+    /// Nothing is claimed, and what arrives is held (see `pause`).
+    paused: AtomicBool,
     recent: Mutex<RecentWrites>,
     /// Folders where a file rule's script runs: what it writes there is not a new file to handle.
     script_windows: Arc<Mutex<ScriptWindows>>,
@@ -81,6 +84,8 @@ pub struct Dispatcher {
     started: DateTime<Utc>,
     /// Rules whose last scheduled folder firing was missed: their pinned jobs created up to then never power off.
     missed: Mutex<HashMap<i64, DateTime<Utc>>>,
+    /// When the last pause ended: a time that came before it came during it.
+    pause_end: Mutex<Option<DateTime<Utc>>>,
 }
 
 #[derive(Default)]
@@ -161,6 +166,7 @@ impl Dispatcher {
             queue,
             owner: instance_id(),
             rules: Mutex::new(vec![]),
+            paused: AtomicBool::new(false),
             recent: Mutex::new(RecentWrites::new(RECENT_WRITES_TTL)),
             script_windows: Arc::default(),
             wake: Notify::new(),
@@ -169,6 +175,7 @@ impl Dispatcher {
             // The store keeps milliseconds: a job claimed in this very millisecond is this agent's.
             started: Utc::now().trunc_subsecs(3),
             missed: Mutex::default(),
+            pause_end: Mutex::default(),
         })
     }
 
@@ -183,9 +190,32 @@ impl Dispatcher {
         let _ = self.power.set(runner);
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Ends the pause, over since `at`.
+    pub fn resume_from(&self, at: DateTime<Utc>) {
+        *lock(&self.pause_end) = Some(at);
+        self.set_paused(false);
+    }
+
+    /// Whether `at`, now past, came during a pause (one that ended before it was looked at included).
+    pub fn paused_at(&self, at: DateTime<Utc>) -> bool {
+        self.is_paused() || lock(&self.pause_end).is_some_and(|end| at <= end)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
     /// Rule `id` as it stands now, with its final `Power` action; `None` once it was deleted, disabled or
-    /// edited without one. Power is always requested from this, never from an older copy of the rule.
+    /// edited without one, and during a pause. Power is always requested from this, never from an older copy of the rule.
     pub fn live_power(&self, id: i64) -> Option<(Rule, PowerMode, u32)> {
+        if self.is_paused() {
+            return None;
+        }
         let rule = lock(&self.rules).iter().find(|r| r.id == Some(id))?.clone();
         let (mode, secs) = rule.flow.power()?;
         Some((rule, mode, secs))
@@ -193,11 +223,10 @@ impl Dispatcher {
 
     /// A scheduled folder firing of rule `id`, whose jobs are created at `at` if it was missed (`None`: on time).
     pub fn set_missed(&self, id: i64, at: Option<DateTime<Utc>>) {
-        let mut missed = lock(&self.missed);
-        match at {
-            Some(at) => missed.insert(id, at),
-            None => missed.remove(&id),
-        };
+        // An earlier missed batch may still wait for a decision: its mark stays, later batches are past it.
+        if let Some(at) = at {
+            lock(&self.missed).insert(id, at);
+        }
     }
 
     /// Sets the runner of `RunScript` steps (once).
@@ -263,7 +292,11 @@ impl Dispatcher {
                 if shutdown.is_cancelled() {
                     break;
                 }
-                let free = this.queue.max_in_flight.saturating_sub(in_flight.len());
+                let free = if this.is_paused() {
+                    0
+                } else {
+                    this.queue.max_in_flight.saturating_sub(in_flight.len())
+                };
                 if free > 0 {
                     let claimed = lock(&this.store).claim_due_jobs(&this.owner, Utc::now(), free);
                     match claimed {
@@ -354,6 +387,12 @@ impl Dispatcher {
     /// Spec §6.1-2 to 4: filter, loop guard, covering rule, then the file becomes a job. Returns the new job's
     /// id; `None` when the path was dropped or the event absorbed (an active job, or the same fingerprint done).
     pub fn enqueue_path(&self, path: &Path) -> Option<i64> {
+        self.enqueue(path, false)
+    }
+
+    /// [`enqueue_path`](Self::enqueue_path), for a file already there that was saved again when `changed`: only the
+    /// rules that take changes count, and the job is only worth it if one of them does something with the file.
+    pub fn enqueue(&self, path: &Path, changed: bool) -> Option<i64> {
         let file = path.display();
         if is_ignored(path) {
             tracing::debug!(%file, "ignoré : fichier temporaire ou système");
@@ -366,8 +405,13 @@ impl Dispatcher {
         if !self
             .rules()
             .iter()
-            .any(|r| trigger_covers(&r.trigger, path))
+            .any(|r| event_covers(&r.trigger, path, changed) && (!changed || may_take(r, path)))
         {
+            // A program may save the same file all day long: not worth a line each time.
+            if changed {
+                tracing::debug!(%file, "ignoré : aucune règle ne suit ce changement");
+                return None;
+            }
             tracing::info!(%file, "ignoré : aucune règle active ne surveille ce dossier");
             return None;
         }
@@ -386,10 +430,16 @@ impl Dispatcher {
                 return None;
             }
         };
-        let enqueued = lock(&self.store).enqueue_job(path, &fingerprint(&meta), Utc::now());
+        let arrival = Arrival {
+            pinned: None,
+            held: self.is_paused(),
+            changed,
+        };
+        let enqueued =
+            lock(&self.store).enqueue_arrival(path, &fingerprint(&meta), arrival, Utc::now());
         match enqueued {
             Ok(Enqueued::New(id)) => {
-                tracing::info!(%file, job = id, "nouveau fichier : mis en file");
+                tracing::info!(%file, job = id, changed, held = arrival.held, "fichier mis en file");
                 self.wake();
                 Some(id)
             }
@@ -435,6 +485,9 @@ impl Dispatcher {
     pub async fn drain(self: &Arc<Self>) -> Vec<JobResult> {
         let mut results = vec![];
         loop {
+            if self.is_paused() {
+                break;
+            }
             let claimed = lock(&self.store).claim_due_jobs(
                 &self.owner,
                 Utc::now(),
@@ -482,7 +535,20 @@ impl Dispatcher {
 
     fn settle(&self, job: &Job, result: Result<JobResult, Lost>) -> JobResult {
         match result {
-            Ok(result) => result,
+            Ok(result) => {
+                // A save made while the job was active was absorbed: the content processed was the one before.
+                if matches!(
+                    result,
+                    JobResult::Done(_)
+                        | JobResult::Ignored
+                        | JobResult::Failed(_)
+                        | JobResult::Dead(_)
+                ) && job.source_path.is_file()
+                {
+                    self.enqueue(&job.source_path, true);
+                }
+                result
+            }
             Err(Lost) => {
                 tracing::warn!(
                     job = job.id,
@@ -506,6 +572,9 @@ impl Dispatcher {
             // Given back by the shutdown while it waited: nothing more is written.
             return Ok(JobResult::Released);
         }
+        if self.is_paused() {
+            return self.release(job);
+        }
         let path = job.current_path.as_path();
         let file = path.display();
         let _permit = match waited {
@@ -520,6 +589,15 @@ impl Dispatcher {
                     tracing::info!(%file, "ignoré : aucune règle active ne surveille ce dossier");
                     return self.ignore(job);
                 };
+                if rule.trigger.takes_changes() {
+                    // Open in Excel all morning, say: no failure, its turn comes when it is closed.
+                    let delay = chrono::TimeDelta::from_std(self.queue.retry_base)
+                        .unwrap_or(chrono::TimeDelta::MAX);
+                    let postponed =
+                        lock(&self.store).postpone_job(job.id, &self.owner, Utc::now() + delay);
+                    lost_or_log(postponed, "file d'attente")?;
+                    return Ok(JobResult::Released);
+                }
                 return self.conclude(job, &rule, Some(Failure::transient(STILL_WRITING)), None);
             }
             Waited::OwnOutput => {
@@ -530,7 +608,17 @@ impl Dispatcher {
         };
         let rule = match &job.rule_snapshot {
             // A resumed chain: no stability wait, the frozen rule goes on where it stopped.
-            Some(rule) => rule.clone(),
+            Some(rule) => {
+                // Nothing done yet: the content handled is today's. With a step begun, it may be the one before.
+                if job.step_intent.is_none() && !job.steps.iter().any(is_action) {
+                    if let Ok(print) = fingerprint_path(path) {
+                        let refreshed =
+                            lock(&self.store).refresh_fingerprint(job.id, &self.owner, &print);
+                        lost_or_log(refreshed, "file d'attente")?;
+                    }
+                }
+                rule.clone()
+            }
             None => match self.select(job)? {
                 Selection::Run(rule) => rule,
                 Selection::Over(result) => return Ok(result),
@@ -546,7 +634,10 @@ impl Dispatcher {
         let turn = async {
             if job.rule_snapshot.is_none() {
                 tracing::info!(file = %path.display(), "nouveau fichier : attente de la fin d'écriture");
-                match wait_until_stable(path, &self.stability).await {
+                let in_office = self
+                    .rule_for(job)
+                    .is_some_and(|r| r.trigger.takes_changes() && r.flow.leaves_the_file());
+                match wait_until_readable(path, &self.stability, in_office).await {
                     Err(StabilityError::Gone) => return Waited::Gone,
                     Err(StabilityError::Timeout) => return Waited::StillWriting,
                     Ok(()) => {}
@@ -575,12 +666,21 @@ impl Dispatcher {
         }
     }
 
-    /// The active rule a not-yet-selected job belongs to: its pinned rule, else the first one covering its file.
+    /// The active rule a not-yet-selected job belongs to: its pinned rule, else the first one that would take its
+    /// file, else the first one covering it.
     fn rule_for(&self, job: &Job) -> Option<Rule> {
-        self.rules().into_iter().find(|r| match job.pinned_rule_id {
-            Some(pinned) => r.id == Some(pinned),
-            None => trigger_covers(&r.trigger, &job.current_path),
-        })
+        let rules = self.rules();
+        if let Some(pinned) = job.pinned_rule_id {
+            return rules.into_iter().find(|r| r.id == Some(pinned));
+        }
+        let path = &job.current_path;
+        let covers = |r: &&Rule| event_covers(&r.trigger, path, job.changed);
+        let mut covering = rules.iter().filter(covers);
+        covering
+            .clone()
+            .find(|r| may_take(r, path))
+            .or_else(|| covering.next())
+            .cloned()
     }
 
     /// Every allowed attempt was claimed and none reached an outcome: the agent died each time (spec §6.6.4).
@@ -601,8 +701,6 @@ impl Dispatcher {
         self.conclude(job, &rule, Some(Failure::transient(error)), None)
     }
 
-    /// A fresh job holding a run slot: the first matching rule with the rules of the moment (spec §6.1-7),
-    /// frozen in the job.
     fn written_by_script(&self, path: &Path) -> bool {
         let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
             return false;
@@ -610,16 +708,24 @@ impl Dispatcher {
         lock(&self.script_windows).covers(path, modified, SystemTime::now())
     }
 
+    /// A fresh job holding a run slot: the first matching rule with the rules of the moment (spec §6.1-7),
+    /// frozen in the job.
     fn select(&self, job: &Job) -> Result<Selection, Lost> {
         let path = job.current_path.as_path();
         let file = path.display();
-        let facts = match FileFacts::from_path(path) {
-            Ok(facts) => facts,
+        let read = std::fs::metadata(path)
+            .map(|meta| fingerprint(&meta))
+            .and_then(|print| Ok((print, FileFacts::from_path(path)?)));
+        let (print, mut facts) = match read {
+            Ok(read) => read,
             Err(e) => {
                 tracing::warn!(%file, "ignoré : lecture impossible ({e})");
                 return self.ignore(job).map(Selection::Over);
             }
         };
+        // Queued while it was still being written: what counts is the content handled now.
+        let refreshed = lock(&self.store).refresh_fingerprint(job.id, &self.owner, &print);
+        lost_or_log(refreshed, "file d'attente")?;
         // A new file event only (not « Exécuter maintenant », not a resumed chain).
         if job.pinned_rule_id.is_none()
             && job.rule_snapshot.is_none()
@@ -627,6 +733,24 @@ impl Dispatcher {
         {
             tracing::info!(%file, "ignoré : écrit par le script d'une règle pendant son exécution");
             return self.ignore(job).map(Selection::Over);
+        }
+        if self.rules().iter().any(|r| r.flow.looks_inside()) {
+            facts = match facts.with_entries() {
+                Ok(facts) => facts,
+                Err(e) => {
+                    let Some(rule) = self.rule_for(job) else {
+                        return self.ignore(job).map(Selection::Over);
+                    };
+                    let error = ActionError::from(e);
+                    let failure = Failure {
+                        error: error.to_string(),
+                        transient: error.is_transient(),
+                    };
+                    return self
+                        .conclude(job, &rule, Some(failure), None)
+                        .map(Selection::Over);
+                }
+            };
         }
         let selected = if let Some(pinned) = job.pinned_rule_id {
             // « Exécuter maintenant » : only the requested rule is a candidate, conditions rechecked.
@@ -638,7 +762,7 @@ impl Dispatcher {
         } else {
             self.rules()
                 .into_iter()
-                .find(|r| trigger_covers(&r.trigger, path) && r.flow.takes(&facts))
+                .find(|r| event_covers(&r.trigger, path, job.changed) && r.flow.takes(&facts))
         };
         let Some(rule) = selected else {
             tracing::info!(%file, "ignoré : aucune règle ne mène ce fichier à une action");
@@ -670,12 +794,23 @@ impl Dispatcher {
             let this = Arc::clone(self);
             let lost = Arc::clone(&lost);
             let (id, flow, rule_name) = (job.id, rule.flow.clone(), rule.name.clone());
+            // Moved away, the file is not « the same one, saved again » next time: another one took its name.
+            let earlier = rule
+                .id
+                .filter(|_| rule.trigger.replaces() && rule.flow.leaves_the_file());
+            let source = job.source_path.clone();
             tokio::task::spawn_blocking(move || {
+                let scripts = this.script.get().map(|inner| OwnEdits {
+                    inner: inner.as_ref(),
+                    dispatcher: &this,
+                    job: id,
+                    source: &source,
+                });
                 let ctx = ActionContext {
                     now: Local::now(),
                     converter: this.converter.as_deref(),
                     notifier: this.notifier.as_ref(),
-                    script: this.script.get().map(|s| s.as_ref()),
+                    script: scripts.as_ref().map(|s| s as &dyn ScriptRunner),
                     rule_name: &rule_name,
                 };
                 let journal = StoreJournal {
@@ -686,7 +821,20 @@ impl Dispatcher {
                 // Each target is known to the loop guard before it exists on disk, so the watcher event that
                 // follows is ignored even while the rest of the chain is still running.
                 let record = |target: &Path| lock(&this.recent).record(target);
-                run_flow_durable(&flow, state, &ctx, &journal, &id.to_string(), &record)
+                let previous = earlier.map(|rule_id| Earlier {
+                    dispatcher: &this,
+                    rule_id,
+                    source: &source,
+                });
+                run_flow_durable(
+                    &flow,
+                    state,
+                    &ctx,
+                    &journal,
+                    &id.to_string(),
+                    previous.as_ref().map(|p| p as &dyn PreviousResult),
+                    &record,
+                )
             })
             .await
         };
@@ -705,17 +853,10 @@ impl Dispatcher {
             // The file changed since the selection: its path now ends before any action.
             return self.ignore(job);
         }
-        // Steps found finished by reconciliation never reported their targets: record every output here. A file
-        // no action finished on is still the user's: a new save of it must be seen.
-        if outcome
-            .steps
-            .iter()
-            .any(|s| is_action(s) && s.error.is_none())
-        {
-            let mut recent = lock(&self.recent);
-            for produced in outcome.produced.iter().chain([&outcome.final_path]) {
-                recent.record(produced);
-            }
+        // Steps found finished by reconciliation never reported their targets: record every output here. The file
+        // itself, where nothing was written, is still the user's: a new save of it must be seen.
+        for produced in &outcome.produced {
+            lock(&self.recent).record(produced);
         }
         tracing::info!(
             file = %job.source_path.display(),
@@ -843,9 +984,10 @@ impl Dispatcher {
         let final_path =
             (outcome.is_some() || steps.iter().any(is_action)).then_some(stored.current_path);
         // Nothing ran: nothing to undo.
-        let undo = final_path
-            .is_some()
-            .then(|| UndoData::capture(final_path.as_deref(), &produced));
+        let undo = final_path.is_some().then(|| UndoData {
+            source: Some(stored.fingerprint),
+            ..UndoData::capture(final_path.as_deref(), &produced)
+        });
         Ok(RunReport {
             rule_id: rule.id,
             rule_name: rule.name.clone(),
@@ -903,7 +1045,7 @@ impl Dispatcher {
                 let (active, failed, wanted) = {
                     let store = lock(&self.store);
                     (
-                        store.active_pinned_jobs(id),
+                        store.due_pinned_jobs(id),
                         store.failed_pinned_jobs(id, job.created_at),
                         store.batch_wants_power(id, job.created_at),
                     )
@@ -1004,16 +1146,101 @@ impl Journal for StoreJournal<'_> {
         next: &Path,
     ) -> Result<(), String> {
         let d = self.dispatcher;
-        // Crossing a branch leaves the user's file where it is: a new save of it must be seen.
-        if is_action(record) {
-            let mut recent = lock(&d.recent);
-            for p in produced.iter().map(PathBuf::as_path).chain([next]) {
-                recent.record(p);
-            }
+        // Only what was written: a copy, a notification or a branch leave the user's file where it is, and a new
+        // save of it must be seen.
+        for p in produced {
+            lock(&d.recent).record(p);
         }
         let written =
             lock(&d.store).record_step(self.id, &d.owner, record, produced, next, Utc::now());
         self.written(written)
+    }
+}
+
+/// A script may edit the very file being handled: its own edit is not a new version to handle. A save made by the
+/// user while it runs cannot be told from it.
+struct OwnEdits<'a> {
+    inner: &'a dyn ScriptRunner,
+    dispatcher: &'a Dispatcher,
+    job: i64,
+    source: &'a Path,
+}
+
+impl ScriptRunner for OwnEdits<'_> {
+    fn run(
+        &self,
+        script: &str,
+        file: Option<&Path>,
+        rule_name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let d = self.dispatcher;
+        let print = || fingerprint_path(self.source).ok();
+        let handled = lock(&d.store).get_job(self.job).ok().flatten();
+        // Saved since an earlier step: that version is still to be handled.
+        let follows = print().is_some_and(|p| handled.is_some_and(|job| job.fingerprint == p));
+        let result = self.inner.run(script, file, rule_name, timeout);
+        if let Some(after) = print().filter(|_| follows) {
+            let refreshed = lock(&d.store).refresh_fingerprint(self.job, &d.owner, &after);
+            if let Err(e) = refreshed {
+                tracing::error!(job = self.job, "file d'attente : {e}");
+            }
+        }
+        result
+    }
+}
+
+/// Whether `rule` may do something with this file as it is; what an archive holds is only read later.
+fn may_take(rule: &Rule, path: &Path) -> bool {
+    FileFacts::from_path(path).is_ok_and(|f| {
+        rule.flow.takes(&f) || (rule.flow.looks_inside() && is_archive(f.extension.as_deref()))
+    })
+}
+
+/// What rule `rule_id` made from the version before of the file `source` (`Trigger::replaces`).
+struct Earlier<'a> {
+    dispatcher: &'a Dispatcher,
+    rule_id: i64,
+    source: &'a Path,
+}
+
+impl PreviousResult for Earlier<'_> {
+    fn clear(&self, dir: &Path, stem: &str, ext: Option<&str>) {
+        let created = |print: &str| print.rsplit(':').next().map(str::to_string);
+        // The source as it is now, or, already moved away by this very chain, nothing: then it replaces nothing.
+        let Some(now) = fingerprint_path(self.source)
+            .ok()
+            .as_deref()
+            .and_then(created)
+        else {
+            return;
+        };
+        let runs = match lock(&self.dispatcher.store).results_of(self.rule_id, self.source) {
+            Ok(runs) => runs,
+            Err(e) => return tracing::error!("historique : {e}"),
+        };
+        // Another file that came under the same name was created at another time.
+        let same_file =
+            |run: &UndoData| run.source.as_deref().and_then(created) == Some(now.clone());
+        let last = runs.into_iter().filter(same_file).find_map(|run| {
+            run.fingerprints.into_iter().find(|(p, _)| {
+                run.produced.contains(p)
+                    && path_key(p) != path_key(self.source)
+                    && is_version_of(p, dir, stem, ext)
+            })
+        });
+        let Some((path, print)) = last else { return };
+        // Gone for good there, without a word: better one more version.
+        if !winflow_platform::has_recycle_bin(&path) {
+            return;
+        }
+        // Edited or replaced by someone since: not ours any more.
+        if fingerprint_path(&path).ok() != Some(print) {
+            return;
+        }
+        if let Err(e) = winflow_platform::move_to_recycle_bin(&path) {
+            tracing::warn!(file = %path.display(), "version précédente laissée en place : {e}");
+        }
     }
 }
 

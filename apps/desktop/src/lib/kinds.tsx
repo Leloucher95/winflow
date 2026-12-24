@@ -7,6 +7,7 @@ import {
   CaseSensitiveIcon,
   ClockIcon,
   CopyIcon,
+  FileArchiveIcon,
   FileBadgeIcon,
   FileTypeIcon,
   FolderDownIcon,
@@ -15,6 +16,8 @@ import {
   Minimize2Icon,
   MonitorOffIcon,
   MoonIcon,
+  PackageOpenIcon,
+  PackageSearchIcon,
   PowerIcon,
   RegexIcon,
   ReplaceIcon,
@@ -23,6 +26,7 @@ import {
   SplitIcon,
   TerminalIcon,
   TextCursorInputIcon,
+  XIcon,
   type LucideIcon,
 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -75,15 +79,17 @@ export type ConditionKindDef<K extends ConditionType> = {
 
 const KIB = 1024;
 
-/** A labelled path field with a « Choisir… » button that opens the folder picker. */
+/** A labelled path field with a « Choisir… » button that opens the folder picker, and one to remove it if it can go. */
 export function FolderField({
   label,
   value,
   onChange,
+  onRemove,
 }: {
   label: string;
   value: string;
   onChange: (path: string) => void;
+  onRemove?: () => void;
 }) {
   const id = useId();
   async function choose() {
@@ -95,9 +101,14 @@ export function FolderField({
       <Label htmlFor={id}>{label}</Label>
       <div className="flex gap-2">
         <Input id={id} value={value} onChange={(e) => onChange(e.target.value)} placeholder="C:\…" />
-        <Button type="button" variant="outline" onClick={choose}>
+        <Button type="button" variant="outline" aria-label={`Choisir… (${label})`} onClick={choose}>
           Choisir…
         </Button>
+        {onRemove && (
+          <Button type="button" variant="ghost" size="icon" aria-label={`Retirer « ${value || label} »`} title="Retirer" onClick={onRemove}>
+            <XIcon aria-hidden="true" />
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -113,7 +124,7 @@ function TextField({ label, value, onChange }: { label: string; value: string; o
   );
 }
 
-function CheckField({ label, checked, onChange }: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
+export function CheckField({ label, checked, onChange }: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
   const id = useId();
   return (
     <div className="flex items-center gap-2">
@@ -153,11 +164,7 @@ export const EXTENSION_SETS: Record<string, string[]> = {
   Archives: ["zip", "rar", "7z", "tar", "gz"],
 };
 
-function ExtensionsField({
-  label,
-  value,
-  onChange,
-}: FormProps<Extract<Condition, { type: "extension" }>> & { label: string }) {
+function ExtensionsField<T extends { anyOf: string[] }>({ label, value, onChange }: FormProps<T> & { label: string }) {
   const set = (anyOf: string[]) => onChange({ ...value, anyOf });
   return (
     <div className="flex flex-col gap-1.5">
@@ -321,6 +328,31 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
       <TextField label="Nouvelle extension" value={value.extension} onChange={(extension) => onChange({ ...value, extension })} />
     ),
   },
+  extract: {
+    stepLabel: "Décompresser",
+    label: "Décompresser",
+    icon: PackageOpenIcon,
+    create: ACTION_DEFAULTS.extract,
+    detail: () => "dans un dossier du même nom",
+    Form: () => (
+      <p className="text-sm text-muted-foreground">
+        Extrait une archive .zip ou .cbz dans un dossier du même nom, à côté d'elle. Le chemin continue avec l'archive.
+      </p>
+    ),
+  },
+  compress: {
+    stepLabel: "Compresser en .zip",
+    label: "Compresser en .zip",
+    icon: FileArchiveIcon,
+    create: ACTION_DEFAULTS.compress,
+    detail: (a) => (a.keepSource ? "original conservé" : "sans conserver l'original"),
+    Form: ({ value, onChange }) => (
+      <div className="flex flex-col gap-2">
+        <CheckField label="Conserver l'original" checked={value.keepSource} onChange={(keepSource) => onChange({ ...value, keepSource })} />
+        <p className="text-sm text-muted-foreground">Le chemin continue avec le .zip.</p>
+      </div>
+    ),
+  },
   notify: {
     stepLabel: "Notifier",
     label: "Notifier",
@@ -352,6 +384,7 @@ export const ACTION_KINDS: { [K in ActionType]: ActionKindDef<K> } = {
   },
 };
 
+const dotted = (extensions: string[]) => extensions.map((e) => `.${e}`).join(", ");
 const orExcept = (what: string): [string, string] => [what, `sauf ${what}`];
 
 export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
@@ -362,7 +395,7 @@ export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
     short: "Extension",
     icon: FileTypeIcon,
     create: CONDITION_DEFAULTS.extension,
-    brief: ({ anyOf }) => (anyOf.length > 0 ? orExcept(anyOf.map((e) => `.${e}`).join(", ")) : null),
+    brief: ({ anyOf }) => (anyOf.length > 0 ? orExcept(dotted(anyOf)) : null),
     Form: ExtensionsField,
   },
   nameContains: {
@@ -420,6 +453,35 @@ export const CONDITION_KINDS: { [K in ConditionType]: ConditionKindDef<K> } = {
       <KibField label={label} bytes={value.bytes} onChange={(bytes) => onChange({ ...value, bytes })} />
     ),
   },
+  archiveContent: {
+    label: "L'archive contient",
+    negatedLabel: "L'archive ne contient pas",
+    verbs: ["contient", "ne contient pas"],
+    short: "Contenu d'archive",
+    icon: PackageSearchIcon,
+    create: CONDITION_DEFAULTS.archiveContent,
+    brief: ({ anyOf, only }) => {
+      if (anyOf.length === 0) return null;
+      const types = dotted(anyOf);
+      return only ? [`que des ${types}`, `pas que des ${types}`] : [`avec un ${types}`, `sans ${types}`];
+    },
+    Form: ({ label, value, onChange }) => (
+      <div className="flex flex-col gap-3">
+        <Segmented
+          label={label}
+          columns={1}
+          options={[
+            { value: "only", label: "Seulement ces types" },
+            { value: "any", label: "Au moins un de ces types" },
+          ]}
+          value={value.only ? "only" : "any"}
+          onChange={(v) => onChange({ ...value, only: v === "only" })}
+        />
+        <ExtensionsField label="Types de fichiers" value={value} onChange={onChange} />
+        <p className="text-sm text-muted-foreground">Lit les .zip et .cbz. Toute autre archive compte comme « non ».</p>
+      </div>
+    ),
+  },
 };
 
 export const TRIGGER_KINDS: Record<TriggerType, { label: string; title: string; icon: LucideIcon }> = {
@@ -468,13 +530,20 @@ export const TONE_CLASS: Record<Tone, string> = {
 
 export type StepLook = { title: string; detail: string; icon: LucideIcon; tone: Tone };
 
-const triggerDetail = (t: Trigger) => (t.type === "fileAppeared" ? t.folder && `dans ${baseName(t.folder)}` : triggerSummary(t));
+function triggerDetail(t: Trigger): string {
+  if (t.type !== "fileAppeared") return triggerSummary(t);
+  const [first, ...others] = t.folders.filter(Boolean);
+  if (!first) return "";
+  return `dans ${baseName(first)}` + (others.length > 0 ? ` et ${others.length} autre${others.length > 1 ? "s" : ""}` : "");
+}
 
 /** How a step (or the trigger) shows on the canvas, in the panel and in the lists. */
 export function lookOf(rule: Rule, id: string): StepLook {
   if (id === TRIGGER) {
-    const { title, icon } = TRIGGER_KINDS[rule.trigger.type];
-    return { title, icon, detail: triggerDetail(rule.trigger), tone: "when" };
+    const { trigger } = rule;
+    const { title, icon } = TRIGGER_KINDS[trigger.type];
+    const changes = trigger.type === "fileAppeared" && trigger.changes;
+    return { title: changes ? `${title} ou modifié` : title, icon, detail: triggerDetail(trigger), tone: "when" };
   }
   const kind = nodeOf(rule.flow, id)?.kind;
   if (kind?.type === "action") {

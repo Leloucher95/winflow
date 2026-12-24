@@ -94,6 +94,7 @@ fn run(
         &ctx,
         journal,
         TOKEN,
+        None,
         &|_| {},
     )
 }
@@ -340,6 +341,7 @@ fn reconciled_source_missing_stops_the_chain() {
         target: fx.p("out").join("gone.docx"),
         partial: None,
         phase: winflow_core::IntentPhase::Planned,
+        made_from: None,
     };
     let journal = RecordingJournal::default();
     let outcome = run(
@@ -405,6 +407,7 @@ fn durable_script_failure_is_permanent_and_never_replayed() {
         &ctx,
         &journal,
         TOKEN,
+        None,
         &|_| {},
     );
     assert_eq!(
@@ -436,6 +439,7 @@ fn durable_script_failure_is_permanent_and_never_replayed() {
         &ctx,
         &journal,
         TOKEN,
+        None,
         &|_| {},
     );
     assert!(out.error.unwrap().starts_with("Le script a été interrompu"));

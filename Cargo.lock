@@ -510,6 +510,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "deflate64"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4101,6 +4107,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-path"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
+
+[[package]]
 name = "typeid"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4764,7 +4776,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "winflow-agent"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4788,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "globset",
@@ -4797,11 +4809,13 @@ dependencies = [
  "tempfile",
  "tracing",
  "ts-rs",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
 name = "winflow-desktop"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4818,7 +4832,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-ipc"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "interprocess",
  "serde",
@@ -4832,7 +4846,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-platform"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4847,7 +4861,7 @@ dependencies = [
 
 [[package]]
 name = "winflow-store"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -5038,6 +5052,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zip"
+version = "7.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc12baa6db2b15a140161ce53d72209dacea594230798c24774139b54ecaa980"
+dependencies = [
+ "crc32fast",
+ "deflate64",
+ "flate2",
+ "indexmap 2.14.2",
+ "memchr",
+ "typed-path",
 ]
 
 [[package]]

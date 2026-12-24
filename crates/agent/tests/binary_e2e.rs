@@ -93,8 +93,10 @@ fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
                 name: "Tri".into(),
                 enabled: true,
                 trigger: Trigger::FileAppeared {
-                    folder: inp.clone(),
+                    folders: vec![inp.clone()],
                     recursive: false,
+                    changes: false,
+                    replace: false,
                 },
                 match_mode: MatchMode::All,
                 conditions: vec![],

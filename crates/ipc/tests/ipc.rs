@@ -17,6 +17,8 @@ fn status() -> AgentStatus {
         active_rules: 2,
         watched_folders: vec![std::env::temp_dir().join("entree")],
         pending_power: None,
+        pause: None,
+        held_files: 0,
     }
 }
 
@@ -24,7 +26,7 @@ async fn handler(req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong,
         Request::Status => Response::Status(status()),
-        Request::Reload | Request::UndoRun { .. } | Request::CancelPower => Response::Ok,
+        _ => Response::Ok,
     }
 }
 
@@ -131,4 +133,35 @@ fn socket_name_follows_the_environment() {
     assert_eq!(socket_name_from(None), SOCKET_NAME);
     assert_eq!(socket_name_from(Some("".into())), SOCKET_NAME);
     assert_eq!(socket_name_from(Some("recette".into())), "recette");
+}
+
+#[test]
+fn the_status_of_an_agent_older_than_the_pause_is_still_read() {
+    // Without it the UI could not tell an outdated agent from a stopped one, and would never replace it.
+    let old = r#"{"type":"status","version":"0.4.1","pid":1,"startedAt":"","activeRules":0,"watchedFolders":[],"pendingPower":null}"#;
+    let Response::Status(status) = serde_json::from_str(old).unwrap() else {
+        panic!("not a status");
+    };
+    assert_eq!((status.pause, status.held_files), (None, 0));
+}
+
+#[test]
+fn pause_wire_format() {
+    for (request, json) in [
+        (
+            Request::Pause { minutes: Some(15) },
+            r#"{"type":"pause","minutes":15}"#,
+        ),
+        (
+            Request::Pause { minutes: None },
+            r#"{"type":"pause","minutes":null}"#,
+        ),
+        (
+            Request::DecideHeld { process: true },
+            r#"{"type":"decideHeld","process":true}"#,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Request>(json).unwrap(), request);
+    }
 }

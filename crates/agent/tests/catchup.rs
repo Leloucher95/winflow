@@ -44,8 +44,10 @@ impl Fx {
             name: name.into(),
             enabled: true,
             trigger: Trigger::FileAppeared {
-                folder: self.p("in"),
+                folders: vec![self.p("in")],
                 recursive: false,
+                changes: false,
+                replace: false,
             },
             match_mode: MatchMode::All,
             conditions,
@@ -335,6 +337,7 @@ async fn catchup_skips_pending_intent_target_then_resume_renames_once() {
             target: target.clone(),
             partial: Some(partial_path(&fx.p("in"), &id.to_string(), 0)),
             phase: IntentPhase::Planned,
+            made_from: None,
         };
         store
             .record_intent(id, "ancienne", &intent, Utc::now())

@@ -21,8 +21,10 @@ fn ids(flow: &Flow) -> Vec<&str> {
 
 fn watch() -> Trigger {
     Trigger::FileAppeared {
-        folder: folder(),
+        folders: vec![folder()],
         recursive: false,
+        changes: false,
+        replace: false,
     }
 }
 
@@ -166,4 +168,19 @@ fn flow_json_is_camel_case() {
         "{json}"
     );
     assert_eq!(serde_json::from_str::<Flow>(&json).unwrap(), f);
+}
+
+#[test]
+fn a_flow_leaves_the_file_unless_some_way_takes_it() {
+    let line = |actions| Flow::line(actions).leaves_the_file();
+    let copy = Action::Copy {
+        destination: folder(),
+    };
+    let pdf = |keep_source| Action::ConvertToPdf { keep_source };
+    assert!(line(vec![copy.clone(), notify()]));
+    // What moves then is the PDF.
+    assert!(line(vec![pdf(true), mv(&folder())]));
+    assert!(!line(vec![copy, mv(&folder())]));
+    assert!(!line(vec![pdf(false)]));
+    assert!(!tri(&folder()).leaves_the_file());
 }

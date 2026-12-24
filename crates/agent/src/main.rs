@@ -36,7 +36,7 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         #[cfg(windows)]
-        winflow_agent::tray::spawn(shutdown.clone());
+        winflow_agent::tray::spawn(shutdown.clone(), tokio::runtime::Handle::current());
         let on_ctrl_c = shutdown.clone();
         tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {

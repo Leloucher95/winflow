@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckIcon, PlayIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from "lucide-react";
+import { CheckIcon, CopyPlusIcon, PlayIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from "lucide-react";
 import { deleteRule, lastRuns, listRules, setRuleEnabled } from "../../api";
 import type { LastRun } from "../../bindings/LastRun";
 import type { Rule } from "../../bindings/Rule";
@@ -15,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { formatDate } from "../../lib/format";
+import { duplicateRule } from "../../lib/rules";
 import { usePolling } from "../../lib/usePolling";
 import { isSystemTrigger } from "../../lib/validate";
 import { MiniFlow } from "./MiniFlow";
@@ -22,7 +23,7 @@ import { RunNowDialog } from "./RunNowDialog";
 
 const POLL_MS = 5000;
 
-/** `onEdit(undefined)`: a new rule. */
+/** `onEdit(undefined)`: a new rule; a rule without id: a copy, not saved yet. */
 export function RulesPage({ onEdit }: { onEdit: (rule: Rule | undefined) => void }) {
   const [rules, setRules] = useState<Rule[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -113,6 +114,9 @@ export function RulesPage({ onEdit }: { onEdit: (rule: Rule | undefined) => void
                   <PlayIcon aria-hidden="true" />
                 </Button>
               )}
+              <Button variant="ghost" size="icon" aria-label="Dupliquer" title="Dupliquer" onClick={() => onEdit(duplicateRule(rule, rules))}>
+                <CopyPlusIcon aria-hidden="true" />
+              </Button>
               <Button variant="ghost" size="icon" aria-label="Supprimer" title="Supprimer" onClick={() => setToDelete(rule)}>
                 <Trash2Icon aria-hidden="true" />
               </Button>

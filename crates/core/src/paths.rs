@@ -1,5 +1,6 @@
 //! Windows-safe file names (spec §6.4) and collision-free destinations (spec §6.2).
 
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 const MAX_STEM_CHARS: usize = 200;
@@ -18,10 +19,19 @@ pub fn is_ignored(path: &Path) -> bool {
         return true;
     };
     let name = name.to_string_lossy().to_lowercase();
-    name.starts_with("~$")
+    in_work_folder(path)
+        || name.starts_with("~$")
         || (name.starts_with(".~lock.") && name.ends_with('#'))
         || IGNORED_SUFFIXES.iter().any(|s| name.ends_with(s))
         || IGNORED_NAMES.contains(&name.as_str())
+}
+
+/// Inside the folder an `Extract` step is filling (see `journal::partial_path`).
+fn in_work_folder(path: &Path) -> bool {
+    path.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        name.starts_with(".winflow-") && name.ends_with(".partial")
+    })
 }
 
 /// Turns any rendered text into a valid Windows file stem.
@@ -48,11 +58,23 @@ pub fn sanitize_file_stem(raw: &str) -> String {
     stem
 }
 
-/// Comparison key for a path: paths are case-insensitive on Windows.
+/// One part of a path found in an archive, made valid for Windows. The extension is kept.
+pub fn sanitize_component(raw: &str) -> String {
+    let raw = raw.trim_end_matches(['.', ' ']);
+    match raw.rsplit_once('.') {
+        // `CON.txt` is as reserved as `CON`.
+        Some((stem, ext)) if !stem.is_empty() => {
+            format!("{}.{}", sanitize_file_stem(stem), sanitize_file_stem(ext))
+        }
+        _ => sanitize_file_stem(raw),
+    }
+}
+
+/// Comparison key for a path: on Windows, case does not count and `/` is `\\`.
 pub fn path_key(path: &Path) -> String {
     let s = path.to_string_lossy();
     if cfg!(windows) {
-        s.to_lowercase()
+        s.to_lowercase().replace('/', "\\")
     } else {
         s.into_owned()
     }
@@ -71,6 +93,63 @@ pub fn fingerprint(meta: &std::fs::Metadata) -> String {
     let mtime = millis(meta.modified()).unwrap_or(0);
     let created = millis(meta.created()).map_or_else(|| "-".to_string(), |c| c.to_string());
     format!("{}:{mtime}:{created}", meta.len())
+}
+
+/// [`fingerprint`] of a file, or of a whole folder: every name in it and the fingerprint of every file.
+pub fn fingerprint_path(path: &Path) -> std::io::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(fingerprint(&meta));
+    }
+    fn walk(root: &Path, dir: &Path, all: &mut Vec<(PathBuf, String)>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            let print = if meta.is_dir() {
+                walk(root, &path, all)?;
+                String::new()
+            } else {
+                fingerprint(&meta)
+            };
+            all.push((
+                path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
+                print,
+            ));
+        }
+        Ok(())
+    }
+    let mut all = vec![];
+    walk(path, path, &mut all)?;
+    all.sort();
+    // Not the same from one version of Rust to another, maybe: the folder then counts as touched, and stays.
+    let mut hasher = std::hash::DefaultHasher::new();
+    all.hash(&mut hasher);
+    let own = fingerprint(&meta);
+    let created = own.rsplit(':').next().unwrap_or("-");
+    Ok(format!("{}:{:x}:{created}", all.len(), hasher.finish()))
+}
+
+/// Whether `path` is a name [`unique_destination`] gives for these arguments, numbered or not.
+pub fn is_version_of(path: &Path, dir: &Path, stem: &str, ext: Option<&str>) -> bool {
+    let name = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().to_lowercase());
+    if path.parent().map(path_key) != Some(path_key(dir)) {
+        return false;
+    }
+    let found = match ext {
+        Some(ext) if name(path.extension()) == Some(ext.to_lowercase()) => name(path.file_stem()),
+        Some(_) => return false,
+        // `projet-1.2` has no extension: it is a folder.
+        None => name(path.file_name()),
+    };
+    let found = found.unwrap_or_default();
+    let Some(rest) = found.strip_prefix(&stem.to_lowercase()) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(" (")
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
 /// `dir/stem.ext`, or `dir/stem (1).ext`, `dir/stem (2).ext`… for the first name not taken.

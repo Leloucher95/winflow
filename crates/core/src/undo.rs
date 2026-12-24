@@ -2,7 +2,7 @@
 //! pass (spec 2026-12-04-undo-run).
 
 use crate::engine::StepRecord;
-use crate::paths::{fingerprint, path_key};
+use crate::paths::{fingerprint, fingerprint_path, path_key};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 pub struct UndoData {
     pub produced: Vec<PathBuf>,
     pub fingerprints: Vec<(PathBuf, String)>,
+    /// Fingerprint of the file the run started from, as it was then; `None` in runs older than v0.5.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 impl UndoData {
@@ -30,13 +33,14 @@ impl UndoData {
             {
                 continue;
             }
-            if let Ok(meta) = std::fs::metadata(path) {
-                fingerprints.push((path.to_path_buf(), fingerprint(&meta)));
+            if let Ok(fp) = fingerprint_path(path) {
+                fingerprints.push((path.to_path_buf(), fp));
             }
         }
         UndoData {
             produced: produced.to_vec(),
             fingerprints,
+            source: None,
         }
     }
 }
@@ -45,7 +49,7 @@ impl UndoData {
 pub enum UndoOp {
     /// Move `from` back to `to`, never overwriting.
     Restore { from: PathBuf, to: PathBuf },
-    /// Send `path` to the recycle bin; `requires` must still exist (the original of a PDF conversion).
+    /// Send `path` to the recycle bin; `requires` must still exist (the original of a conversion).
     Trash {
         path: PathBuf,
         requires: Option<PathBuf>,
@@ -75,7 +79,7 @@ pub fn plan(steps: &[StepRecord], data: &UndoData) -> Vec<UndoOp> {
                 from: output.clone(),
                 to: step.input.clone(),
             }),
-            "convertToPdf" => ops.push(UndoOp::Trash {
+            "convertToPdf" | "compress" => ops.push(UndoOp::Trash {
                 path: output.clone(),
                 requires: Some(step.input.clone()),
             }),
@@ -154,7 +158,7 @@ fn disk_fingerprint(virt: &HashMap<String, bool>, p: &Path) -> Option<String> {
     if virt.contains_key(&path_key(p)) {
         return None;
     }
-    std::fs::metadata(p).ok().map(|m| fingerprint(&m))
+    fingerprint_path(p).ok()
 }
 
 /// Simulates `ops` in order over the disk without touching it; the first problem refuses the whole undo.
@@ -192,8 +196,8 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
         if virt.get(&path_key(p)) == Some(&true) {
             return Ok(());
         }
-        match (expected(found, p), std::fs::metadata(p)) {
-            (Some(fp), Ok(meta)) if fp == fingerprint(&meta) => Ok(()),
+        match (expected(found, p), fingerprint_path(p)) {
+            (Some(want), Ok(fp)) if want == fp => Ok(()),
             _ => Err(modified(p)),
         }
     };
@@ -255,10 +259,7 @@ pub fn check(ops: &[UndoOp], data: &UndoData) -> Result<(), String> {
                 }
                 intact(&virt, &found, path)?;
                 if requires.as_ref().is_some_and(|r| !present(&virt, r)) {
-                    return Err(
-                        "L'original a été supprimé par la conversion PDF : annulation impossible."
-                            .into(),
-                    );
+                    return Err("L'original a été supprimé : annulation impossible.".into());
                 }
                 virt.insert(path_key(path), false);
             }

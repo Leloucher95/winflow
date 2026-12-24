@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as api from "../../api";
 import type { Rule } from "../../bindings/Rule";
-import { line, move, notify, ruleWith, tri } from "../../test/flows";
+import { line, move, notify, ruleWith, tri, watch } from "../../test/flows";
 import { RuleEditor } from "./RuleEditor";
 
 vi.mock("../../api", () => ({
@@ -57,7 +57,7 @@ test("créer une règle simple sans tirer un seul lien", async () => {
   expect(saved()).toEqual(
     ruleWith(line(move("C:\\Classes")), {
       name: "Factures",
-      trigger: { type: "fileAppeared", folder: "C:\\Entree", recursive: false },
+      trigger: watch("C:\\Entree"),
     }),
   );
 });
@@ -222,4 +222,30 @@ test("un embranchement dit ce que chaque cas attend, sans l'ouvrir", async () =>
   expect(node.getByText(".jpg")).toBeInTheDocument();
   expect(node.getByText("contient « facture »")).toBeInTheDocument();
   expect(node.getByText("tout le reste")).toBeInTheDocument();
+});
+
+test("ajouter un dossier et le remplir s'annulent l'un après l'autre", async () => {
+  await setup(ruleWith(line(notify)));
+  fireEvent.click(step(/^Fichier arrivé/));
+  await click("Ajouter un dossier");
+  await userEvent.type(screen.getByLabelText("Dossier 2"), "D:\\b");
+  await click("Retirer « C:\\in »");
+  await userEvent.type(screen.getByLabelText("Quand un fichier apparaît dans"), "c");
+  (document.activeElement as HTMLElement).blur();
+  const folders = () => screen.getAllByPlaceholderText("C:\\…").map((f) => (f as HTMLInputElement).value);
+  const seen = [folders()];
+  for (let i = 0; i < 4; i++) {
+    await userEvent.keyboard("{Control>}z{/Control}");
+    seen.push(folders());
+  }
+  expect(seen).toEqual([["D:\\bc"], ["D:\\b"], ["C:\\in", "D:\\b"], ["C:\\in", ""], ["C:\\in"]]);
+});
+
+test("une copie non enregistrée : la quitter ne demande rien, l'enregistrer crée une règle", async () => {
+  const copy = ruleWith(tri(), { id: null, name: "Tri (copie)" });
+  await setup(copy);
+  await click("Retour aux règles");
+  expect(onCancel).toHaveBeenCalledOnce();
+  await click("Enregistrer");
+  await waitFor(() => expect(mocked.saveRule).toHaveBeenCalledWith(copy));
 });

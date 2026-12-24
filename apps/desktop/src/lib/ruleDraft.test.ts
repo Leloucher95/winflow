@@ -1,10 +1,10 @@
 import { expect, test } from "vitest";
 import type { Rule } from "../bindings/Rule";
-import { act, deepFreeze, edge, line, move, notify, ruleWith, tri } from "../test/flows";
+import { act, deepFreeze, edge, line, move, notify, ruleWith, tri, watch } from "../test/flows";
 import { target, unlinked } from "./flow";
 import { ACTION_KINDS, CONDITION_KINDS } from "./kinds";
 import { COLUMN, layout } from "./layout";
-import { ruleDraftReducer as reduce } from "./ruleDraft";
+import { mergeKey, ruleDraftReducer as reduce } from "./ruleDraft";
 
 const chain = (r: Rule) => {
   const ids = [];
@@ -114,7 +114,7 @@ test("le reducer ne mute pas la règle d'entrée", () => {
   const actions: Parameters<typeof reduce>[1][] = [
     { type: "setName", name: "x" },
     { type: "setEnabled", enabled: false },
-    { type: "setTrigger", trigger: { type: "fileAppeared", folder: "C:\\in", recursive: true } },
+    { type: "setTrigger", trigger: watch("D:\\") },
     { type: "insert", id: "n9", kind: "branch", at: { from: "n1", port: "c1" } },
     { type: "setAction", id: "n2", action: notify },
     { type: "setCases", id: "n1", cases: [] },
@@ -133,6 +133,13 @@ test("changer de déclencheur garde le flux", () => {
 });
 
 test("chaque variante a une entrée de registre", () => {
-  expect(Object.keys(ACTION_KINDS).sort()).toEqual(["changeExtension", "convertToPdf", "copy", "move", "notify", "power", "rename", "runScript"]);
-  expect(Object.keys(CONDITION_KINDS).sort()).toEqual(["extension", "nameContains", "nameGlob", "sizeAtLeast", "sizeAtMost"]);
+  expect(Object.keys(ACTION_KINDS).sort()).toEqual(["changeExtension", "compress", "convertToPdf", "copy", "extract", "move", "notify", "power", "rename", "runScript"]);
+  expect(Object.keys(CONDITION_KINDS).sort()).toEqual(["archiveContent", "extension", "nameContains", "nameGlob", "sizeAtLeast", "sizeAtMost"]);
+});
+
+test("taper un dossier s'annule d'un coup, en ajouter ou en retirer un est une étape à part", () => {
+  const typing = mergeKey({ type: "setTrigger", trigger: watch("C:\\i") });
+  expect(typing).not.toBeNull();
+  expect(mergeKey({ type: "setTrigger", trigger: watch("C:\\in") })).toBe(typing);
+  expect(mergeKey({ type: "setTrigger", trigger: watch("C:\\in", ""), ownStep: true })).toBeNull();
 });

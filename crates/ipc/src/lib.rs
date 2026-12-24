@@ -39,6 +39,15 @@ pub enum Request {
         #[ts(type = "number")]
         run_id: i64,
     },
+    /// Suspends the rules for `minutes`, or until `Resume`. During a pause: replaces it.
+    Pause {
+        minutes: Option<u32>,
+    },
+    Resume,
+    /// What to do with the files that arrived during a pause: hand them to the rules, or leave them.
+    DecideHeld {
+        process: bool,
+    },
     /// Cancels the pending system action (answers `Error` « Aucune action système en attente. » if none is).
     CancelPower,
 }
@@ -69,6 +78,22 @@ pub struct AgentStatus {
     pub active_rules: usize,
     pub watched_folders: Vec<PathBuf>,
     pub pending_power: Option<PendingPower>,
+    /// `default` here and below: the UI must read the status of an older agent to replace it.
+    #[serde(default)]
+    pub pause: Option<PauseInfo>,
+    /// Files that arrived during a pause and wait for a decision.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub held_files: usize,
+}
+
+/// The rules are suspended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PauseInfo {
+    /// RFC 3339; `None`: until someone resumes.
+    pub until: Option<String>,
 }
 
 /// The system action whose countdown is running.

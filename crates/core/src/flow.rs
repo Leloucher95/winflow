@@ -4,7 +4,7 @@
 use crate::conditions::{matches, FileFacts};
 use crate::model::{Action, Condition, MatchMode, PowerMode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use ts_rs::TS;
 
 /// `Edge::from` of the link that leaves the trigger.
@@ -108,7 +108,22 @@ pub fn choose<'a>(cases: &'a [Case], facts: &FileFacts) -> (&'a str, &'a str) {
         .map_or((ELSE, ELSE_LABEL), |c| (&c.id, &c.label))
 }
 
+/// Whether one of these cases looks inside archives.
+pub fn look_inside(cases: &[Case]) -> bool {
+    cases
+        .iter()
+        .flat_map(|c| &c.conditions)
+        .any(|c| matches!(c.condition, Condition::ArchiveContent { .. }))
+}
+
 impl Flow {
+    /// Whether some branch looks inside archives.
+    pub fn looks_inside(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(&n.kind, NodeKind::Branch { cases } if look_inside(cases)))
+    }
+
     /// `actions` chained from the trigger, with ids `n1`, `n2`...
     pub fn line(actions: Vec<Action>) -> Flow {
         let mut flow = Flow::default();
@@ -169,6 +184,37 @@ impl Flow {
             }
         }
         false
+    }
+
+    /// Whether the file the trigger gives stays where it is, whatever way it takes.
+    pub fn leaves_the_file(&self) -> bool {
+        let mut todo = vec![TRIGGER];
+        let mut seen = HashSet::new();
+        while let Some(from) = todo.pop() {
+            for edge in self.edges.iter().filter(|e| e.from == from) {
+                let kind = self.node(&edge.to).map(|n| &n.kind);
+                if let Some(NodeKind::Action { action }) = kind {
+                    match action {
+                        Action::Rename { .. }
+                        | Action::Move { .. }
+                        | Action::ChangeExtension { .. }
+                        | Action::ConvertToPdf { keep_source: false }
+                        | Action::Compress { keep_source: false } => return false,
+                        // The way goes on with another file.
+                        Action::ConvertToPdf { .. } | Action::Compress { .. } => continue,
+                        Action::Copy { .. }
+                        | Action::Extract
+                        | Action::Notify { .. }
+                        | Action::Power { .. }
+                        | Action::RunScript { .. } => {}
+                    }
+                }
+                if seen.insert(&edge.to) {
+                    todo.push(&edge.to);
+                }
+            }
+        }
+        true
     }
 
     /// Every node after all those that lead to it; `None` if the links form a loop.

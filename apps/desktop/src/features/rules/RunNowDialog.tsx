@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { TriangleAlertIcon } from "lucide-react";
 import { agentStatus, previewRunNow, runNow } from "../../api";
 import type { Rule } from "../../bindings/Rule";
 import type { RunNowPreview } from "../../bindings/RunNowPreview";
@@ -11,6 +12,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { replaceNote } from "../../lib/defaults";
 
 function baseName(path: string) {
   return path.split(/[\\/]/).pop() ?? path;
@@ -44,7 +46,10 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
       const status = await agentStatus().catch(() => null);
       let text = `${r.enqueued} fichier(s) mis en file d'attente.`;
       if (r.skipped > 0) text += ` ${r.skipped} ignoré(s) : déjà en file ou déjà traité(s).`;
-      if (status === null) text += " Ils seront traités au démarrage de l'agent.";
+      if (r.enqueued > 0) {
+        if (status === null) text += " Ils seront traités au démarrage de l'agent.";
+        else if (status.pause) text += " Winflow est en pause : ils seront traités à la reprise.";
+      }
       setMessage(text);
     } catch (e) {
       setError(String(e));
@@ -53,6 +58,7 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
     }
   }
 
+  const from = rule.trigger.type !== "idle" && rule.trigger.folders.length > 1 ? "des dossiers" : "du dossier";
   const empty = preview !== null && preview.matched.length === 0;
   const canRun = preview !== null && !empty && message === null && error === null;
 
@@ -65,11 +71,11 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
         <div className="flex flex-col gap-2 text-sm">
           {error && <p className="text-destructive">{error}</p>}
           {message && <p>{message}</p>}
-          {!error && !message && preview === null && <p className="text-muted-foreground">Analyse du dossier…</p>}
-          {!error && !message && empty && <p>Aucun fichier du dossier ne correspond à la règle.</p>}
+          {!error && !message && preview === null && <p className="text-muted-foreground">Analyse {from}…</p>}
+          {!error && !message && empty && <p>Aucun fichier {from} ne correspond à la règle.</p>}
           {!error && !message && preview !== null && !empty && (
             <>
-              <p>{preview.matched.length} fichier(s) du dossier correspondent à la règle :</p>
+              <p>{preview.matched.length} fichier(s) {from} correspondent à la règle :</p>
               <ul className="max-h-60 overflow-auto font-mono text-xs">
                 {preview.matched.map((m) => (
                   <li key={m.file}>
@@ -87,11 +93,20 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
               </ul>
             </>
           )}
+          {!error &&
+            !message &&
+            preview?.unreadable.map((folder) => (
+              <p key={folder} className="flex gap-1.5 text-destructive">
+                <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 break-words">Dossier illisible, ignoré : {folder}</span>
+              </p>
+            ))}
           {!error && !message && preview !== null && preview.unmatched > 0 && (
             <p className="text-muted-foreground">
               {preview.unmatched} autre(s) fichier(s) ne correspondent pas aux conditions.
             </p>
           )}
+          {canRun && replaceNote(rule.trigger) && <p className="text-muted-foreground">{replaceNote(rule.trigger)}</p>}
           {!error && !message && preview !== null && (
             <p className="text-muted-foreground">Simulation : aucun fichier n'a été modifié.</p>
           )}

@@ -1,8 +1,9 @@
+import { replaceNote } from "./defaults";
 import { expect, test } from "vitest";
 import { emptyRule } from "./rules";
 import type { Condition } from "../bindings/Condition";
 import type { Rule } from "../bindings/Rule";
-import { act, branch, edge, ext, line, move, ruleWith, tri } from "../test/flows";
+import { act, branch, edge, ext, line, move, ruleWith, tri, watch } from "../test/flows";
 import { isAbsoluteWindowsPath, validateRule } from "./validate";
 
 const messages = (rule: Rule) => validateRule(rule).map((p) => p.message);
@@ -25,7 +26,7 @@ test("destination relative et double conversion signalées", () => {
   const rule = {
     ...emptyRule(),
     name: "R",
-    trigger: { type: "fileAppeared" as const, folder: "C:\\in", recursive: false },
+    trigger: watch("C:\\in"),
     flow: line(
       { type: "copy", destination: "drive" },
       { type: "convertToPdf", keepSource: true },
@@ -41,14 +42,14 @@ test("extension cible vide signalée", () => {
   const rule = {
     ...emptyRule(),
     name: "BD",
-    trigger: { type: "fileAppeared" as const, folder: "C:\\in", recursive: false },
+    trigger: watch("C:\\in"),
     flow: line({ type: "changeExtension", extension: " . " }),
   };
   expect(messages(rule)).toEqual(["Indiquez la nouvelle extension."]);
 });
 
 test("extension cible : point initial accepté, caractère interdit signalé", () => {
-  const base = { ...emptyRule(), name: "BD", trigger: { type: "fileAppeared" as const, folder: "C:\\in", recursive: false } };
+  const base = { ...emptyRule(), name: "BD", trigger: watch("C:\\in") };
   expect(messages({ ...base, flow: line({ type: "changeExtension", extension: ".CBZ" }) })).toEqual([]);
   expect(messages({ ...base, flow: line({ type: "changeExtension", extension: "c/z" }) })).toEqual([
     "Extension invalide : c/z",
@@ -56,7 +57,7 @@ test("extension cible : point initial accepté, caractère interdit signalé", (
 });
 
 test("extension cible : espace après le point retiré comme côté store", () => {
-  const base = { ...emptyRule(), name: "BD", trigger: { type: "fileAppeared" as const, folder: "C:\\in", recursive: false } };
+  const base = { ...emptyRule(), name: "BD", trigger: watch("C:\\in") };
   expect(messages({ ...base, flow: line({ type: "changeExtension", extension: ". cbz" }) })).toEqual([]);
 });
 
@@ -64,7 +65,7 @@ test("déclencheurs système : messages de la spec", () => {
   const base = { ...emptyRule(), name: "R" };
   const at = (over: object) => ({
     ...base,
-    trigger: { type: "atTime" as const, time: "23:00", days: [], date: null, folder: null, recursive: false, ...over },
+    trigger: { type: "atTime" as const, time: "23:00", days: [], date: null, folders: [] as string[], recursive: false, ...over },
   });
   const shutdown = { type: "power" as const, mode: "shutdown" as const, countdownSecs: 60 };
   expect(messages({ ...at({}), flow: line(shutdown) })).toEqual([]);
@@ -85,12 +86,12 @@ test("déclencheurs système : messages de la spec", () => {
     "Le compte à rebours doit être entre 30 et 600 secondes.",
     "L'action « Éteindre / redémarrer / veille » doit être la dernière.",
   ]);
-  expect(messages({ ...at({ folder: "rel" }), flow: line(shutdown) })).toEqual([
+  expect(messages({ ...at({ folders: ["rel"] }), flow: line(shutdown) })).toEqual([
     "Le dossier surveillé doit être un chemin absolu.",
   ]);
   // With a folder, file actions are fine.
   expect(
-    messages({ ...at({ folder: "C:\\in" }), flow: line({ type: "convertToPdf", keepSource: true }) }),
+    messages({ ...at({ folders: ["C:\\in"] }), flow: line({ type: "convertToPdf", keepSource: true }) }),
   ).toEqual([]);
 });
 
@@ -119,10 +120,13 @@ test("chaque problème désigne son étape", () => {
     { nodeId: "n2", message: "La destination doit être un chemin absolu." },
     { nodeId: "n3", message: "Indiquez la nouvelle extension." },
   ]);
-  const trigger = { type: "fileAppeared" as const, folder: "relatif", recursive: false };
-  expect(problems(tri(), { trigger })).toEqual([
-    { nodeId: "trigger", message: "Le dossier surveillé doit être un chemin absolu." },
-  ]);
+  // Said once, whatever the number of wrong folders; no folder at all is wrong too.
+  for (const trigger of [watch("relatif"), watch("C:\\in", "relatif", ""), watch()]) {
+    expect(problems(tri(), { trigger })).toEqual([
+      { nodeId: "trigger", message: "Le dossier surveillé doit être un chemin absolu." },
+    ]);
+  }
+  expect(problems(tri(), { trigger: watch("C:\\in", "D:\\Telegram") })).toEqual([]);
   expect(problems(tri(), { name: " " })).toEqual([{ nodeId: null, message: "Le nom de la règle est obligatoire." }]);
 });
 
@@ -153,6 +157,7 @@ test("une condition vide est refusée : elle serait toujours fausse, ou toujours
     { type: "extension", anyOf: [] },
     { type: "nameContains", text: "", caseSensitive: false },
     { type: "nameGlob", pattern: "" },
+    { type: "archiveContent", anyOf: [], only: true },
   ];
   for (const condition of blank) {
     const flow = line(move("C:\\a"));
@@ -187,4 +192,21 @@ test("une conversion PDF par chemin, une extinction par règle", () => {
   expect(problems(two)).toEqual([
     { nodeId: "n5", message: "Une seule action « Éteindre / redémarrer / veille » par règle." },
   ]);
+});
+
+test("décompresser et compresser demandent un fichier", () => {
+  const idle = { type: "idle" as const, minutes: 10, maxNetworkKibPerS: null, maxCpuPercent: null };
+  const flow = line({ type: "extract" }, { type: "compress", keepSource: true });
+  expect(problems(flow)).toEqual([]);
+  expect(problems(flow, { trigger: idle }).map((p) => p.message)).toEqual([
+    "Cette règle ne porte sur aucun fichier : l'action « Décompresser » n'est pas possible.",
+    "Cette règle ne porte sur aucun fichier : l'action « Compresser en .zip » n'est pas possible.",
+  ]);
+});
+
+test("la note de remplacement ne concerne que les règles qui remplacent", () => {
+  const trigger = (changes: boolean, replace: boolean): Rule["trigger"] => ({ type: "fileAppeared", folders: ["C:\\in"], recursive: false, changes, replace });
+  expect(replaceNote(trigger(true, true))).toMatch(/sera remplacé/);
+  expect(replaceNote(trigger(true, false))).toBe("");
+  expect(replaceNote(trigger(false, true))).toBe("");
 });

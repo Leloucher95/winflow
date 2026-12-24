@@ -74,7 +74,7 @@ fn unsaved_rule() -> Rule {
             time: "23:00".into(),
             days: vec![],
             date: None,
-            folder: None,
+            folders: vec![],
             recursive: false,
         },
         match_mode: MatchMode::All,

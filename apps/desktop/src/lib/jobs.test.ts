@@ -15,6 +15,7 @@ const base: JobRow = {
   stepIndex: 0,
   stepCount: null,
   frozen: false,
+  held: false,
 };
 
 test("queued sans tentative", () => {
@@ -24,6 +25,13 @@ test("queued sans tentative", () => {
 test("queued avec tentatives : nouvel essai à l'heure locale fr-FR", () => {
   const job = { ...base, attempts: 1, nextAttemptAt: "2026-11-09T13:32:00.000Z" };
   expect(jobStatusLabel(job)).toMatch(/^Nouvel essai à \d{2}:\d{2} \(2\/5\)$/);
+});
+
+test("arrivé pendant une pause : une décision est attendue, quel que soit le reste", () => {
+  const label = "Arrivé pendant la pause : à décider";
+  expect(jobStatusLabel({ ...base, held: true })).toBe(label);
+  expect(jobStatusLabel({ ...base, held: true, attempts: 2 })).toBe(label);
+  expect(jobStatusLabel({ ...base, held: true, state: "running", frozen: true })).toBe(label);
 });
 
 test("running sans règle figée", () => {

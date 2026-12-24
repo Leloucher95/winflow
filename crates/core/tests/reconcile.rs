@@ -33,6 +33,7 @@ impl Fx {
             target: self.p("out.txt"),
             partial: Some(self.partial()),
             phase,
+            made_from: None,
         }
     }
     fn mv(&self) -> StepIntent {

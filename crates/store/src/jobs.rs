@@ -78,6 +78,19 @@ pub struct Job {
     pub pinned_rule_id: Option<i64>,
     /// When the job was enqueued; the jobs of one pinned batch share it.
     pub created_at: DateTime<Utc>,
+    /// Arrived during a pause: never claimed until someone decides.
+    pub held: bool,
+    /// The file was already there and was saved again: only the rules that take changes may process it.
+    pub changed: bool,
+}
+
+/// How a file came to the queue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Arrival {
+    /// Only this rule may process it.
+    pub pinned: Option<i64>,
+    pub held: bool,
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +124,7 @@ fn json<T: serde::de::DeserializeOwned>(index: usize, s: &str) -> rusqlite::Resu
     serde_json::from_str(s).map_err(|e| conversion_error(index, e))
 }
 
-pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at, pinned_rule_id, created_at";
+pub(crate) const JOB_COLUMNS: &str = "id, source_path, path_key, fingerprint, state, attempts, next_attempt_at, owner, rule_id, rule_snapshot, current_path, step_index, step_intent, steps, produced, last_error, first_started_at, pinned_rule_id, created_at, held, changed";
 
 /// Jobs started by v0.3 recorded no node: the action of rank `i` ran step `i`.
 fn attach_nodes(rule: &Rule, steps: &mut [StepRecord], intent: Option<&mut StepIntent>) {
@@ -165,6 +178,8 @@ fn job_from_row(r: &Row<'_>) -> rusqlite::Result<Job> {
         first_started_at: first_started_at.map(|s| parse_ts(16, &s)).transpose()?,
         pinned_rule_id: r.get(17)?,
         created_at: parse_ts(18, &created_at)?,
+        held: r.get(19)?,
+        changed: r.get(20)?,
     })
 }
 
@@ -180,14 +195,15 @@ fn left_in_place(key: &str, steps: &[StepRecord], rule: Option<&Rule>) -> bool {
             return false;
         }
         match step.action.as_str() {
-            "rename" | "move" => true,
+            "rename" | "move" | "changeExtension" => true,
             // Without its frozen action the conversion is assumed to have deleted the source.
-            "convertToPdf" => !matches!(
+            "convertToPdf" | "compress" => !matches!(
                 rule.zip(step.node_id.as_deref())
                     .and_then(|(r, id)| r.flow.node(id))
                     .map(|n| &n.kind),
                 Some(NodeKind::Action {
                     action: Action::ConvertToPdf { keep_source: true }
+                        | Action::Compress { keep_source: true }
                 })
             ),
             _ => false,
@@ -249,7 +265,7 @@ fn claim_in(
     let changed = tx.execute(
         "UPDATE jobs SET state = 'running', owner = ?2, attempts = attempts + 1,
                 first_started_at = COALESCE(first_started_at, ?3), updated_at = ?3
-         WHERE id = ?1 AND state = 'queued' AND next_attempt_at <= ?3",
+         WHERE id = ?1 AND state = 'queued' AND held = 0 AND next_attempt_at <= ?3",
         params![id, owner, now],
     )?;
     Ok(changed == 1)
@@ -273,10 +289,10 @@ impl Store {
         fingerprint: &str,
         now: DateTime<Utc>,
     ) -> Result<Enqueued, StoreError> {
-        self.enqueue_in(path, fingerprint, None, now)
+        self.enqueue_arrival(path, fingerprint, Arrival::default(), now)
     }
 
-    /// Like `enqueue_job`, for a job that only `rule_id` may process.
+    /// « Exécuter maintenant »: like `enqueue_job`, for a job that only `rule_id` may process.
     pub fn enqueue_pinned_job(
         &self,
         path: &Path,
@@ -284,14 +300,36 @@ impl Store {
         rule_id: i64,
         now: DateTime<Utc>,
     ) -> Result<Enqueued, StoreError> {
-        self.enqueue_in(path, fingerprint, Some(rule_id), now)
+        // Asked for by name: that is a decision for a file the pause held.
+        let held: Option<i64> = self
+            .conn
+            .query_row(
+                "UPDATE jobs SET held = 0, changed = 0, pinned_rule_id = ?2, fingerprint = ?3,
+                        created_at = ?4, next_attempt_at = ?4, updated_at = ?4
+                 WHERE path_key = ?1 AND state = 'queued' AND held = 1 RETURNING id",
+                params![path_key(path), rule_id, fingerprint, ts(now)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = held {
+            return Ok(Enqueued::New(id));
+        }
+        let arrival = Arrival {
+            pinned: Some(rule_id),
+            ..Arrival::default()
+        };
+        self.enqueue_arrival(path, fingerprint, arrival, now)
     }
 
-    fn enqueue_in(
+    pub fn enqueue_arrival(
         &self,
         path: &Path,
         fingerprint: &str,
-        pinned: Option<i64>,
+        Arrival {
+            pinned,
+            held,
+            changed,
+        }: Arrival,
         now: DateTime<Utc>,
     ) -> Result<Enqueued, StoreError> {
         let key = path_key(path);
@@ -302,6 +340,16 @@ impl Store {
             |r| r.get(0),
         )?;
         if active {
+            // A scan (pinned) only found it there.
+            if !changed && pinned.is_none() {
+                // A new file: the rules that do not take changes count again.
+                tx.execute(
+                    "UPDATE jobs SET changed = 0
+                     WHERE path_key = ?1 AND state = 'queued' AND rule_snapshot IS NULL",
+                    [&key],
+                )?;
+                tx.commit()?;
+            }
             return Ok(Enqueued::AlreadyActive);
         }
         // Only a job that left the file at this path processed it: a file the rule moved out and the user put
@@ -339,9 +387,9 @@ impl Store {
         let source = path.to_string_lossy();
         let now = ts(now);
         tx.execute(
-            "INSERT INTO jobs (source_path, path_key, fingerprint, state, next_attempt_at, current_path, created_at, updated_at, pinned_rule_id)
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?1, ?4, ?4, ?5)",
-            params![source, key, fingerprint, now, pinned],
+            "INSERT INTO jobs (source_path, path_key, fingerprint, state, next_attempt_at, current_path, created_at, updated_at, pinned_rule_id, held, changed)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?1, ?4, ?4, ?5, ?6, ?7)",
+            params![source, key, fingerprint, now, pinned, held, changed],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -358,7 +406,7 @@ impl Store {
         let tx = immediate(&self.conn)?;
         let ids: Vec<i64> = {
             let mut stmt = tx.prepare(
-                "SELECT id FROM jobs WHERE state = 'queued' AND next_attempt_at <= ?1
+                "SELECT id FROM jobs WHERE state = 'queued' AND held = 0 AND next_attempt_at <= ?1
                  ORDER BY next_attempt_at, id LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![ts(now), limit as i64], |r| r.get(0))?;
@@ -414,6 +462,76 @@ impl Store {
         Ok(())
     }
 
+    /// Gives a claimed job back until `at` without counting the attempt: its file is still open in a program.
+    pub fn postpone_job(&self, id: i64, owner: &str, at: DateTime<Utc>) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs SET state = 'queued', owner = NULL, attempts = attempts - 1, next_attempt_at = ?3
+             WHERE id = ?1 AND state = 'running' AND owner = ?2 AND attempts > 0",
+            params![id, owner, ts(at)],
+        )?;
+        lost_if_untouched(changed, id)
+    }
+
+    /// The content about to be processed: the file may have been written to since it was queued.
+    pub fn refresh_fingerprint(
+        &self,
+        id: i64,
+        owner: &str,
+        fingerprint: &str,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs SET fingerprint = ?3 WHERE id = ?1 AND state = 'running' AND owner = ?2",
+            params![id, owner, fingerprint],
+        )?;
+        lost_if_untouched(changed, id)
+    }
+
+    /// The files that arrived during a pause and wait for a decision.
+    pub fn held_jobs(&self) -> Result<Vec<(i64, PathBuf)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, source_path FROM jobs WHERE state = 'queued' AND held = 1")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?)))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Ends the wait of held jobs: due now, or `ignored` (their fingerprint stays: they are not caught up later).
+    pub fn decide_held(
+        &self,
+        ids: &[i64],
+        process: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let state = if process {
+            JobState::Queued
+        } else {
+            JobState::Ignored
+        };
+        let tx = immediate(&self.conn)?;
+        for id in ids {
+            tx.execute(
+                "UPDATE jobs SET held = 0, state = ?2, next_attempt_at = ?3, updated_at = ?3
+                 WHERE id = ?1 AND state = 'queued' AND held = 1",
+                params![id, state.as_str(), ts(now)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets held jobs whose file is gone. Nothing was done with them: the same file, back, is new.
+    pub fn forget_held(&self, ids: &[i64]) -> Result<(), StoreError> {
+        for id in ids {
+            self.conn.execute(
+                "DELETE FROM jobs WHERE id = ?1 AND state = 'queued' AND held = 1",
+                [id],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn get_job(&self, id: i64) -> Result<Option<Job>, StoreError> {
         read_job(&self.conn, id)
     }
@@ -434,6 +552,15 @@ impl Store {
     pub fn active_pinned_jobs(&self, rule_id: i64) -> Result<i64, StoreError> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND state IN ('queued','running')",
+            [rule_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// [`Store::active_pinned_jobs`] without those waiting for a decision.
+    pub fn due_pinned_jobs(&self, rule_id: i64) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND held = 0 AND state IN ('queued','running')",
             [rule_id],
             |r| r.get(0),
         )?)
@@ -534,6 +661,8 @@ pub struct JobRow {
     pub step_count: Option<u32>,
     /// The rule version is frozen (the job started a chain).
     pub frozen: bool,
+    /// Arrived during a pause: waits for a decision.
+    pub held: bool,
 }
 
 impl From<&Job> for JobRow {
@@ -551,6 +680,7 @@ impl From<&Job> for JobRow {
             step_index: j.steps.iter().filter(|s| is_action(s)).count() as u32,
             step_count: j.rule_snapshot.as_ref().and_then(|r| step_count(&r.flow)),
             frozen: j.rule_snapshot.is_some(),
+            held: j.held,
         }
     }
 }
@@ -727,7 +857,7 @@ impl Store {
     /// the target but before `step_done` leaves a target with the input's dates).
     pub fn engine_outputs(&self) -> Result<HashSet<String>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT steps, current_path, produced, step_intent FROM jobs
+            "SELECT steps, current_path, produced, step_intent, path_key FROM jobs
              WHERE step_index > 0 OR step_intent IS NOT NULL",
         )?;
         let rows = stmt
@@ -737,15 +867,17 @@ impl Store {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut keys = HashSet::new();
-        for (steps, current, produced, intent) in rows {
-            // Before any action the current path is still the file itself.
+        for (steps, current, produced, intent, source) in rows {
+            // Before any action, or after a copy or a notification, the current path is still the user's file.
             let steps: Vec<StepRecord> = serde_json::from_str(&steps)?;
-            if steps.iter().any(is_action) {
-                keys.insert(path_key(Path::new(&current)));
+            let current = path_key(Path::new(&current));
+            if current != source && steps.iter().any(is_action) {
+                keys.insert(current);
             }
             let produced: Vec<PathBuf> = serde_json::from_str(&produced)?;
             keys.extend(produced.iter().map(|p| path_key(p)));

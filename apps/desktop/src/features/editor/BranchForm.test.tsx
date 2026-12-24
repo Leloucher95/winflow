@@ -71,3 +71,15 @@ test("plusieurs conditions : toutes ou au moins une ; Ko convertis en octets", a
   // The remaining field keeps its own text.
   expect(screen.getByLabelText("Taille minimale (Ko)")).toHaveValue("2");
 });
+
+test("contenu d'une archive : que ces types, ou au moins un", async () => {
+  render(<Harness />);
+  await userEvent.click(screen.getByRole("button", { name: "Contenu d'archive" }));
+  await userEvent.type(screen.getByLabelText("Types de fichiers"), "JPG{Enter}");
+  expect(last[0].conditions[1]).toEqual({ negate: false, condition: { type: "archiveContent", anyOf: ["jpg"], only: true } });
+  expect(screen.getByText("Lit les .zip et .cbz. Toute autre archive compte comme « non ».")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("radio", { name: "Au moins un de ces types" }));
+  await userEvent.click(screen.getByRole("radio", { name: "ne contient pas" }));
+  expect(last[0].conditions[1]).toEqual({ negate: true, condition: { type: "archiveContent", anyOf: ["jpg"], only: false } });
+  expect(screen.getByRole("group", { name: "L'archive ne contient pas" })).toBeInTheDocument();
+});
