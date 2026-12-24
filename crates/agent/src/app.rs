@@ -3,12 +3,13 @@
 
 use crate::catchup::{catch_up, CatchUp};
 use crate::dispatcher::Dispatcher;
+use crate::pause::Pauser;
 use crate::power::{probe_from, Executor, InputProbe, PowerRunner};
 use crate::queue::QueueOpts;
 use crate::scheduler::{self, SchedulerCtx};
 use crate::stability::StabilityOpts;
 use crate::undo::undo_run;
-use crate::watcher::{start_watching, watched_folders, WatchHandle};
+use crate::watcher::{start_watching, watched_folders, FileEvent, Known, WatchHandle};
 use anyhow::Context;
 use chrono::{DateTime, TimeDelta, Utc};
 use std::path::PathBuf;
@@ -38,8 +39,9 @@ struct Agent {
     store: Arc<Mutex<Store>>,
     dispatcher: Arc<Dispatcher>,
     power: Arc<PowerRunner>,
+    pauser: Arc<Pauser>,
     schedule: Arc<SchedulerCtx>,
-    events: UnboundedSender<PathBuf>,
+    events: UnboundedSender<FileEvent>,
     watching: Mutex<(Vec<PathBuf>, Option<WatchHandle>)>,
     started_at: String,
 }
@@ -55,13 +57,15 @@ impl Agent {
         let mut watching = lock(&self.watching);
         let rules = lock(&self.store).list_rules()?;
         let folders = watched_folders(&rules);
+        // Read while the old watcher still runs: it can take a while in a large folder.
+        let known = Known::of(&rules);
         scheduler::forget_disabled(&lock(&self.store), &rules);
         // A pending action whose rule is gone ends at its next countdown second (its liveness check).
         self.dispatcher.set_rules(rules);
         self.schedule.reloaded.store(true, Ordering::SeqCst);
         // Drop the old watcher before creating the new one.
         watching.1 = None;
-        let handle = start_watching(&folders, self.events.clone())?;
+        let handle = start_watching(&folders, known, self.events.clone())?;
         *watching = (folders.into_iter().map(|(f, _)| f).collect(), Some(handle));
         tracing::info!(
             rules = self.dispatcher.rules().len(),
@@ -79,6 +83,15 @@ impl Agent {
             active_rules: self.dispatcher.rules().len(),
             watched_folders: lock(&self.watching).0.clone(),
             pending_power: self.power.pending(),
+            pause: self.pauser.info(),
+            held_files: self.pauser.held(),
+        }
+    }
+
+    fn answer(result: Result<(), String>) -> Response {
+        match result {
+            Ok(()) => Response::Ok,
+            Err(message) => Response::Error { message },
         }
     }
 
@@ -86,6 +99,9 @@ impl Agent {
         match request {
             Request::Ping => Response::Pong,
             Request::Status => Response::Status(self.status()),
+            Request::Pause { minutes } => Agent::answer(self.pauser.pause(minutes, Utc::now())),
+            Request::Resume => Agent::answer(self.pauser.resume(false)),
+            Request::DecideHeld { process } => Agent::answer(self.pauser.decide(process)),
             Request::CancelPower => {
                 if self.power.cancel() {
                     Response::Ok
@@ -188,6 +204,12 @@ pub async fn run_with_power(
     let script_runner = Arc::new(PowerShellRunner::new(tmp_dir));
     script_runner.purge_stale();
     dispatcher.set_script_runner(script_runner.clone());
+    let pauser = Arc::new(Pauser::new(
+        store.clone(),
+        dispatcher.clone(),
+        power.clone(),
+        notifier.clone(),
+    ));
     let schedule = Arc::new(SchedulerCtx::new(
         store.clone(),
         dispatcher.clone(),
@@ -195,11 +217,12 @@ pub async fn run_with_power(
         notifier.clone(),
         script_runner,
     ));
-    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<FileEvent>();
     let agent = Arc::new(Agent {
         store: store.clone(),
         dispatcher: dispatcher.clone(),
         power,
+        pauser: pauser.clone(),
         schedule: schedule.clone(),
         events,
         watching: Mutex::new((vec![], None)),
@@ -237,8 +260,8 @@ pub async fn run_with_power(
     let pump = {
         let dispatcher = dispatcher.clone();
         tokio::spawn(async move {
-            while let Some(path) = rx.recv().await {
-                dispatcher.enqueue_path(&path);
+            while let Some(FileEvent { path, changed }) = rx.recv().await {
+                dispatcher.enqueue(&path, changed);
             }
         })
     };
@@ -270,6 +293,20 @@ pub async fn run_with_power(
 
     let scheduler = dispatcher.spawn_scheduler(stop.clone());
     let timers = scheduler::spawn(schedule, stop.clone());
+    let pause_clock = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            while !stop.is_cancelled() {
+                let pauser = pauser.clone();
+                // The held files are looked up on the disk.
+                let _ = tokio::task::spawn_blocking(move || pauser.tick(Utc::now())).await;
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        })
+    };
     let heartbeat = caught_up.then(|| spawn_heartbeat(store.clone(), queue, stop.clone()));
     tracing::info!("agent démarré");
     // Until the shutdown request, or until the IPC server fails.
@@ -291,6 +328,9 @@ pub async fn run_with_power(
     }
     if let Err(e) = timers.await {
         tracing::error!("planificateur : {e}");
+    }
+    if let Err(e) = pause_clock.await {
+        tracing::error!("pause : {e}");
     }
     if let Some(heartbeat) = heartbeat {
         if let Err(e) = heartbeat.await {

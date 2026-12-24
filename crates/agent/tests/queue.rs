@@ -70,8 +70,10 @@ impl Fx {
             name: "Règle".into(),
             enabled: true,
             trigger: Trigger::FileAppeared {
-                folder: self.p("in"),
+                folders: vec![self.p("in")],
                 recursive: false,
+                changes: false,
+                replace: false,
             },
             match_mode: MatchMode::All,
             conditions: vec![],

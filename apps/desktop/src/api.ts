@@ -51,6 +51,15 @@ export const closeWindow = () => getCurrentWindow().destroy();
 /** Cancels the pending system action. Rejects with the agent's message if none is pending. */
 export const cancelPower = () => invoke<void>("cancel_power");
 
+/** Suspends the rules; `null`: until someone resumes. Rejects with a French message to show as is. */
+export const pauseAgent = (minutes: number | null) => invoke<void>("pause_agent", { minutes });
+
+/** Ends the pause now. Rejects with a French message to show as is. */
+export const resumeAgent = () => invoke<void>("resume_agent");
+
+/** Handles (`true`) or ignores the files that arrived during the pause. Rejects with a French message to show as is. */
+export const decideHeld = (process: boolean) => invoke<void>("decide_held", { process });
+
 export const getAutostart = () => invoke<boolean>("get_autostart");
 
 export const setAutostart = (enabled: boolean) => invoke<void>("set_autostart", { enabled });

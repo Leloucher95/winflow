@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as api from "../../api";
 import type { Rule } from "../../bindings/Rule";
 import { RulesPage } from "./RulesPage";
-import { line, move } from "../../test/flows";
+import { line, move, watch } from "../../test/flows";
 
 vi.mock("../../api", () => ({
   listRules: vi.fn(),
@@ -30,7 +30,7 @@ const rule: Rule = {
   id: 1,
   name: "Factures",
   enabled: true,
-  trigger: { type: "fileAppeared", folder: "C:\\Entree", recursive: false },
+  trigger: watch("C:\\Entree"),
   flow: line(move("C:\\Classes")),
 };
 
@@ -74,7 +74,7 @@ test("« Exécuter maintenant » seulement sur les règles activées", async () 
 test("cliquer sur une règle l'ouvre ; ses boutons, non", async () => {
   mocked.listRules.mockResolvedValue([rule]);
   mocked.setRuleEnabled.mockResolvedValue(undefined);
-  mocked.previewRunNow.mockResolvedValue({ matched: [], unmatched: 0 });
+  mocked.previewRunNow.mockResolvedValue({ matched: [], unmatched: 0, unreadable: [] });
   const user = userEvent.setup();
   render(<RulesPage onEdit={onEdit} />);
   await user.click(await screen.findByRole("switch"));
@@ -122,4 +122,12 @@ test("la dernière exécution suit ce qui se passe pendant qu'on regarde la list
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("« Dupliquer » ouvre une copie, sans rien enregistrer", async () => {
+  mocked.listRules.mockResolvedValue([rule, { ...rule, id: 2, name: "Factures (copie)" }]);
+  render(<RulesPage onEdit={onEdit} />);
+  await userEvent.click((await screen.findAllByRole("button", { name: "Dupliquer" }))[0]);
+  expect(onEdit).toHaveBeenCalledWith({ ...rule, id: null, name: "Factures (copie 2)" });
+  expect(mocked.saveRule).not.toHaveBeenCalled();
 });

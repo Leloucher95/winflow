@@ -4,6 +4,7 @@ pub mod app;
 pub mod catchup;
 pub mod dispatcher;
 pub mod filter;
+pub mod pause;
 pub mod power;
 pub mod queue;
 pub mod scheduler;

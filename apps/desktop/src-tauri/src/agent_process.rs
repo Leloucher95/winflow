@@ -102,6 +102,8 @@ mod tests {
             active_rules: 0,
             watched_folders: vec![],
             pending_power: None,
+            pause: None,
+            held_files: 0,
         };
         assert_eq!(must_replace(&status, true), Replace::No);
         status.version = "0.0.1".into();

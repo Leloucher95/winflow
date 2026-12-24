@@ -2,6 +2,7 @@ import type { JobRow } from "../bindings/JobRow";
 
 /** Status of a queued/running job as shown in Historique (spec §6.6.8). */
 export function jobStatusLabel(job: JobRow): string {
+  if (job.held) return "Arrivé pendant la pause : à décider";
   if (job.state === "running") {
     if (!job.frozen) return "Attente de fin d'écriture";
     // Unknown when it depends on the path the file takes.

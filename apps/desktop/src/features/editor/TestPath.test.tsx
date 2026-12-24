@@ -6,7 +6,7 @@ import * as api from "../../api";
 import type { PlannedStep } from "../../bindings/PlannedStep";
 import type { Rule } from "../../bindings/Rule";
 import type { Simulation } from "../../bindings/Simulation";
-import { act, line, ruleWith, tri } from "../../test/flows";
+import { line, ruleWith, tri } from "../../test/flows";
 import { RuleEditor } from "./RuleEditor";
 
 vi.mock("../../api", () => ({
@@ -111,11 +111,20 @@ test("une étape qui échouerait est signalée à sa place", async () => {
   expect(canvas().getByRole("group", { name: /^Renommer.*à corriger/ })).toBeInTheDocument();
 });
 
-test("après une conversion, la taille et le contenu sont inconnus", async () => {
-  mocked.simulateRule.mockResolvedValue({ ...bill, steps: [step("convertToPdf", "n1", "C:\\in\\a.docx", "C:\\in\\a.pdf")] });
-  await setup(ruleWith({ ...line(), nodes: [act("n1", { type: "convertToPdf", keepSource: true })], edges: [{ from: "trigger", port: "out", to: "n1" }] }));
+test.each(["convertToPdf", "compress"] as const)("après %s, la taille et le contenu sont inconnus", async (type) => {
+  mocked.simulateRule.mockResolvedValue({ ...bill, steps: [step(type, "n1", "C:\\in\\a.docx", "C:\\in\\a.x")] });
+  await setup(ruleWith(line({ type, keepSource: true })));
   await run();
   expect(await screen.findByText("Taille et contenu inconnus après cette étape.")).toBeInTheDocument();
+});
+
+test("un fichier déjà au bon format garde sa taille et son contenu", async () => {
+  const [pdf, zip] = ["C:\\in\\a.pdf", "C:\\in\\a.zip"];
+  mocked.simulateRule.mockResolvedValue({ ...bill, steps: [step("convertToPdf", "n1", pdf, pdf), step("compress", "n2", zip, zip)] });
+  await setup(ruleWith(line({ type: "compress", keepSource: true })));
+  await run();
+  await screen.findByText("Simulation : aucun fichier n'a été modifié.");
+  expect(screen.queryByText("Taille et contenu inconnus après cette étape.")).not.toBeInTheDocument();
 });
 
 test("modifier la règle efface le chemin, le fermer aussi", async () => {

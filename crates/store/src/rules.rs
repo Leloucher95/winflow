@@ -1,4 +1,5 @@
-//! Rules table. `definition` holds `{schemaVersion, trigger, flow}`. Format 1 (v0.3: `{trigger, matchMode,
+//! Rules table. `definition` holds `{schemaVersion, trigger, flow}`. Format 2 (v0.4) is read as it is: its
+//! trigger had a single folder. Format 1 (v0.3: `{trigger, matchMode,
 //! conditions, actions}`) is converted when read, and rewritten only when its rule is saved.
 
 use crate::{Store, StoreError, DEFINITION_SCHEMA_VERSION};
@@ -99,7 +100,7 @@ impl Store {
     pub fn save_rule(&self, rule: &Rule) -> Result<Rule, StoreError> {
         let mut rule = rule.clone().normalized();
         rule.validate().map_err(StoreError::Invalid)?;
-        self.backup_before_format_2()?;
+        self.backup_before_new_format()?;
         let definition = encode(&rule)?;
         let now = now();
         match rule.id {

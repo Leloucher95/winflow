@@ -21,8 +21,10 @@ fn ids(flow: &Flow) -> Vec<&str> {
 
 fn watch() -> Trigger {
     Trigger::FileAppeared {
-        folder: folder(),
+        folders: vec![folder()],
         recursive: false,
+        changes: false,
+        replace: false,
     }
 }
 

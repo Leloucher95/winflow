@@ -94,6 +94,7 @@ fn run(
         &ctx,
         journal,
         TOKEN,
+        None,
         &|_| {},
     )
 }
@@ -405,6 +406,7 @@ fn durable_script_failure_is_permanent_and_never_replayed() {
         &ctx,
         &journal,
         TOKEN,
+        None,
         &|_| {},
     );
     assert_eq!(
@@ -436,6 +438,7 @@ fn durable_script_failure_is_permanent_and_never_replayed() {
         &ctx,
         &journal,
         TOKEN,
+        None,
         &|_| {},
     );
     assert!(out.error.unwrap().starts_with("Le script a été interrompu"));

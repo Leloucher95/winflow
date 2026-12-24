@@ -141,7 +141,8 @@ pub fn catch_up(
     let stopped = || shutdown.is_cancelled();
     let candidates: Vec<PathBuf> = scan(folders, since.into(), &stopped)
         .into_iter()
-        .filter(|path| !outputs.contains(&path_key(path)))
+        // An extracted folder is an output as a whole.
+        .filter(|path| !path.ancestors().any(|p| outputs.contains(&path_key(p))))
         .collect();
 
     if stopped() {
@@ -183,9 +184,13 @@ pub fn catch_up(
     if count > 0 {
         d.notify(
             CATCHUP_TITLE,
-            &format!(
-                "{count} fichier(s) arrivé(s) pendant l'arrêt de l'agent en cours de traitement."
-            ),
+            &if d.is_paused() {
+                format!("{count} fichier(s) arrivé(s) pendant l'arrêt de l'agent. Winflow est en pause.")
+            } else {
+                format!(
+                    "{count} fichier(s) arrivé(s) pendant l'arrêt de l'agent en cours de traitement."
+                )
+            },
         );
     }
     CatchUp::Enqueued(count)

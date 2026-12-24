@@ -41,7 +41,7 @@ function secondConversion(flow: Flow): string | undefined {
 
 /** Not filled in: always false, or always true once negated. */
 function isBlank(c: Condition): boolean {
-  if (c.type === "extension") return c.anyOf.length === 0;
+  if (c.type === "extension" || c.type === "archiveContent") return c.anyOf.length === 0;
   if (c.type === "nameContains") return c.text === "";
   return c.type === "nameGlob" && c.pattern === "";
 }
@@ -62,8 +62,8 @@ export function validateRule(rule: Rule): Problem[] {
       add(TRIGGER, "Le seuil processeur doit être entre 1 et 100 %.");
     }
   }
-  const folder = t.type === "fileAppeared" ? t.folder : t.type === "atTime" ? t.folder : null;
-  if (folder !== null && !isAbsoluteWindowsPath(folder)) {
+  const folders = t.type === "idle" ? [] : t.folders;
+  if (!folders.every(isAbsoluteWindowsPath) || (t.type === "fileAppeared" && folders.length === 0)) {
     add(TRIGGER, "Le dossier surveillé doit être un chemin absolu.");
   }
 

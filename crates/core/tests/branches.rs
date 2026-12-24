@@ -66,7 +66,7 @@ fn run(flow: &Flow, state: ChainState, journal: &dyn Journal) -> ChainOutcome {
         script: None,
         rule_name: "",
     };
-    run_flow_durable(flow, state, &ctx, journal, "job1", &|_| {})
+    run_flow_durable(flow, state, &ctx, journal, "job1", None, &|_| {})
 }
 
 fn go(flow: &Flow, start: &Path) -> ChainOutcome {

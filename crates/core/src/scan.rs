@@ -1,8 +1,9 @@
 //! Lists the files present in a folder, for previewing and running a rule on existing files.
 
-use crate::paths::is_ignored;
+use crate::paths::{is_ignored, path_key};
 use crate::simulate::Simulation;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use ts_rs::TS;
 
@@ -14,6 +15,8 @@ pub struct RunNowPreview {
     pub matched: Vec<Simulation>,
     /// Files present in the folder that the rule does not match.
     pub unmatched: u32,
+    /// Folders of the rule that could not be read: their files are missing above.
+    pub unreadable: Vec<PathBuf>,
 }
 
 /// Outcome of « Exécuter maintenant ».
@@ -32,6 +35,39 @@ pub enum ScanError {
     TooMany,
     /// The folder itself could not be read.
     Unreadable(String),
+}
+
+/// The files of several folders, each file once, and the folders that could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub files: Vec<PathBuf>,
+    pub unreadable: Vec<PathBuf>,
+}
+
+/// [`files_in`] over `folders`, `max` files in all. Unreadable only when none of them can be read.
+pub fn files_in_all(folders: &[PathBuf], recursive: bool, max: usize) -> Result<Scan, ScanError> {
+    let mut scan = Scan::default();
+    let mut seen = HashSet::new();
+    let mut last_error = None;
+    for folder in folders {
+        match files_in(folder, recursive, max) {
+            Ok(files) => scan
+                .files
+                .extend(files.into_iter().filter(|f| seen.insert(path_key(f)))),
+            Err(ScanError::TooMany) => return Err(ScanError::TooMany),
+            Err(e) => {
+                scan.unreadable.push(folder.clone());
+                last_error = Some(e);
+            }
+        }
+    }
+    if scan.files.len() > max {
+        return Err(ScanError::TooMany);
+    }
+    match last_error {
+        Some(e) if scan.unreadable.len() == folders.len() => Err(e),
+        _ => Ok(scan),
+    }
 }
 
 /// Regular files in `folder` (and its subfolders if `recursive`), ignoring temporary files, sorted by file

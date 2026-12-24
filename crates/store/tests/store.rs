@@ -15,8 +15,10 @@ fn rule_v1(name: &str) -> RuleV1 {
         name: name.into(),
         enabled: true,
         trigger: Trigger::FileAppeared {
-            folder: std::env::temp_dir().join("entree"),
+            folders: vec![std::env::temp_dir().join("entree")],
             recursive: false,
+            changes: false,
+            replace: false,
         },
         match_mode: MatchMode::All,
         conditions: vec![Condition::Extension {
@@ -65,7 +67,7 @@ fn open_file_db_is_wal_and_idempotent() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(mode, "wal");
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 }
 
 #[test]
@@ -145,7 +147,7 @@ fn definition_is_versioned() {
     let def: String = raw
         .query_row("SELECT definition FROM rules", [], |r| r.get(0))
         .unwrap();
-    assert!(def.contains("\"schemaVersion\":2"), "{def}");
+    assert!(def.contains("\"schemaVersion\":3"), "{def}");
     assert_eq!(s.get_rule(saved.id.unwrap()).unwrap(), Some(saved));
 }
 
@@ -247,6 +249,7 @@ fn undo_data() -> UndoData {
     UndoData {
         produced: vec![],
         fingerprints: vec![(PathBuf::from("b.pdf"), "f".into())],
+        source: None,
     }
 }
 
@@ -398,7 +401,7 @@ fn first_save_over_v1_rules_copies_the_database_once() {
     let mut r = editable(&s);
     r.name = "A2".into();
     s.save_rule(&r).unwrap();
-    assert!(definitions(&db)[0].contains("\"schemaVersion\":2"));
+    assert!(definitions(&db)[0].contains("\"schemaVersion\":3"));
     let copy = d.path().join(COPY);
     assert_eq!(definitions(&copy), before);
 
@@ -416,6 +419,35 @@ fn no_copy_without_v1_rules() {
     s.save_rule(&rule("A")).unwrap();
     s.save_rule(&rule("B")).unwrap();
     assert!(!d.path().join(COPY).exists());
+}
+
+#[test]
+fn a_v2_rule_is_read_and_copied_before_the_first_save_in_format_3() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("winflow.db");
+    let s = Store::open(&db).unwrap();
+    // As 0.4 wrote it: a single folder.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO rules (name, enabled, definition, created_at, updated_at) VALUES ('A', 1, ?1, 't', 't')",
+            [r#"{"schemaVersion":2,"trigger":{"type":"fileAppeared","folder":"C:\\in","recursive":true},
+                "flow":{"triggerPosition":null,"nodes":[],"edges":[]}}"#],
+        )
+        .unwrap();
+    let old = s.list_rules().unwrap().remove(0);
+    assert_eq!(
+        old.trigger,
+        Trigger::FileAppeared {
+            folders: vec!["C:\\in".into()],
+            recursive: true,
+            changes: false,
+            replace: false
+        }
+    );
+    s.save_rule(&rule("B")).unwrap();
+    assert!(!d.path().join(COPY).exists());
+    assert_eq!(definitions(&d.path().join("winflow-avant-0.5.db")).len(), 1);
 }
 
 #[test]

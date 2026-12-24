@@ -385,6 +385,7 @@ impl Fixture {
                 node_id: None,
                 token: TOKEN,
                 journal,
+                previous: None,
                 on_target,
             },
         )

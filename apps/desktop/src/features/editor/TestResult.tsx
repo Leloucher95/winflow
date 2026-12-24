@@ -1,11 +1,13 @@
 import { FlaskConicalIcon, XIcon } from "lucide-react";
+import type { PlannedStep } from "../../bindings/PlannedStep";
 import type { Simulation } from "../../bindings/Simulation";
 import { Button } from "@/components/ui/button";
 import { baseName } from "../../lib/flow";
 import { stepLabel } from "../../lib/kinds";
 
-/** After these the simulation no longer knows the file's size or content. */
-const OPAQUE = new Set(["convertToPdf", "runScript"]);
+/** After this step the simulation no longer knows the file's size or content. */
+const isOpaque = ({ action, input, target }: PlannedStep) =>
+  action === "runScript" || ((action === "convertToPdf" || action === "compress") && target !== input);
 
 /** What the tested file would go through, in words: the canvas shows the same path. */
 export function TestResult({ result, onClose }: { result: Simulation; onClose: () => void }) {
@@ -24,7 +26,7 @@ export function TestResult({ result, onClose }: { result: Simulation; onClose: (
           <li key={i}>
             <span className="break-all">{`${stepLabel(s.action)} → ${s.label ?? s.target}`}</span>
             {s.note && <span className="block text-muted-foreground">{s.note}</span>}
-            {OPAQUE.has(s.action) && <span className="block text-muted-foreground">Taille et contenu inconnus après cette étape.</span>}
+            {isOpaque(s) && <span className="block text-muted-foreground">Taille et contenu inconnus après cette étape.</span>}
           </li>
         ))}
       </ol>

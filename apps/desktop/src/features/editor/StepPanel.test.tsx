@@ -93,6 +93,16 @@ test("cliquer sur la suite l'ouvre, le déclencheur ne se supprime pas", async (
   expect(screen.getByRole("button", { name: "Supprimer l'étape" })).toBeInTheDocument();
 });
 
+test("décompresser et compresser disent comment le chemin continue", async () => {
+  const { unmount } = render(<Harness rule={one({ type: "extract" })} id="n1" />);
+  expect(screen.getByText(/Le chemin continue avec l'archive\.$/)).toBeInTheDocument();
+  unmount();
+  render(<Harness rule={one(ACTION_KINDS.compress.create())} id="n1" />);
+  expect(screen.getByText(/Le chemin continue avec le \.zip\.$/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("checkbox", { name: "Conserver l'original" }));
+  expect(last.flow.nodes[0].kind).toEqual({ type: "action", action: { type: "compress", keepSource: false } });
+});
+
 test("aucun menu déroulant dans les formulaires", () => {
   for (const kind of Object.values(ACTION_KINDS)) {
     const { unmount } = render(<Harness rule={one(kind.create())} id="n1" />);

@@ -2,11 +2,13 @@
 //! Invariant: an existing file is never overwritten; a source is only deleted after a successful
 //! move or a successful conversion with `keep_source == false`.
 
+use crate::archive;
 use crate::convert::{ConvertError, PdfConverter, CONVERTIBLE_EXTENSIONS};
 use crate::journal::{partial_path, unique_token, IntentPhase, Journal, NoJournal, StepIntent};
 use crate::model::Action;
 use crate::notifier::Notifier;
 use crate::paths::{sanitize_file_stem, unique_destination};
+use crate::reconcile::remove_tree;
 use crate::script::{ScriptRunner, ERR_SCRIPT_UNAVAILABLE};
 use crate::template::{render, TemplateContext, TemplateError};
 use chrono::{DateTime, Local};
@@ -26,6 +28,13 @@ pub struct ActionContext<'a> {
     pub script: Option<&'a dyn ScriptRunner>,
     /// Name of the rule being run, handed to scripts as `WINFLOW_RULE`.
     pub rule_name: &'a str,
+}
+
+/// What a rule made from the version before of the same file (`Trigger::replaces`).
+pub trait PreviousResult {
+    /// Removes that earlier result if it is a version of `dir/stem.ext` nobody touched since. Leaving it there is
+    /// always fine: the new one then takes the next free name.
+    fn clear(&self, dir: &Path, stem: &str, ext: Option<&str>);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +63,8 @@ pub enum ActionError {
     Io(IoFailure),
     Template(TemplateError),
     Convert(ConvertError),
+    /// The archive is at fault; the text is shown as is. Never retried.
+    Archive(String),
     /// The durable step journal could not be written.
     Journal(String),
     /// A script step failed or was interrupted; the text is final and shown as is. Never retried.
@@ -78,6 +89,7 @@ impl ActionError {
             ActionError::Convert(ConvertError::Timeout | ConvertError::Failed(_)) => true,
             ActionError::Journal(_) => true,
             ActionError::Convert(ConvertError::Unsupported(_) | ConvertError::NoConverter)
+            | ActionError::Archive(_)
             | ActionError::Script(_)
             | ActionError::Template(_)
             | ActionError::SourceMissing(_) => false,
@@ -97,7 +109,7 @@ impl fmt::Display for ActionError {
             ActionError::Journal(detail) => {
                 write!(f, "Écriture du journal impossible : {detail}")
             }
-            ActionError::Script(message) => write!(f, "{message}"),
+            ActionError::Archive(message) | ActionError::Script(message) => write!(f, "{message}"),
         }
     }
 }
@@ -154,6 +166,10 @@ pub const NOTE_ALREADY_PDF: &str = "Déjà au format PDF";
 pub const NOTE_POWER: &str = "Action système programmée";
 pub const NOTE_SCRIPT_NOT_RUN: &str = "Script non exécuté en simulation";
 pub const NOTE_UNCHANGED_EXTENSION: &str = "Extension inchangée";
+pub const NOTE_EXTRACT_NOT_RUN: &str =
+    "Extraction non exécutée en simulation · le chemin continue avec l'archive";
+pub const NOTE_COMPRESS_NOT_RUN: &str = "Compression non exécutée en simulation";
+pub const NOTE_ALREADY_ZIP: &str = "Déjà une archive .zip";
 
 /// Pure planning: never writes, and does not require `current` to exist (a later step of a simulated chain
 /// receives a path that does not exist yet). `modified` is the original file's modification time.
@@ -240,6 +256,37 @@ pub fn plan_action(
                 step(target.clone(), target, None)
             }
         }
+        Action::Extract => {
+            if !archive::is_archive(parts.ext.as_deref()) {
+                return Err(ActionError::Archive(archive::ERR_NOT_AN_ARCHIVE.into()));
+            }
+            let target = unique_destination(parts.dir, &sanitize_file_stem(&parts.stem), None);
+            step(
+                target,
+                current.to_path_buf(),
+                Some(NOTE_EXTRACT_NOT_RUN.into()),
+            )
+        }
+        Action::Compress { keep_source } => {
+            if parts
+                .ext
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                return Ok(step(
+                    current.to_path_buf(),
+                    current.to_path_buf(),
+                    Some(NOTE_ALREADY_ZIP.into()),
+                ));
+            }
+            let target = unique_destination(parts.dir, &parts.stem, Some("zip"));
+            let note = if *keep_source {
+                NOTE_COMPRESS_NOT_RUN.to_string()
+            } else {
+                format!("{NOTE_COMPRESS_NOT_RUN} · {NOTE_SOURCE_DELETED}")
+            };
+            step(target.clone(), target, Some(note))
+        }
         Action::Notify { title, body } => {
             let note = format!("{} — {}", render(title, &tctx)?, render(body, &tctx)?);
             step(current.to_path_buf(), current.to_path_buf(), Some(note))
@@ -283,6 +330,7 @@ pub fn apply_with(
             node_id: None,
             token: &token,
             journal: &NoJournal,
+            previous: None,
             on_target,
         },
     )
@@ -296,6 +344,8 @@ pub struct StepEnv<'a> {
     pub node_id: Option<&'a str>,
     pub token: &'a str,
     pub journal: &'a dyn Journal,
+    /// Frees the names taken by what the rule made from the version before; `None`: nothing is ever replaced.
+    pub previous: Option<&'a dyn PreviousResult>,
     /// Called with every candidate name, before it is journaled and created (see [`apply_with`]).
     pub on_target: &'a dyn Fn(&Path),
 }
@@ -388,6 +438,13 @@ pub fn apply_step(
         Action::Copy { destination } => {
             let intent = intent_in(destination);
             let mut work = WorkFile::new(destination, env);
+            if env.previous.is_some() {
+                // The new version is ready before the old one goes.
+                work.prepare(env, &intent, &plan.target, |to| {
+                    fs::create_dir_all(destination)?;
+                    Ok(copy_no_clobber(current, to)?)
+                })?;
+            }
             let result = place(
                 destination,
                 &parts.stem,
@@ -416,32 +473,40 @@ pub fn apply_step(
             let pdf = converter.convert(current, temp.path())?;
             // The name is chosen only now: another run may have taken it during the conversion.
             let intent = intent_in(parts.dir);
-            let mut work = WorkFile::new(parts.dir, env);
-            let result = place(parts.dir, &parts.stem, Some("pdf"), env, &intent, |d| {
-                work.fill(&pdf)?;
-                work.place_at(d)
-            });
-            let dst = match result {
-                Ok(dst) => dst,
-                Err(e) => {
-                    work.discard();
-                    return Err(e);
-                }
-            };
-            // On failure the placed PDF and the work file stay: reconciliation treats a planned intent
-            // whose work file and target are identical as placed (spec §6.6.5).
-            env.journal
-                .placed(&StepIntent {
-                    target: dst.clone(),
-                    phase: IntentPhase::Placed,
-                    ..intent
-                })
-                .map_err(ActionError::Journal)?;
-            work.remove()?;
+            let work = WorkFile::new(parts.dir, env);
+            let dst = place_result(&parts, "pdf", env, intent, work, Some(&pdf))?;
             if !keep_source {
                 fs::remove_file(current)?;
             }
             Ok(placed(dst, false))
+        }
+        Action::Compress { keep_source } => {
+            if plan.target == current {
+                return Ok(StepOutcome {
+                    output: plan.next,
+                    produced: vec![],
+                });
+            }
+            let intent = intent_in(parts.dir);
+            let mut work = WorkFile::new(parts.dir, env);
+            work.prepare(env, &intent, &plan.target, |to| {
+                archive::compress(current, to)?;
+                // Read back before the only other copy goes.
+                if !keep_source && !archive::holds(to, current)? {
+                    return Err(ActionError::Archive(archive::ERR_NOT_THE_SAME.into()));
+                }
+                Ok(())
+            })?;
+            let dst = place_result(&parts, "zip", env, intent, work, None)?;
+            if !keep_source {
+                fs::remove_file(current)?;
+            }
+            Ok(placed(dst, false))
+        }
+        Action::Extract => {
+            let intent = intent_in(parts.dir);
+            let dst = extract_beside(current, &parts, &plan.target, env, &intent)?;
+            Ok(placed(dst, true))
         }
         Action::Power { .. } => Ok(StepOutcome {
             output: plan.next,
@@ -496,6 +561,100 @@ pub fn apply_step(
     }
 }
 
+/// Places a converted file, `stem.ext` beside the original, from its work file (made from `made` if it is not
+/// ready yet). Once it returns, the original may be deleted.
+fn place_result(
+    parts: &NameParts,
+    ext: &str,
+    env: &StepEnv,
+    intent: StepIntent,
+    mut work: WorkFile,
+    made: Option<&Path>,
+) -> Result<PathBuf, ActionError> {
+    let result = place(parts.dir, &parts.stem, Some(ext), env, &intent, |d| {
+        if let Some(made) = made {
+            work.fill(made)?;
+        }
+        work.place_at(d)
+    });
+    let dst = match result {
+        Ok(dst) => dst,
+        Err(e) => {
+            work.discard();
+            return Err(e);
+        }
+    };
+    // On failure the placed result and the work file stay: reconciliation treats a planned intent
+    // whose work file and target are identical as placed (spec §6.6.5).
+    env.journal
+        .placed(&StepIntent {
+            target: dst.clone(),
+            phase: IntentPhase::Placed,
+            ..intent
+        })
+        .map_err(ActionError::Journal)?;
+    work.remove()?;
+    Ok(dst)
+}
+
+/// `Extract`: fills a work folder, then gives it the first free name in one go, so that a half-filled folder never
+/// carries a real name.
+fn extract_beside(
+    current: &Path,
+    parts: &NameParts,
+    planned: &Path,
+    env: &StepEnv,
+    intent: &StepIntent,
+) -> Result<PathBuf, ActionError> {
+    let work = partial_path(parts.dir, env.token, env.index);
+    let record = |target: &Path, phase| {
+        env.journal
+            .intent(&StepIntent {
+                target: target.to_path_buf(),
+                phase,
+                ..intent.clone()
+            })
+            .map_err(ActionError::Journal)
+    };
+    record(planned, IntentPhase::Planned)?;
+    remove_tree(&work)?;
+    let placed = archive::extract(current, &work).and_then(|()| {
+        let stem = sanitize_file_stem(&parts.stem);
+        clear_previous(env, parts.dir, &stem, None);
+        for _ in 0..ATTEMPTS {
+            let dst = unique_destination(parts.dir, &stem, None);
+            (env.on_target)(&dst);
+            record(&dst, IntentPhase::Filled)?;
+            match rename_folder(&work, &dst) {
+                Ok(()) => return Ok(dst),
+                // Taken since it was chosen.
+                Err(_) if dst.exists() => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "aucun nom libre").into())
+    });
+    // Planned again first: a full folder that is gone would mean « renamed » to the next attempt.
+    if placed.is_err() && record(planned, IntentPhase::Planned).is_ok() {
+        let _ = remove_tree(&work);
+    }
+    placed
+}
+
+/// An antivirus often still reads the files just written: a few quick tries before giving up.
+fn rename_folder(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 10 && !to.exists() => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// `Rename` and `Move`: hard link `current → dst` then unlink `current`. Where links are unavailable (other
 /// volume, FAT/exFAT…), the bytes go through the work file; the source is deleted only once placed.
 fn place_moving(
@@ -523,6 +682,15 @@ fn place_moving(
     Ok(dst)
 }
 
+fn clear_previous(env: &StepEnv, dir: &Path, stem: &str, ext: Option<&str>) {
+    if let Some(previous) = env.previous {
+        previous.clear(dir, stem, ext);
+    }
+}
+
+/// Names tried before giving up.
+const ATTEMPTS: usize = 1000;
+
 /// Puts a file at the first free `dir/stem[ (n)].ext` using `op`, which returns `Ok(false)` when the name
 /// is taken instead of replacing a file. Another process taking the name between the check and the write
 /// only moves us to the next number: an existing file is never overwritten (spec §6.2). Every error of
@@ -536,7 +704,7 @@ fn place(
     intent: &StepIntent,
     mut op: impl FnMut(&Path) -> io::Result<bool>,
 ) -> Result<PathBuf, ActionError> {
-    const ATTEMPTS: usize = 1000;
+    clear_previous(env, dir, stem, ext);
     for _ in 0..ATTEMPTS {
         let dst = unique_destination(dir, stem, ext);
         (env.on_target)(&dst);
@@ -583,16 +751,39 @@ impl WorkFile {
         if self.created {
             return Ok(());
         }
-        match fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        self.remove_leftover()?;
         // Flushed by `copy_no_clobber`: the work file is then linked to a final name and, for a move, the
         // source deleted; unflushed bytes could be lost by a power cut that keeps the link and the deletion.
         copy_no_clobber(src, &self.path)?;
         self.created = true;
         Ok(())
+    }
+
+    fn remove_leftover(&self) -> io::Result<()> {
+        match fs::remove_file(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Journals the step as planned for `target` (a free name), then has `make` create the work file: its bytes are
+    /// ready before any name is taken, or freed.
+    fn prepare(
+        &mut self,
+        env: &StepEnv,
+        intent: &StepIntent,
+        target: &Path,
+        make: impl FnOnce(&Path) -> Result<(), ActionError>,
+    ) -> Result<(), ActionError> {
+        env.journal
+            .intent(&StepIntent {
+                target: target.to_path_buf(),
+                ..intent.clone()
+            })
+            .map_err(ActionError::Journal)?;
+        self.remove_leftover()?;
+        self.created = true;
+        make(&self.path).inspect_err(|_| self.discard())
     }
 
     /// Places the work file at `dst` without replacing anything: hard link, or an exclusive copy where

@@ -3,6 +3,7 @@
 use crate::conditions::compile_glob;
 use crate::flow::{Case, Flow, NodeKind, ELSE, OUT, TRIGGER};
 use crate::model::{Action, Condition, Rule, Trigger};
+use crate::paths::path_key;
 use crate::template::{render, TemplateContext};
 use chrono::Local;
 use chrono::NaiveDate;
@@ -65,6 +66,8 @@ fn action_label(action: &Action) -> &'static str {
         Action::Copy { .. } => "Copier vers",
         Action::ConvertToPdf { .. } => "Convertir en PDF",
         Action::ChangeExtension { .. } => "Changer l'extension",
+        Action::Extract => "Décompresser",
+        Action::Compress { .. } => "Compresser en .zip",
         Action::Notify { .. } => "Notifier",
         Action::Power { .. } => "Éteindre / redémarrer / veille",
         Action::RunScript { .. } => "Exécuter un script",
@@ -141,7 +144,9 @@ fn link_errors(flow: &Flow) -> Vec<String> {
 /// Not filled in: always false, or always true once negated.
 fn is_blank(condition: &Condition) -> bool {
     match condition {
-        Condition::Extension { any_of } => any_of.is_empty(),
+        Condition::Extension { any_of } | Condition::ArchiveContent { any_of, .. } => {
+            any_of.is_empty()
+        }
         Condition::NameContains { text, .. } => text.is_empty(),
         Condition::NameGlob { pattern } => pattern.is_empty(),
         Condition::SizeAtLeast { .. } | Condition::SizeAtMost { .. } => false,
@@ -169,8 +174,15 @@ fn conversions_on_a_path(flow: &Flow) -> usize {
 }
 
 impl Rule {
-    /// Silent normalization: extensions are trimmed, lowercased and stripped of leading dots.
+    /// Silent normalization: extensions are trimmed, lowercased and stripped of leading dots; a folder listed twice
+    /// counts once.
     pub fn normalized(mut self) -> Rule {
+        if let Trigger::FileAppeared { folders, .. } | Trigger::AtTime { folders, .. } =
+            &mut self.trigger
+        {
+            let mut seen = HashSet::new();
+            folders.retain(|f| seen.insert(path_key(f)));
+        }
         for node in &mut self.flow.nodes {
             match &mut node.kind {
                 NodeKind::Action {
@@ -179,7 +191,9 @@ impl Rule {
                 NodeKind::Action { .. } => {}
                 NodeKind::Branch { cases } => {
                     for check in cases.iter_mut().flat_map(|c| &mut c.conditions) {
-                        if let Condition::Extension { any_of } = &mut check.condition {
+                        if let Condition::Extension { any_of }
+                        | Condition::ArchiveContent { any_of, .. } = &mut check.condition
+                        {
                             *any_of = any_of
                                 .iter()
                                 .map(|e| e.trim().trim_start_matches('.').to_lowercase())
@@ -226,10 +240,11 @@ impl Rule {
                 }
             }
         }
-        if let Some((folder, _)) = self.trigger.folder() {
-            if !folder.is_absolute() {
-                errors.push(ERR_FOLDER_NOT_ABSOLUTE.to_string());
-            }
+        let (folders, _) = self.trigger.folders();
+        if folders.iter().any(|f| !f.is_absolute())
+            || (folders.is_empty() && !self.trigger.is_system())
+        {
+            errors.push(ERR_FOLDER_NOT_ABSOLUTE.to_string());
         }
 
         let actions: Vec<&Action> = self.flow.actions().map(|(_, a)| a).collect();

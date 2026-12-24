@@ -93,7 +93,7 @@ fn at_time(time: &str) -> Trigger {
         time: time.into(),
         days: vec![],
         date: None,
-        folder: None,
+        folders: vec![],
         recursive: false,
     }
 }

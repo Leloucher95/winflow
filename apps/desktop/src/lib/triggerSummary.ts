@@ -14,18 +14,19 @@ export const DAY_NAMES: Record<Day, string> = {
 };
 const DAY_SHORT: Record<Day, string> = { mon: "Lun", tue: "Mar", wed: "Mer", thu: "Jeu", fri: "Ven", sat: "Sam", sun: "Dim" };
 
-/** One-line description of a trigger, for the rules list. */
+/** One-line description of a trigger. */
 export function triggerSummary(t: Trigger): string {
+  const folders = t.type === "idle" ? "" : t.folders.filter(Boolean).join(", ");
   switch (t.type) {
     case "fileAppeared":
-      return t.folder;
+      return folders;
     case "atTime": {
       const when = t.date
         ? `Le ${t.date} à ${t.time}`
         : t.days.length === 0
           ? `Chaque jour à ${t.time}`
           : `${DAYS.filter((d) => t.days.includes(d)).map((d) => DAY_SHORT[d]).join(", ")} à ${t.time}`;
-      return t.folder ? `${when} · ${t.folder}` : when;
+      return folders ? `${when} · ${folders}` : when;
     }
     case "idle": {
       const limits = [

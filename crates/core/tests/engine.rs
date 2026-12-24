@@ -8,8 +8,10 @@ use winflow_core::{Action, Condition, MatchMode, Rule, RuleV1, Trigger};
 
 fn trigger(folder: &Path, recursive: bool) -> Trigger {
     Trigger::FileAppeared {
-        folder: folder.to_path_buf(),
+        folders: vec![folder.to_path_buf()],
         recursive,
+        changes: false,
+        replace: false,
     }
 }
 
@@ -64,8 +66,10 @@ fn trigger_covers_nested_when_recursive() {
 #[test]
 fn trigger_is_case_insensitive_on_windows() {
     let t = Trigger::FileAppeared {
-        folder: r"C:\Entree".into(),
+        folders: vec![r"C:\Entree".into()],
         recursive: false,
+        changes: false,
+        replace: false,
     };
     assert!(trigger_covers(&t, Path::new(r"c:\ENTREE\a.txt")));
 }
@@ -162,7 +166,7 @@ fn scheduled_folder_is_covered_by_folder_covers_only() {
         time: "22:00".into(),
         days: vec![],
         date: None,
-        folder: Some(d.path().to_path_buf()),
+        folders: vec![d.path().to_path_buf()],
         recursive: false,
     };
     let f = d.path().join("a.txt");

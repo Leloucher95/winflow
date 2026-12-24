@@ -96,8 +96,10 @@ fn move_rule(from: PathBuf, to: PathBuf) -> Rule {
         name: "Tri".into(),
         enabled: true,
         trigger: Trigger::FileAppeared {
-            folder: from,
+            folders: vec![from],
             recursive: false,
+            changes: false,
+            replace: false,
         },
         match_mode: MatchMode::All,
         conditions: vec![],

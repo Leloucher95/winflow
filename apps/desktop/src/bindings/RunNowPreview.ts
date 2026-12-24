@@ -8,4 +8,8 @@ export type RunNowPreview = { matched: Array<Simulation>,
 /**
  * Files present in the folder that the rule does not match.
  */
-unmatched: number, };
+unmatched: number, 
+/**
+ * Folders of the rule that could not be read: their files are missing above.
+ */
+unreadable: Array<string>, };

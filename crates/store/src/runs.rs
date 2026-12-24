@@ -198,6 +198,29 @@ impl Store {
         )))
     }
 
+    /// What each run of `rule_id` from the file `source` left on the disk, newest first; undone runs left nothing.
+    pub fn results_of(
+        &self,
+        rule_id: i64,
+        source: &std::path::Path,
+    ) -> Result<Vec<UndoData>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_path, undo FROM runs
+             WHERE rule_id = ?1 AND undo IS NOT NULL AND undone_at IS NULL ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map([rule_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let key = path_key(source);
+        Ok(rows
+            .into_iter()
+            .filter(|(path, _)| path_key(std::path::Path::new(path)) == key)
+            .filter_map(|(_, undo)| serde_json::from_str(&undo).ok())
+            .collect())
+    }
+
     pub fn mark_run_undone(&self, run_id: i64, now: DateTime<Utc>) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE runs SET undone_at = ?1 WHERE id = ?2 AND undone_at IS NULL",

@@ -4,6 +4,7 @@ import type { Condition } from "../bindings/Condition";
 import type { Flow } from "../bindings/Flow";
 import type { Node } from "../bindings/Node";
 import type { Rule } from "../bindings/Rule";
+import type { Trigger } from "../bindings/Trigger";
 import { emptyRule } from "../lib/rules";
 
 export const act = (id: string, action: Action): Node => ({ id, position: null, kind: { type: "action", action } });
@@ -26,6 +27,14 @@ export const edge = (from: string, port: string, to: string) => ({ from, port, t
 
 export const ext = (...anyOf: string[]): Condition => ({ type: "extension", anyOf });
 export const move = (destination: string): Action => ({ type: "move", destination });
+/** Watches these folders, with nothing else checked. */
+export const watch = (...folders: string[]): Trigger => ({
+  type: "fileAppeared",
+  folders,
+  recursive: false,
+  changes: false,
+  replace: false,
+});
 export const notify: Action = { type: "notify", title: "Rangé", body: "{name}" };
 
 /** Actions chained from the trigger, ids n1, n2… */
@@ -64,7 +73,7 @@ export function ruleWith(flow: Flow, over: Partial<Rule> = {}): Rule {
   return {
     ...emptyRule(),
     name: "Tri",
-    trigger: { type: "fileAppeared", folder: "C:\\in", recursive: false },
+    trigger: watch("C:\\in"),
     flow,
     ...over,
   };

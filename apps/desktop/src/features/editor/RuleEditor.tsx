@@ -159,7 +159,7 @@ export function RuleEditor({
     const file = await open({
       directory: false,
       multiple: false,
-      defaultPath: (trigger.type !== "idle" && trigger.folder) || undefined,
+      defaultPath: trigger.type === "idle" ? undefined : trigger.folders.find(Boolean),
     });
     if (typeof file !== "string") return;
     try {

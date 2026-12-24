@@ -4,7 +4,9 @@
 //! branch sees the planned name but the original size.
 
 use crate::actions::{modified_time, plan_action, PlannedStep};
+use crate::archive::file_names;
 use crate::conditions::FileFacts;
+use crate::engine::facts_for;
 use crate::flow::{choose, NodeKind, BRANCH, OUT, TRIGGER};
 use crate::model::Rule;
 use chrono::{DateTime, Local};
@@ -33,13 +35,19 @@ pub fn simulate_rule(rule: &Rule, path: &Path, now: DateTime<Local>) -> Simulati
         final_path: None,
         error: None,
     };
-    let facts = match FileFacts::from_path(path) {
+    let facts = match facts_for(path, false) {
         Ok(facts) => facts,
         Err(e) => {
             sim.error = Some(format!("Lecture du fichier impossible : {e}"));
             return sim;
         }
     };
+    // Read once, from the real file, whatever its name becomes on the way.
+    let entries = rule
+        .flow
+        .looks_inside()
+        .then(|| file_names(path).ok().flatten())
+        .flatten();
     // Template tokens like {modified} keep referring to the original file at every step.
     let modified = modified_time(path, now);
     let mut current = path.to_path_buf();
@@ -49,7 +57,11 @@ pub fn simulate_rule(rule: &Rule, path: &Path, now: DateTime<Local>) -> Simulati
         let Some(node) = next else { break };
         let step = match &node.kind {
             NodeKind::Branch { cases } => {
-                let (port, label) = choose(cases, &FileFacts::new(current.clone(), facts.size));
+                let seen = FileFacts {
+                    entries: entries.clone(),
+                    ..FileFacts::new(current.clone(), facts.size)
+                };
+                let (port, label) = choose(cases, &seen);
                 PlannedStep {
                     action: BRANCH.into(),
                     input: current.clone(),

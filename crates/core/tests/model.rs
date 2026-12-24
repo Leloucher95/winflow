@@ -50,8 +50,10 @@ fn validate_rejects_blank_name() {
 fn validate_rejects_relative_folder() {
     let r: Rule = RuleV1 {
         trigger: Trigger::FileAppeared {
-            folder: "relatif".into(),
+            folders: vec!["relatif".into()],
             recursive: false,
+            changes: false,
+            replace: false,
         },
         ..sample_v1()
     }
@@ -238,7 +240,7 @@ fn at_time(time: &str, date: Option<&str>) -> Trigger {
         time: time.into(),
         days: vec![],
         date: date.map(Into::into),
-        folder: None,
+        folders: vec![],
         recursive: false,
     }
 }
@@ -272,11 +274,14 @@ fn at_time_json_round_trip() {
             time: "22:00".into(),
             days: vec![Day::Mon],
             date: None,
-            folder: None,
+            folders: vec![],
             recursive: false
         }
     );
-    assert_eq!(serde_json::to_string(&t).unwrap(), json);
+    assert_eq!(
+        serde_json::to_string(&t).unwrap(),
+        json.replace(r#""folder":null"#, r#""folders":[]"#)
+    );
 }
 
 #[test]
@@ -285,7 +290,7 @@ fn idle_json_round_trip() {
     let t: Trigger = serde_json::from_str(json).unwrap();
     assert_eq!(serde_json::to_string(&t).unwrap(), json);
     assert!(t.is_system());
-    assert_eq!(t.folder(), None);
+    assert_eq!(t.folders(), (&[][..], false));
 }
 
 #[test]
@@ -334,7 +339,7 @@ fn at_time_folder_must_be_absolute() {
         time: "22:00".into(),
         days: vec![],
         date: None,
-        folder: Some("relatif".into()),
+        folders: vec!["relatif".into()],
         recursive: false,
     };
     assert!(errors(&with_trigger(t, sample_v1().actions))

@@ -108,7 +108,22 @@ pub fn choose<'a>(cases: &'a [Case], facts: &FileFacts) -> (&'a str, &'a str) {
         .map_or((ELSE, ELSE_LABEL), |c| (&c.id, &c.label))
 }
 
+/// Whether one of these cases looks inside archives.
+pub fn look_inside(cases: &[Case]) -> bool {
+    cases
+        .iter()
+        .flat_map(|c| &c.conditions)
+        .any(|c| matches!(c.condition, Condition::ArchiveContent { .. }))
+}
+
 impl Flow {
+    /// Whether some branch looks inside archives.
+    pub fn looks_inside(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(&n.kind, NodeKind::Branch { cases } if look_inside(cases)))
+    }
+
     /// `actions` chained from the trigger, with ids `n1`, `n2`...
     pub fn line(actions: Vec<Action>) -> Flow {
         let mut flow = Flow::default();

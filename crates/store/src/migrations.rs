@@ -57,6 +57,9 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE jobs ADD COLUMN pinned_rule_id INTEGER;",
     // 4 — undo data (JSON) and undone timestamp on runs
     "ALTER TABLE runs ADD COLUMN undo TEXT; ALTER TABLE runs ADD COLUMN undone_at TEXT;",
+    // 5 — files that arrived during a pause, and files saved again
+    "ALTER TABLE jobs ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE jobs ADD COLUMN changed INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Applies the missing migrations, each in its own `BEGIN IMMEDIATE` transaction that re-reads `user_version`:

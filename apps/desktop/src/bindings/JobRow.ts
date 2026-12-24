@@ -19,4 +19,8 @@ stepCount: number | null,
 /**
  * The rule version is frozen (the job started a chain).
  */
-frozen: boolean, };
+frozen: boolean, 
+/**
+ * Arrived during a pause: waits for a decision.
+ */
+held: boolean, };

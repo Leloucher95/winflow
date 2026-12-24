@@ -55,7 +55,7 @@ export function StepPanel({
       )}
 
       {selected === TRIGGER && (
-        <TriggerForm trigger={rule.trigger} onChange={(trigger) => dispatch({ type: "setTrigger", trigger })} />
+        <TriggerForm trigger={rule.trigger} onChange={(trigger, ownStep) => dispatch({ type: "setTrigger", trigger, ownStep })} />
       )}
       {kind?.type === "branch" && (
         <BranchForm cases={kind.cases} onChange={(cases) => dispatch({ type: "setCases", id: selected, cases })} />

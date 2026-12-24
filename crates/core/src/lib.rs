@@ -2,6 +2,7 @@
 //! Pure Rust: no OS-specific calls live here (spec §4).
 
 pub mod actions;
+pub mod archive;
 pub mod conditions;
 pub mod convert;
 pub mod engine;

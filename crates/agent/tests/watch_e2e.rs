@@ -1,8 +1,7 @@
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winflow_agent::dispatcher::Dispatcher;
-use winflow_agent::watcher::start_watching;
+use winflow_agent::watcher::{start_watching, FileEvent, Known};
 use winflow_agent::{QueueOpts, StabilityOpts};
 use winflow_core::testing::{FakeConverter, RecordingNotifier};
 use winflow_core::{Action, MatchMode, RuleV1, Trigger};
@@ -32,8 +31,10 @@ fn setup() -> (tempfile::TempDir, Arc<Dispatcher>) {
                 name: "Tri".into(),
                 enabled: true,
                 trigger: Trigger::FileAppeared {
-                    folder: inp,
+                    folders: vec![inp],
                     recursive: false,
+                    changes: false,
+                    replace: false,
                 },
                 match_mode: MatchMode::All,
                 conditions: vec![],
@@ -58,9 +59,9 @@ fn setup() -> (tempfile::TempDir, Arc<Dispatcher>) {
     (dir, d)
 }
 
-fn pump(d: Arc<Dispatcher>, mut rx: tokio::sync::mpsc::UnboundedReceiver<PathBuf>) {
+fn pump(d: Arc<Dispatcher>, mut rx: tokio::sync::mpsc::UnboundedReceiver<FileEvent>) {
     tokio::spawn(async move {
-        while let Some(path) = rx.recv().await {
+        while let Some(FileEvent { path, .. }) = rx.recv().await {
             let d = d.clone();
             tokio::spawn(async move { d.handle_path(path).await });
         }
@@ -71,7 +72,7 @@ fn pump(d: Arc<Dispatcher>, mut rx: tokio::sync::mpsc::UnboundedReceiver<PathBuf
 async fn new_file_is_moved_by_real_watcher() {
     let (dir, d) = setup();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let _watch = start_watching(&[(dir.path().join("in"), false)], tx).unwrap();
+    let _watch = start_watching(&[(dir.path().join("in"), false)], Known::default(), tx).unwrap();
     pump(d, rx);
     std::fs::write(dir.path().join("in/b.txt"), "x").unwrap();
     let moved = dir.path().join("out/b.txt");
@@ -83,7 +84,7 @@ async fn new_file_is_moved_by_real_watcher() {
 async fn renamed_into_folder_triggers() {
     let (dir, d) = setup();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let _watch = start_watching(&[(dir.path().join("in"), false)], tx).unwrap();
+    let _watch = start_watching(&[(dir.path().join("in"), false)], Known::default(), tx).unwrap();
     pump(d, rx);
     let partial = dir.path().join("in/c.crdownload");
     std::fs::write(&partial, "x").unwrap();
@@ -101,7 +102,7 @@ async fn an_unwatchable_folder_does_not_stop_the_others() {
         (dir.path().join("disparu"), false),
         (dir.path().join("in"), false),
     ];
-    let _watch = start_watching(&folders, tx).unwrap();
+    let _watch = start_watching(&folders, Known::default(), tx).unwrap();
     pump(d, rx);
     std::fs::write(dir.path().join("in/d.txt"), "x").unwrap();
     let moved = dir.path().join("out/d.txt");

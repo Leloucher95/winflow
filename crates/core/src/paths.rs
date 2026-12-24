@@ -18,10 +18,19 @@ pub fn is_ignored(path: &Path) -> bool {
         return true;
     };
     let name = name.to_string_lossy().to_lowercase();
-    name.starts_with("~$")
+    in_work_folder(path)
+        || name.starts_with("~$")
         || (name.starts_with(".~lock.") && name.ends_with('#'))
         || IGNORED_SUFFIXES.iter().any(|s| name.ends_with(s))
         || IGNORED_NAMES.contains(&name.as_str())
+}
+
+/// Inside the folder an `Extract` step is filling (see `journal::partial_path`).
+fn in_work_folder(path: &Path) -> bool {
+    path.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        name.starts_with(".winflow-") && name.ends_with(".partial")
+    })
 }
 
 /// Turns any rendered text into a valid Windows file stem.
@@ -48,6 +57,18 @@ pub fn sanitize_file_stem(raw: &str) -> String {
     stem
 }
 
+/// One part of a path found in an archive, made valid for Windows. The extension is kept.
+pub fn sanitize_component(raw: &str) -> String {
+    let raw = raw.trim_end_matches(['.', ' ']);
+    match raw.rsplit_once('.') {
+        // `CON.txt` is as reserved as `CON`.
+        Some((stem, ext)) if !stem.is_empty() => {
+            format!("{}.{}", sanitize_file_stem(stem), sanitize_file_stem(ext))
+        }
+        _ => sanitize_file_stem(raw),
+    }
+}
+
 /// Comparison key for a path: paths are case-insensitive on Windows.
 pub fn path_key(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -71,6 +92,54 @@ pub fn fingerprint(meta: &std::fs::Metadata) -> String {
     let mtime = millis(meta.modified()).unwrap_or(0);
     let created = millis(meta.created()).map_or_else(|| "-".to_string(), |c| c.to_string());
     format!("{}:{mtime}:{created}", meta.len())
+}
+
+/// [`fingerprint`] of a file, or of a whole folder (number of files, total size, latest change).
+pub fn fingerprint_path(path: &Path) -> std::io::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(fingerprint(&meta));
+    }
+    fn walk(dir: &Path, sum: &mut (u64, u64, u128)) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                walk(&entry.path(), sum)?;
+                continue;
+            }
+            let meta = std::fs::metadata(entry.path())?;
+            let modified = meta.modified()?;
+            let modified = modified.duration_since(std::time::UNIX_EPOCH);
+            sum.0 += 1;
+            sum.1 += meta.len();
+            sum.2 = sum.2.max(modified.unwrap_or_default().as_millis());
+        }
+        Ok(())
+    }
+    let mut sum = (0, 0, 0);
+    walk(path, &mut sum)?;
+    let own = fingerprint(&meta);
+    let created = own.rsplit(':').next().unwrap_or("-");
+    Ok(format!("{}/{}:{}:{created}", sum.0, sum.1, sum.2))
+}
+
+/// Whether `path` is a name [`unique_destination`] gives for these arguments, numbered or not.
+pub fn is_version_of(path: &Path, dir: &Path, stem: &str, ext: Option<&str>) -> bool {
+    let name = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().to_lowercase());
+    if path.parent().map(path_key) != Some(path_key(dir))
+        || name(path.extension()) != ext.map(str::to_lowercase)
+    {
+        return false;
+    }
+    let found = name(path.file_stem()).unwrap_or_default();
+    let Some(rest) = found.strip_prefix(&stem.to_lowercase()) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(" (")
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
 /// `dir/stem.ext`, or `dir/stem (1).ext`, `dir/stem (2).ext`… for the first name not taken.

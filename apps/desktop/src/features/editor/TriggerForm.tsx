@@ -1,12 +1,12 @@
 import { useId, useState } from "react";
+import { PlusIcon } from "lucide-react";
 import type { Trigger } from "../../bindings/Trigger";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Segmented } from "@/components/ui/segmented";
 import { TRIGGER_DEFAULTS, type TriggerType } from "../../lib/defaults";
-import { FolderField, TRIGGER_KINDS } from "../../lib/kinds";
+import { CheckField, FolderField, TRIGGER_KINDS } from "../../lib/kinds";
 import { DAYS, DAY_LETTERS, DAY_NAMES } from "../../lib/triggerSummary";
 
 /** Optional number: an empty field means « no limit » (null). The typed text is kept while it says the same. */
@@ -38,8 +38,48 @@ function OptionalNumber({
   );
 }
 
-export function TriggerForm({ trigger, onChange }: { trigger: Trigger; onChange: (trigger: Trigger) => void }) {
-  const recursiveId = useId();
+/** The folders of the rule, one row each. A rule at a fixed time can do without; the other kind keeps at least one. */
+function Folders({
+  trigger,
+  onChange,
+}: {
+  trigger: Extract<Trigger, { folders: string[] }>;
+  onChange: (trigger: Trigger, ownStep?: boolean) => void;
+}) {
+  const { folders } = trigger;
+  const optional = trigger.type === "atTime";
+  const first = optional ? "Dossier" : "Quand un fichier apparaît dans";
+  const set = (next: string[], ownStep?: boolean) => onChange({ ...trigger, folders: next }, ownStep);
+  return (
+    <>
+      {folders.map((folder, i) => (
+        <FolderField
+          key={i}
+          label={i === 0 ? first : `Dossier ${i + 1}`}
+          value={folder}
+          onChange={(path) => set(folders.map((f, j) => (j === i ? path : f)))}
+          onRemove={optional || folders.length > 1 ? () => set(folders.filter((_, j) => j !== i), true) : undefined}
+        />
+      ))}
+      <Button type="button" variant="outline" size="sm" className="self-start" onClick={() => set([...folders, ""], true)}>
+        <PlusIcon aria-hidden="true" />
+        Ajouter un dossier
+      </Button>
+      {folders.length > 0 && (
+        <CheckField label="Inclure les sous-dossiers" checked={trigger.recursive} onChange={(recursive) => onChange({ ...trigger, recursive })} />
+      )}
+    </>
+  );
+}
+
+/** `ownStep`: a change to undo alone, unlike typing. */
+export function TriggerForm({
+  trigger,
+  onChange,
+}: {
+  trigger: Trigger;
+  onChange: (trigger: Trigger, ownStep?: boolean) => void;
+}) {
   const timeId = useId();
   const dateId = useId();
   const minutesId = useId();
@@ -52,14 +92,6 @@ export function TriggerForm({ trigger, onChange }: { trigger: Trigger; onChange:
         value={trigger.type}
         onChange={(kind) => onChange(TRIGGER_DEFAULTS[kind]())}
       />
-
-      {trigger.type === "fileAppeared" && (
-        <FolderField
-          label="Quand un fichier apparaît dans"
-          value={trigger.folder}
-          onChange={(folder) => onChange({ ...trigger, folder })}
-        />
-      )}
 
       {trigger.type === "atTime" && (
         <>
@@ -106,23 +138,10 @@ export function TriggerForm({ trigger, onChange }: { trigger: Trigger; onChange:
               onChange={(e) => onChange({ ...trigger, date: e.target.value.trim() === "" ? null : e.target.value })}
             />
           </div>
-          <FolderField
-            label="Dossier (facultatif)"
-            value={trigger.folder ?? ""}
-            onChange={(folder) => onChange({ ...trigger, folder: folder === "" ? null : folder })}
-          />
-          {trigger.folder !== null && (
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id={recursiveId}
-                checked={trigger.recursive}
-                onCheckedChange={(v) => onChange({ ...trigger, recursive: v === true })}
-              />
-              <Label htmlFor={recursiveId}>Inclure les sous-dossiers</Label>
-            </div>
-          )}
         </>
       )}
+
+      {trigger.type !== "idle" && <Folders trigger={trigger} onChange={onChange} />}
 
       {trigger.type === "idle" && (
         <>
@@ -154,13 +173,23 @@ export function TriggerForm({ trigger, onChange }: { trigger: Trigger; onChange:
       )}
 
       {trigger.type === "fileAppeared" && (
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id={recursiveId}
-            checked={trigger.recursive}
-            onCheckedChange={(v) => onChange({ ...trigger, recursive: v === true })}
+        <CheckField
+          label="Aussi quand un fichier déjà là est modifié"
+          checked={trigger.changes}
+          onChange={(changes) => onChange({ ...trigger, changes, replace: changes })}
+        />
+      )}
+      {trigger.type === "fileAppeared" && trigger.changes && (
+        <div className="flex flex-col gap-2 pl-6">
+          <CheckField
+            label="Remplacer ce que la règle avait produit la fois d'avant"
+            checked={trigger.replace}
+            onChange={(replace) => onChange({ ...trigger, replace })}
           />
-          <Label htmlFor={recursiveId}>Inclure les sous-dossiers</Label>
+          <p className="text-sm text-muted-foreground">
+            Coché : seule la dernière version est gardée. L'ancien résultat va à la Corbeille, si personne n'y a touché.
+            Décoché : chaque enregistrement ajoute un fichier de plus, car Winflow n'écrase jamais rien.
+          </p>
         </div>
       )}
     </div>

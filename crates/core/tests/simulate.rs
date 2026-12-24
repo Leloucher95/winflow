@@ -26,8 +26,10 @@ fn rule(conditions: Vec<Condition>, actions: Vec<Action>) -> Rule {
         name: "Essai".into(),
         enabled: true,
         trigger: Trigger::FileAppeared {
-            folder: std::env::temp_dir().join("ailleurs"),
+            folders: vec![std::env::temp_dir().join("ailleurs")],
             recursive: false,
+            changes: false,
+            replace: false,
         },
         match_mode: MatchMode::All,
         conditions,

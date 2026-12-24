@@ -16,7 +16,8 @@ export type PortRef = { from: string; port: string };
 export type RuleDraftAction =
   | { type: "setName"; name: string }
   | { type: "setEnabled"; enabled: boolean }
-  | { type: "setTrigger"; trigger: Trigger }
+  /** `ownStep`: not typing (a folder added or removed), so undone alone. */
+  | { type: "setTrigger"; trigger: Trigger; ownStep?: boolean }
   | { type: "insert"; id: string; kind: StepKind; at: PortRef }
   | { type: "setAction"; id: string; action: Action }
   | { type: "setCases"; id: string; cases: Case[] }
@@ -31,7 +32,7 @@ export function mergeKey(action: RuleDraftAction): string | null {
     case "setName":
       return "name";
     case "setTrigger":
-      return `trigger:${action.trigger.type}`;
+      return action.ownStep ? null : `trigger:${action.trigger.type}`;
     case "setAction":
       return `action:${action.id}`;
     case "setCases":

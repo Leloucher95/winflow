@@ -18,8 +18,10 @@ pub fn sample_v1() -> RuleV1 {
         name: "Factures".into(),
         enabled: true,
         trigger: Trigger::FileAppeared {
-            folder: folder(),
+            folders: vec![folder()],
             recursive: false,
+            changes: false,
+            replace: false,
         },
         match_mode: MatchMode::All,
         conditions: vec![Condition::Extension {

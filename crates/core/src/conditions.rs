@@ -1,11 +1,12 @@
 //! Condition evaluation (spec §2, §5.1).
 
+use crate::archive::{file_names, is_archive};
 use crate::flow::Check;
 use crate::model::{Condition, MatchMode};
 use globset::{GlobBuilder, GlobMatcher};
 use std::path::{Path, PathBuf};
 
-/// What the conditions look at: the file name split in parts, and its size.
+/// What the conditions look at: the file name split in parts, its size, and what it holds if it is an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFacts {
     pub path: PathBuf,
@@ -14,6 +15,8 @@ pub struct FileFacts {
     /// Lowercase, without the dot. `None` when the name has no extension.
     pub extension: Option<String>,
     pub size: u64,
+    /// The files of the archive; `None`: not one, or not read (see [`FileFacts::with_entries`]).
+    pub entries: Option<Vec<String>>,
 }
 
 impl FileFacts {
@@ -33,6 +36,7 @@ impl FileFacts {
             stem,
             extension,
             size,
+            entries: None,
         }
     }
 
@@ -40,6 +44,14 @@ impl FileFacts {
     pub fn from_path(path: &Path) -> std::io::Result<FileFacts> {
         let size = std::fs::metadata(path)?.len();
         Ok(FileFacts::new(path.to_path_buf(), size))
+    }
+
+    /// Reads the table of contents of an archive. An archive that cannot be opened now is an error, not a « no ».
+    pub fn with_entries(mut self) -> std::io::Result<FileFacts> {
+        if is_archive(self.extension.as_deref()) {
+            self.entries = file_names(&self.path)?;
+        }
+        Ok(self)
     }
 }
 
@@ -79,6 +91,21 @@ pub fn evaluate(condition: &Condition, facts: &FileFacts) -> bool {
         }
         Condition::SizeAtLeast { bytes } => facts.size >= *bytes,
         Condition::SizeAtMost { bytes } => facts.size <= *bytes,
+        Condition::ArchiveContent { any_of, only } => {
+            let entries = facts.entries.as_deref().unwrap_or_default();
+            let listed = |name: &String| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| any_of.iter().any(|e| ext.eq_ignore_ascii_case(e.as_str())))
+            };
+            // After a conversion the facts may still hold what the original contained.
+            is_archive(facts.extension.as_deref())
+                && if *only {
+                    !entries.is_empty() && entries.iter().all(listed)
+                } else {
+                    entries.iter().any(listed)
+                }
+        }
     }
 }
 

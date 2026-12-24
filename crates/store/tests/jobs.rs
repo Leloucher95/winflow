@@ -62,7 +62,7 @@ fn migrates_a_v1_database() {
     let runs = store.list_runs(10).unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].job_id, None);
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
     store
         .enqueue_job(Path::new("x.pdf"), "1:2:3", t0())
         .unwrap();
@@ -97,7 +97,7 @@ fn concurrent_opens_migrate_a_v1_database_once() {
         for opener in openers {
             opener.join().unwrap().unwrap();
         }
-        assert_eq!(user_version(&db), 4);
+        assert_eq!(user_version(&db), 5);
     }
 }
 
@@ -407,8 +407,10 @@ fn rule_with(name: &str, actions: Vec<Action>) -> Rule {
         name: name.into(),
         enabled: true,
         trigger: Trigger::FileAppeared {
-            folder: std::env::temp_dir().join("in"),
+            folders: vec![std::env::temp_dir().join("in")],
             recursive: false,
+            changes: false,
+            replace: false,
         },
         match_mode: MatchMode::All,
         conditions: vec![],
@@ -1068,7 +1070,7 @@ fn migrates_a_v2_database() {
     drop(Store::open(&db).unwrap());
     {
         let c = Connection::open(&db).unwrap();
-        c.execute_batch("ALTER TABLE jobs DROP COLUMN pinned_rule_id; ALTER TABLE runs DROP COLUMN undo; ALTER TABLE runs DROP COLUMN undone_at;")
+        c.execute_batch("ALTER TABLE jobs DROP COLUMN held; ALTER TABLE jobs DROP COLUMN changed; ALTER TABLE jobs DROP COLUMN pinned_rule_id; ALTER TABLE runs DROP COLUMN undo; ALTER TABLE runs DROP COLUMN undone_at;")
             .ok();
         c.execute_batch("PRAGMA user_version = 2;").unwrap();
         c.execute(
@@ -1080,7 +1082,7 @@ fn migrates_a_v2_database() {
     }
     assert_eq!(user_version(&db), 2);
     let store = Store::open(&db).unwrap();
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
     let jobs = store.claim_due_jobs("w", t0(), 10).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].pinned_rule_id, None);
@@ -1094,12 +1096,12 @@ fn migrates_a_v3_database() {
     drop(Store::open(&db).unwrap());
     {
         let c = Connection::open(&db).unwrap();
-        c.execute_batch("ALTER TABLE runs DROP COLUMN undo; ALTER TABLE runs DROP COLUMN undone_at; PRAGMA user_version = 3;")
+        c.execute_batch("ALTER TABLE jobs DROP COLUMN held; ALTER TABLE jobs DROP COLUMN changed; ALTER TABLE runs DROP COLUMN undo; ALTER TABLE runs DROP COLUMN undone_at; PRAGMA user_version = 3;")
             .ok();
     }
     assert_eq!(user_version(&db), 3);
     let store = Store::open(&db).unwrap();
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), 5);
     let runs = store.list_runs(10).unwrap();
     assert_eq!(runs.len(), 1);
     assert!(!runs[0].can_undo);
@@ -1559,4 +1561,67 @@ fn batch_wants_power_table() {
     assert!(!wants(&store), "handled, but elsewhere");
     pinned("c.txt", &[step_on("p", "power", "c.txt", "c.txt")], false);
     assert!(wants(&store), "one file reached it");
+}
+
+#[test]
+fn a_held_job_waits_for_a_decision() {
+    let store = Store::open_in_memory().unwrap();
+    let held = Arrival {
+        held: true,
+        ..Arrival::default()
+    };
+    let add = |name: &str| {
+        new_id(
+            store
+                .enqueue_arrival(Path::new(name), "f", held, t0())
+                .unwrap(),
+        )
+    };
+    let (a, b) = (add("a.txt"), add("b.txt"));
+    assert!(store.claim_due_jobs("w", t0(), 10).unwrap().is_empty());
+    assert!(store.claim_job(a, "w", t0()).unwrap().is_none());
+    assert!(store.list_active_jobs().unwrap().iter().all(|j| j.held));
+    assert_eq!(store.held_jobs().unwrap().len(), 2);
+
+    store.decide_held(&[a], true, t0()).unwrap();
+    store.decide_held(&[b], false, t0()).unwrap();
+    assert_eq!(store.held_jobs().unwrap(), []);
+    let claimed = store.claim_due_jobs("w", t0(), 10).unwrap();
+    assert_eq!(claimed.iter().map(|j| j.id).collect::<Vec<_>>(), [a]);
+    // Left alone for good: the startup catch-up must not bring it back.
+    assert_eq!(
+        store.enqueue_job(Path::new("b.txt"), "f", t0()).unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+}
+
+#[test]
+fn a_postponed_job_loses_no_attempt() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.xlsx");
+    let later = t0() + Duration::seconds(30);
+    store.postpone_job(id, "w", later).unwrap();
+    assert!(store.claim_job(id, "w", t0()).unwrap().is_none());
+    assert_eq!(
+        store.claim_job(id, "w", later).unwrap().unwrap().attempts,
+        1
+    );
+}
+
+#[test]
+fn the_fingerprint_is_the_one_of_the_content_processed() {
+    let store = Store::open_in_memory().unwrap();
+    let id = running(&store, "a.txt");
+    store.refresh_fingerprint(id, "w", "final").unwrap();
+    store.finish_job(id, "w", JobEnd::Ignored, t0()).unwrap();
+    assert_eq!(
+        store
+            .enqueue_job(Path::new("a.txt"), "final", t0())
+            .unwrap(),
+        Enqueued::AlreadyProcessed
+    );
+    assert!(matches!(
+        store.refresh_fingerprint(id, "w", "x"),
+        Err(StoreError::LostJob(_))
+    ));
 }
