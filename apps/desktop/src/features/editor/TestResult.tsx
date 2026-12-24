@@ -1,7 +1,9 @@
 import { FlaskConicalIcon, XIcon } from "lucide-react";
 import type { PlannedStep } from "../../bindings/PlannedStep";
 import type { Simulation } from "../../bindings/Simulation";
+import type { Trigger } from "../../bindings/Trigger";
 import { Button } from "@/components/ui/button";
+import { replaceNote } from "../../lib/defaults";
 import { baseName } from "../../lib/flow";
 import { stepLabel } from "../../lib/kinds";
 
@@ -10,7 +12,7 @@ const isOpaque = ({ action, input, target }: PlannedStep) =>
   action === "runScript" || ((action === "convertToPdf" || action === "compress") && target !== input);
 
 /** What the tested file would go through, in words: the canvas shows the same path. */
-export function TestResult({ result, onClose }: { result: Simulation; onClose: () => void }) {
+export function TestResult({ result, trigger, onClose }: { result: Simulation; trigger: Trigger; onClose: () => void }) {
   return (
     <section aria-label="Test" className="relative max-h-44 overflow-auto border-t bg-background px-4 py-3 text-sm">
       <Button type="button" variant="ghost" size="icon-sm" className="absolute top-2 right-2" aria-label="Fermer le test" onClick={onClose}>
@@ -31,6 +33,7 @@ export function TestResult({ result, onClose }: { result: Simulation; onClose: (
         ))}
       </ol>
       {result.error && <p className="text-destructive">{result.error}</p>}
+      {result.matched && replaceNote(trigger) && <p className="mt-1 text-muted-foreground">{replaceNote(trigger)}</p>}
       <p className="mt-1 text-muted-foreground">Simulation : aucun fichier n'a été modifié.</p>
     </section>
   );

@@ -377,7 +377,7 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             continue;
         }
         let one_off = date.is_some();
-        let paused = ctx.dispatcher.is_paused();
+        let paused = ctx.dispatcher.paused_at(t.with_timezone(&Utc));
         let missed = paused || (now - t).to_std().is_ok_and(|late| late > MISSED_TOLERANCE);
         if rule.trigger.is_system() {
             if missed {
@@ -411,9 +411,7 @@ pub fn tick(ctx: &SchedulerCtx, now: DateTime<Local>) {
             // Nothing to tidy on time still means « then power off »; otherwise the batch's last job asks.
             if !quiet
                 && rule.flow.power().is_some()
-                && lock(&ctx.store)
-                    .active_pinned_jobs(id)
-                    .is_ok_and(|n| n == 0)
+                && lock(&ctx.store).due_pinned_jobs(id).is_ok_and(|n| n == 0)
             {
                 request_power(&ctx.power, &ctx.dispatcher, id, false, None);
             }

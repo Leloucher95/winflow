@@ -87,7 +87,8 @@ pub fn simulate_rule_impl(
     Ok(winflow_core::simulate::simulate_rule(&rule, file, now))
 }
 
-#[tauri::command(rename_all = "camelCase")]
+/// `async`: off the window's thread, a file or an archive may be slow to read.
+#[tauri::command(async, rename_all = "camelCase")]
 pub fn simulate_rule(rule: Rule, file: String) -> Result<Simulation, String> {
     simulate_rule_impl(rule, Path::new(&file), Local::now())
 }
@@ -133,7 +134,8 @@ fn scan_and_simulate(rule: &Rule, now: DateTime<Local>) -> Result<RunNowPreview,
     let mut unmatched = 0u32;
     for file in scan.files {
         let sim = winflow_core::simulate::simulate_rule(rule, &file, now);
-        if sim.matched {
+        // Unreadable for now: shown with its error, and the agent tries again.
+        if sim.matched || sim.error.is_some() {
             matched.push(sim);
         } else {
             unmatched += 1;
@@ -244,7 +246,7 @@ pub fn retry_job(state: State<'_, AppState>, job_id: i64) -> Result<(), String> 
     with_store(&state, |s| retry_job_impl(s, job_id, Utc::now()))
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command(async, rename_all = "camelCase")]
 pub fn preview_run_now(state: State<'_, AppState>, rule_id: i64) -> Result<RunNowPreview, String> {
     // The store lock is held only to read the rule, not during the scan and the simulations.
     let rule = with_store(&state, |s| runnable_rule(s, rule_id))?;

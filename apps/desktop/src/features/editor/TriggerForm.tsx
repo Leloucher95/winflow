@@ -187,8 +187,9 @@ export function TriggerForm({
             onChange={(replace) => onChange({ ...trigger, replace })}
           />
           <p className="text-sm text-muted-foreground">
-            Coché : seule la dernière version est gardée. L'ancien résultat va à la Corbeille, si personne n'y a touché.
-            Décoché : chaque enregistrement ajoute un fichier de plus, car Winflow n'écrase jamais rien.
+            Coché : le nouveau résultat prend la place du précédent s'il porte le même nom. L'ancien va à la Corbeille,
+            si personne n'y a touché. Décoché, ou sur un disque sans Corbeille (réseau, clé USB) : chaque enregistrement
+            ajoute un fichier de plus, car Winflow n'écrase jamais rien.
           </p>
         </div>
       )}

@@ -17,3 +17,6 @@ tempfile = "3.27.0"
 tracing = "0.1.44"
 ts-rs = { version = "12.0.1", features = ["serde-compat", "no-serde-warnings"] }
 zip = { version = "7.3.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

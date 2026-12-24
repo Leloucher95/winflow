@@ -160,7 +160,8 @@ async fn files_of_the_pause_wait_for_a_decision() {
     assert!(before.exists());
 
     // Resumed: what was queued before goes on, what came during the pause is asked about.
-    fx.pauser.resume(false).unwrap();
+    fx.pauser.resume(false, Utc::now()).unwrap();
+    fx.pauser.tick(Utc::now());
     assert_eq!(fx.dispatcher.drain().await.len(), 1);
     assert!(fx.moved("avant.txt") && !fx.moved("pendant.txt"));
     assert_eq!(fx.pauser.held(), 1);
@@ -182,7 +183,8 @@ async fn ignored_files_are_left_alone_for_good() {
     fx.pauser.pause(None, Utc::now()).unwrap();
     let file = fx.write("a.txt");
     fx.dispatcher.enqueue_path(&file).unwrap();
-    fx.pauser.resume(false).unwrap();
+    fx.pauser.resume(false, Utc::now()).unwrap();
+    fx.pauser.tick(Utc::now());
     fx.pauser.decide(false).unwrap();
     // Even if the startup catch-up sees it again.
     assert_eq!(fx.dispatcher.enqueue_path(&file), None);
@@ -210,7 +212,8 @@ async fn a_pause_ends_by_itself_and_says_so() {
     fx.pauser.tick(now + TimeDelta::days(400));
     assert!(fx.dispatcher.is_paused());
     // Someone resumes, with nothing to decide: nothing to say.
-    fx.pauser.resume(false).unwrap();
+    fx.pauser.resume(false, Utc::now()).unwrap();
+    fx.pauser.tick(Utc::now());
     assert_eq!(fx.told().len(), 1);
 }
 
@@ -222,11 +225,20 @@ async fn files_sorted_by_hand_during_the_pause_ask_for_nothing() {
     let file = fx.write("photo.jpg");
     fx.dispatcher.enqueue_path(&file).unwrap();
     fs::remove_file(&file).unwrap();
-    fx.pauser.resume(false).unwrap();
-    assert_eq!(fx.told(), Vec::<String>::new());
-    // The queue does not keep them either.
+    fx.pauser.resume(false, Utc::now()).unwrap();
     fx.pauser.tick(Utc::now());
-    assert_eq!(fx.dispatcher.drain().await, [JobResult::Ignored]);
+    assert_eq!(fx.told(), Vec::<String>::new());
+    // The queue does not keep them either, once it is sure: a save may take its file away for an instant.
+    assert_eq!(fx.store.lock().unwrap().held_jobs().unwrap().len(), 1);
+    fx.pauser.tick(Utc::now() + TimeDelta::seconds(6));
+    assert_eq!(fx.store.lock().unwrap().held_jobs().unwrap(), []);
+    // Back later, it is a new file.
+    fs::write(&file, "x").unwrap();
+    fx.dispatcher.enqueue_path(&file).unwrap();
+    assert!(matches!(
+        fx.dispatcher.drain().await[..],
+        [JobResult::Done(_)]
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -303,8 +315,10 @@ async fn a_pause_cancels_a_countdown_and_none_starts() {
     }
     fx.write("a.txt");
     tick(&ctx, at(10, 0));
+    fx.pauser.tick(Utc::now());
     assert_eq!(fx.pauser.held(), 1);
-    fx.pauser.resume(false).unwrap();
+    fx.pauser.resume(false, Utc::now()).unwrap();
+    fx.pauser.tick(Utc::now());
     fx.pauser.decide(true).unwrap();
     fx.dispatcher.drain().await;
     assert!(fx.moved("a.txt"));
@@ -425,4 +439,115 @@ async fn a_pause_survives_a_restart() {
     until(&socket, 0, false).await;
     stop.cancel();
     agent.await.unwrap().unwrap();
+}
+
+/// Asleep, or between two passes: the pause was over before anyone looked at the clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_that_came_during_a_pause_already_over_fires_nothing() {
+    let fx = fx();
+    let ctx = SchedulerCtx::new(
+        fx.store.clone(),
+        fx.dispatcher.clone(),
+        fx.power.clone(),
+        fx.notifier.clone(),
+        Arc::new(NoScript),
+    );
+    let trigger = Trigger::AtTime {
+        time: "22:00".into(),
+        days: vec![],
+        date: None,
+        folders: vec![],
+        recursive: false,
+    };
+    let power = Action::Power {
+        mode: PowerMode::Shutdown,
+        countdown_secs: 60,
+    };
+    let id = fx.add(trigger.clone(), vec![power]);
+    let at = |h, m| Local.with_ymd_and_hms(2026, 12, 24, h, m, 0).unwrap();
+    let set = |t| {
+        let state = state_value(&trigger, t);
+        let store = fx.store.lock().unwrap();
+        store
+            .set_agent_value(&format!("schedule:{id}"), &state)
+            .unwrap();
+    };
+    fx.pauser.pause(Some(60), at(21, 5).to_utc()).unwrap();
+    fx.pauser.tick(at(22, 6).to_utc());
+    assert!(!fx.dispatcher.is_paused());
+    set(at(21, 59));
+    tick(&ctx, at(22, 6));
+    assert_eq!(fx.power.pending(), None);
+    // The pause ended at 22:05: a time after it is a time like any other.
+    fx.pauser.pause(Some(5), at(21, 50).to_utc()).unwrap();
+    fx.pauser.tick(at(22, 6).to_utc());
+    set(at(21, 59));
+    tick(&ctx, at(22, 6));
+    assert!(fx.power.pending().is_some());
+    fx.power.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_held_since_yesterday_never_powers_off() {
+    let fx = fx();
+    let ctx = SchedulerCtx::new(
+        fx.store.clone(),
+        fx.dispatcher.clone(),
+        fx.power.clone(),
+        fx.notifier.clone(),
+        Arc::new(NoScript),
+    );
+    let trigger = Trigger::AtTime {
+        time: "22:00".into(),
+        days: vec![],
+        date: None,
+        folders: vec![fx.dir.path().join("in")],
+        recursive: false,
+    };
+    let power = Action::Power {
+        mode: PowerMode::Shutdown,
+        countdown_secs: 600,
+    };
+    let id = fx.add(trigger.clone(), vec![fx.to_out(), power]);
+    let at = |d, h, m| Local.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap();
+    let state = state_value(&trigger, at(21, 21, 59));
+    let key = format!("schedule:{id}");
+    fx.store
+        .lock()
+        .unwrap()
+        .set_agent_value(&key, &state)
+        .unwrap();
+    fx.write("a.txt");
+    fx.pauser.pause(None, Utc::now()).unwrap();
+    tick(&ctx, at(21, 22, 0));
+    // Resumed long before the next evening, as this clock sees it.
+    fx.pauser.resume(false, at(21, 22, 10).to_utc()).unwrap();
+    // The next evening, nothing new: its own power off is not held back by the undecided file.
+    tick(&ctx, at(22, 22, 0));
+    assert!(fx.power.pending().is_some());
+    fx.power.cancel();
+    fx.pauser.decide(true).unwrap();
+    fx.dispatcher.drain().await;
+    assert!(fx.moved("a.txt"));
+    assert_eq!(fx.power.pending(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_now_is_a_decision_for_held_files() {
+    let fx = fx();
+    let id = fx.sorting();
+    fx.pauser.pause(None, Utc::now()).unwrap();
+    let (asked, other) = (fx.write("a.txt"), fx.write("b.txt"));
+    fx.dispatcher.enqueue_path(&asked).unwrap();
+    fx.dispatcher.enqueue_path(&other).unwrap();
+    let print = winflow_core::paths::fingerprint_path(&asked).unwrap();
+    let store = fx.store.clone();
+    let queued = store
+        .lock()
+        .unwrap()
+        .enqueue_pinned_job(&asked, &print, id, Utc::now());
+    assert!(matches!(queued.unwrap(), winflow_store::Enqueued::New(_)));
+    fx.pauser.resume(false, Utc::now()).unwrap();
+    fx.dispatcher.drain().await;
+    assert!(fx.moved("a.txt") && !fx.moved("b.txt"));
 }

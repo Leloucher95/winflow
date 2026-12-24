@@ -1,3 +1,4 @@
+import { replaceNote } from "./defaults";
 import { expect, test } from "vitest";
 import { emptyRule } from "./rules";
 import type { Condition } from "../bindings/Condition";
@@ -201,4 +202,11 @@ test("décompresser et compresser demandent un fichier", () => {
     "Cette règle ne porte sur aucun fichier : l'action « Décompresser » n'est pas possible.",
     "Cette règle ne porte sur aucun fichier : l'action « Compresser en .zip » n'est pas possible.",
   ]);
+});
+
+test("la note de remplacement ne concerne que les règles qui remplacent", () => {
+  const trigger = (changes: boolean, replace: boolean): Rule["trigger"] => ({ type: "fileAppeared", folders: ["C:\\in"], recursive: false, changes, replace });
+  expect(replaceNote(trigger(true, true))).toMatch(/sera remplacé/);
+  expect(replaceNote(trigger(true, false))).toBe("");
+  expect(replaceNote(trigger(false, true))).toBe("");
 });

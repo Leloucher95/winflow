@@ -386,14 +386,21 @@ pub fn apply_step(
     };
 
     match action {
-        Action::Rename { .. } => {
+        Action::Rename { template } => {
             if plan.target == current {
                 return Ok(StepOutcome {
                     output: plan.next,
                     produced: vec![],
                 });
             }
-            let stem = file_stem_of(&plan.target);
+            // Without the number the plan may have added: `place` finds the free name, or frees it.
+            let tctx = TemplateContext {
+                stem: parts.stem.clone(),
+                ext: parts.ext.clone(),
+                now: ctx.now,
+                modified,
+            };
+            let stem = sanitize_file_stem(&render(template, &tctx)?);
             let intent = intent_in(parts.dir);
             let dst = place_moving(
                 current,
@@ -571,6 +578,10 @@ fn place_result(
     mut work: WorkFile,
     made: Option<&Path>,
 ) -> Result<PathBuf, ActionError> {
+    if let (Some(made), Some(_)) = (made, env.previous) {
+        let free = unique_destination(parts.dir, &parts.stem, Some(ext));
+        work.prepare(env, &intent, &free, |to| Ok(copy_no_clobber(made, to)?))?;
+    }
     let result = place(parts.dir, &parts.stem, Some(ext), env, &intent, |d| {
         if let Some(made) = made {
             work.fill(made)?;
@@ -641,11 +652,33 @@ fn extract_beside(
     placed
 }
 
+/// Renames a folder to a name nothing has yet. `fs::rename` replaces a *file* of that name on Windows.
+#[cfg(windows)]
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated and outlive the call.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Elsewhere a folder never replaces a file.
+#[cfg(not(windows))]
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
 /// An antivirus often still reads the files just written: a few quick tries before giving up.
 fn rename_folder(from: &Path, to: &Path) -> io::Result<()> {
     let mut tries = 0;
     loop {
-        match fs::rename(from, to) {
+        match rename_new(from, to) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 10 && !to.exists() => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(200));
@@ -666,6 +699,15 @@ fn place_moving(
     intent: &StepIntent,
 ) -> Result<PathBuf, ActionError> {
     let mut work = WorkFile::new(dir, env);
+    if env.previous.is_some() {
+        // On this volume before the version before goes.
+        let free = unique_destination(dir, stem, ext);
+        work.prepare(env, intent, &free, |to| {
+            fs::create_dir_all(dir)?;
+            fs::hard_link(current, to).or_else(|_| copy_no_clobber(current, to))?;
+            Ok(())
+        })?;
+    }
     let result = place(dir, stem, ext, env, intent, |d| {
         fs::create_dir_all(dir)?;
         match fs::hard_link(current, d) {
@@ -823,10 +865,6 @@ impl WorkFile {
             }
         }
     }
-}
-
-fn file_stem_of(path: &Path) -> String {
-    lossy(path.file_stem())
 }
 
 /// Moves `src` to `dst` without ever replacing `dst` (`AlreadyExists` if it exists).

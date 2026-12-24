@@ -105,6 +105,20 @@ pub(crate) fn fill(f: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
+/// Whether the original is still what the result in place was made from.
+fn still_the_same(intent: &StepIntent) -> Result<bool, ActionError> {
+    let (original, result) = (&intent.input, &intent.target);
+    if matches!(intent.action, Action::Compress { .. }) {
+        return match crate::archive::holds(result, original) {
+            Err(ActionError::Archive(_)) => Ok(false),
+            held => held,
+        };
+    }
+    // A PDF does not tell: it was made after the last save.
+    let saved = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
+    Ok(saved(original)? <= saved(result)?)
+}
+
 /// Applies the §6.6.5 table to the interrupted step, including its cleanups.
 pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
     // A script may have run, wholly or in part: never replay it, whatever the disk looks like.
@@ -178,6 +192,11 @@ pub fn reconcile(intent: &StepIntent) -> Result<Reconciled, ActionError> {
                         _ => false,
                     },
                 };
+            // Changed since (it could not be deleted at once): its new content is nowhere else.
+            if placed && !keep_source && i_there && !still_the_same(intent)? {
+                remove_partial(intent)?;
+                return Ok(Reconciled::Redo);
+            }
             if placed {
                 remove_partial(intent)?;
                 if !keep_source {

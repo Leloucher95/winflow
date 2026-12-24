@@ -1,5 +1,6 @@
 //! Windows-safe file names (spec §6.4) and collision-free destinations (spec §6.2).
 
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 const MAX_STEM_CHARS: usize = 200;
@@ -69,11 +70,11 @@ pub fn sanitize_component(raw: &str) -> String {
     }
 }
 
-/// Comparison key for a path: paths are case-insensitive on Windows.
+/// Comparison key for a path: on Windows, case does not count and `/` is `\\`.
 pub fn path_key(path: &Path) -> String {
     let s = path.to_string_lossy();
     if cfg!(windows) {
-        s.to_lowercase()
+        s.to_lowercase().replace('/', "\\")
     } else {
         s.into_owned()
     }
@@ -94,44 +95,53 @@ pub fn fingerprint(meta: &std::fs::Metadata) -> String {
     format!("{}:{mtime}:{created}", meta.len())
 }
 
-/// [`fingerprint`] of a file, or of a whole folder (number of files, total size, latest change).
+/// [`fingerprint`] of a file, or of a whole folder: every name in it and the fingerprint of every file.
 pub fn fingerprint_path(path: &Path) -> std::io::Result<String> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_dir() {
         return Ok(fingerprint(&meta));
     }
-    fn walk(dir: &Path, sum: &mut (u64, u64, u128)) -> std::io::Result<()> {
+    fn walk(root: &Path, dir: &Path, all: &mut Vec<(PathBuf, String)>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                walk(&entry.path(), sum)?;
-                continue;
-            }
-            let meta = std::fs::metadata(entry.path())?;
-            let modified = meta.modified()?;
-            let modified = modified.duration_since(std::time::UNIX_EPOCH);
-            sum.0 += 1;
-            sum.1 += meta.len();
-            sum.2 = sum.2.max(modified.unwrap_or_default().as_millis());
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            let print = if meta.is_dir() {
+                walk(root, &path, all)?;
+                String::new()
+            } else {
+                fingerprint(&meta)
+            };
+            all.push((
+                path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
+                print,
+            ));
         }
         Ok(())
     }
-    let mut sum = (0, 0, 0);
-    walk(path, &mut sum)?;
+    let mut all = vec![];
+    walk(path, path, &mut all)?;
+    all.sort();
+    // Not the same from one version of Rust to another, maybe: the folder then counts as touched, and stays.
+    let mut hasher = std::hash::DefaultHasher::new();
+    all.hash(&mut hasher);
     let own = fingerprint(&meta);
     let created = own.rsplit(':').next().unwrap_or("-");
-    Ok(format!("{}/{}:{}:{created}", sum.0, sum.1, sum.2))
+    Ok(format!("{}:{:x}:{created}", all.len(), hasher.finish()))
 }
 
 /// Whether `path` is a name [`unique_destination`] gives for these arguments, numbered or not.
 pub fn is_version_of(path: &Path, dir: &Path, stem: &str, ext: Option<&str>) -> bool {
     let name = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().to_lowercase());
-    if path.parent().map(path_key) != Some(path_key(dir))
-        || name(path.extension()) != ext.map(str::to_lowercase)
-    {
+    if path.parent().map(path_key) != Some(path_key(dir)) {
         return false;
     }
-    let found = name(path.file_stem()).unwrap_or_default();
+    let found = match ext {
+        Some(ext) if name(path.extension()) == Some(ext.to_lowercase()) => name(path.file_stem()),
+        Some(_) => return false,
+        // `projet-1.2` has no extension: it is a folder.
+        None => name(path.file_name()),
+    };
+    let found = found.unwrap_or_default();
     let Some(rest) = found.strip_prefix(&stem.to_lowercase()) else {
         return false;
     };

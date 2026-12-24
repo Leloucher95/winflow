@@ -9,6 +9,12 @@ export function isSystemTrigger(t: Trigger): boolean {
   return t.type === "idle" || (t.type === "atTime" && t.folders.length === 0);
 }
 
+/** What a test cannot know about a rule that replaces its previous results; empty for the others. */
+export const replaceNote = (t: Trigger) =>
+  t.type === "fileAppeared" && t.changes && t.replace
+    ? "Un résultat précédent de cette règle, s'il est intact, sera remplacé : le nom peut alors perdre son numéro."
+    : "";
+
 export type ActionType = Action["type"];
 export type ConditionType = Condition["type"];
 

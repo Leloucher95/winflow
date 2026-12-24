@@ -24,7 +24,7 @@ une supposition, ne jamais perdre un fichier accepté.
 - Un fichier qui arrive (ou change) pendant la pause devient un job **retenu** (`jobs.held = 1`), jamais réclamé.
 - À la fin (durée écoulée ou « Reprendre ») : les règles s'appliquent de nouveau aux nouveaux fichiers et aux jobs
   d'avant la pause. Les jobs retenus **attendent la décision** : rien n'est fait sans elle, même après un redémarrage.
-  Les retenus dont le fichier n'existe plus sont d'abord mis à `ignored`.
+  Les retenus dont le fichier n'existe plus (deux relevés de suite) sont oubliés : revenu, il serait un nouveau fichier.
   « Traiter » : `held = 0`, dû maintenant. « Ignorer » : `ignored` (l'empreinte reste : le rattrapage ne le reprend pas).
 - Notification à la fin : s'il y a des retenus, `Winflow — fin de la pause` / `{n} fichier(s) arrivé(s) pendant la
   pause : ouvrez Winflow ou son icône pour les traiter ou les ignorer.` Sinon, seulement si la durée s'est écoulée
@@ -36,6 +36,7 @@ une supposition, ne jamais perdre un fichier accepté.
   mise en veille du PC.
 - Une action système en compte à rebours est annulée par la mise en pause ; aucune ne démarre pendant la pause.
 - « Exécuter maintenant » et « Réessayer » pendant la pause : mis en file (non retenus), traités à la reprise.
+  « Exécuter maintenant » sur un fichier retenu vaut décision.
 - Rattrapage au démarrage : si une pause est en base (même finie entre-temps), ses fichiers sont retenus.
 - `Annuler une exécution` reste possible : c'est un geste explicite.
 
@@ -76,13 +77,15 @@ tant qu'on n'enregistre pas. Aucun code côté Rust.
   son fichier et que l'empreinte a changé, il est remis en file.
 - Un fichier que Winflow n'a pas écrit (étape Copier, Notifier…) n'est plus considéré comme « produit par Winflow ».
 - Un fichier encore ouvert en écriture (Excel) n'est pas un échec pour ces règles : le job est reporté de 30 s sans
-  compter la tentative, jusqu'à la fermeture.
+  compter la tentative, jusqu'à la fermeture. Exception, vue à l'essai avec le vrai Word : un document ouvert dans Office
+  est lu tout de suite si la règle le laisse en place, car Office écrit à côté puis renomme.
 - **Les versions ne s'empilent pas** : sous cette case, « Remplacer ce que la règle avait produit la fois d'avant »
   (`replace`, coché d'office dans l'interface quand on coche `changes`, sans effet sans lui). Au moment de poser un
   fichier, quelle que soit l'action (copie, PDF, renommage, déplacement, archive), si le nom est pris par un résultat que
   **cette règle** a produit depuis **ce même fichier** (même chemin, même date de création) et que personne n'a touché
   depuis (empreinte de fin d'exécution), ce résultat part à la Corbeille et son nom est repris. Sinon, nom suivant,
-  comme toujours. Un autre fichier arrivé sous le même nom ne remplace donc rien. Décoché : une version par
+  comme toujours. Un autre fichier arrivé sous le même nom ne remplace donc rien, et rien n'est remplacé sur
+  un disque sans Corbeille, ni par une règle qui emporte le fichier lui-même. Décoché : une version par
   enregistrement.
 
 ## 5. Contenu d'une archive

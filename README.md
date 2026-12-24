@@ -1,9 +1,9 @@
 # Winflow
 
 **L'automatisation de fichiers pour Windows, en local.**
-*Quand* un fichier apparaît dans un dossier, *si* il remplit vos conditions, *alors* Winflow le renomme, le déplace, le copie, le convertit en PDF et vous prévient. En arrière-plan, sans cloud et sans compte.
+*Quand* un fichier apparaît ou change dans un dossier, *si* il remplit vos conditions, *alors* Winflow le renomme, le déplace, le copie, le convertit en PDF et vous prévient. En arrière-plan, sans cloud et sans compte.
 
-> **Statut :** v0.4 (canevas et embranchements) ; recette Windows en cours ([docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)). Projet personnel, utilisé au quotidien par son auteur avant tout.
+> **Statut :** v0.5 (pause, plusieurs dossiers, fichiers modifiés, archives) ; recette Windows en cours ([docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)). Projet personnel, utilisé au quotidien par son auteur avant tout.
 
 ## Exemple
 
@@ -21,10 +21,10 @@
 
 | | |
 |---|---|
-| **Quand** | un fichier apparaît dans un dossier (créé, déplacé ou renommé vers), sous-dossiers en option ; à une heure donnée ; quand le PC est inactif |
-| **Si** | des embranchements à plusieurs cas, qui peuvent se rejoindre : extension, nom contient, motif de nom, taille min / max, ou leur contraire, en « toutes » ou « au moins une », et une sortie « Sinon » |
-| **Alors** | renommer (gabarits `{date}`, `{name}`…), changer l'extension, déplacer, copier, convertir en PDF (Word ou LibreOffice), notifier, exécuter un script PowerShell, éteindre / redémarrer / mettre en veille |
-| **Interface** | canevas de nœuds, test sur un fichier réel, historique qui montre le trajet de chaque fichier, annulation d'une exécution, « Exécuter maintenant », état de l'agent |
+| **Quand** | un fichier apparaît dans un ou plusieurs dossiers (créé, déplacé ou renommé vers), ou y est enregistré à nouveau, sous-dossiers en option ; à une heure donnée ; quand le PC est inactif |
+| **Si** | des embranchements à plusieurs cas, qui peuvent se rejoindre : extension, nom contient, motif de nom, taille min / max, contenu d'une archive, ou leur contraire, en « toutes » ou « au moins une », et une sortie « Sinon » |
+| **Alors** | renommer (gabarits `{date}`, `{name}`…), changer l'extension, déplacer, copier, convertir en PDF (Word ou LibreOffice), décompresser, compresser en `.zip`, notifier, exécuter un script PowerShell, éteindre / redémarrer / mettre en veille |
+| **Interface** | canevas de nœuds, test sur un fichier réel, historique qui montre le trajet de chaque fichier, annulation d'une exécution, « Exécuter maintenant », dupliquer une règle, pause depuis l'application ou l'icône de notification |
 
 ## Et ensuite
 
@@ -33,6 +33,8 @@ Dossiers dynamiques, nouvelles conditions et actions, puis **extensions et parta
 ## Passer de la v0.3 à la v0.4
 
 Vos règles s'ouvrent telles quelles dans le canevas et se comportent comme avant. **Il n'y a pas de retour en arrière :** dès qu'une règle est enregistrée en v0.4, la v0.3 ne sait plus lire la base. Winflow en garde donc une copie, faite juste avant : `%APPDATA%\Winflow\winflow-avant-0.4.db`. Pour revenir à la v0.3, quittez l'agent et Winflow, supprimez `winflow.db-wal` et `winflow.db-shm`, puis remplacez `winflow.db` par cette copie.
+
+Même chose de la v0.4 à la v0.5 : copie `winflow-avant-0.5.db`, faite avant le premier enregistrement.
 
 ## Documents
 
@@ -91,6 +93,7 @@ Les types TypeScript de `apps/desktop/src/bindings/` sont générés par `ts-rs`
 - Lecteurs réseau : la surveillance de fichiers y est peu fiable.
 - Conversion Word : si elle dépasse 120 s, `WINWORD.EXE` peut rester ouvert.
 - Exécutables non signés : SmartScreen ou Defender peuvent avertir.
+- Archives : `.zip` et `.cbz` seulement (ni `.rar` ni `.7z`).
 - Une nouvelle règle ne traite que les fichiers qui arrivent après sa création.
 
 ## Licence

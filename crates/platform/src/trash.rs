@@ -3,6 +3,29 @@
 use std::io;
 use std::path::Path;
 
+/// Whether the drive of `path` keeps what is deleted: a disk of this PC, not a share nor a USB key.
+pub fn has_recycle_bin(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+        /// `DRIVE_FIXED`
+        const FIXED: u32 = 3;
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut root = vec![0u16; path.len().max(260)];
+        // SAFETY: `path` is NUL-terminated and `root` is as long as announced; both outlive the calls.
+        unsafe {
+            GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+                && GetDriveTypeW(root.as_ptr()) == FIXED
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 /// Sends the file to the Recycle Bin (Windows); deletes it elsewhere. `path` must be absolute.
 /// Windows may delete permanently when the file cannot be recycled (no Recycle Bin on that drive, too large).
 pub fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
@@ -58,6 +81,15 @@ mod tests {
     fn relative_path_is_refused() {
         let e = move_to_recycle_bin(Path::new("x.txt")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_share_keeps_nothing() {
+        assert!(has_recycle_bin(&std::env::temp_dir().join("x.txt")));
+        assert!(!has_recycle_bin(Path::new(
+            r"\\localhost\winflow-absent\x.txt"
+        )));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use crate::filter::{is_ignored, RecentWrites, ScriptWindows, RECENT_WRITES_TTL};
 use crate::power::PowerRunner;
 use crate::queue::{instance_id, retry_delay, QueueOpts};
-use crate::stability::{wait_until_stable, StabilityError, StabilityOpts};
+use crate::stability::{wait_until_readable, StabilityError, StabilityOpts};
 use chrono::{DateTime, Local, SubsecRound, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -83,6 +83,8 @@ pub struct Dispatcher {
     started: DateTime<Utc>,
     /// Rules whose last scheduled folder firing was missed: their pinned jobs created up to then never power off.
     missed: Mutex<HashMap<i64, DateTime<Utc>>>,
+    /// When the last pause ended: a time that came before it came during it.
+    pause_end: Mutex<Option<DateTime<Utc>>>,
 }
 
 #[derive(Default)]
@@ -172,6 +174,7 @@ impl Dispatcher {
             // The store keeps milliseconds: a job claimed in this very millisecond is this agent's.
             started: Utc::now().trunc_subsecs(3),
             missed: Mutex::default(),
+            pause_end: Mutex::default(),
         })
     }
 
@@ -191,6 +194,17 @@ impl Dispatcher {
         self.wake();
     }
 
+    /// Ends the pause, over since `at`.
+    pub fn resume_from(&self, at: DateTime<Utc>) {
+        *lock(&self.pause_end) = Some(at);
+        self.set_paused(false);
+    }
+
+    /// Whether `at`, now past, came during a pause (one that ended before it was looked at included).
+    pub fn paused_at(&self, at: DateTime<Utc>) -> bool {
+        self.is_paused() || lock(&self.pause_end).is_some_and(|end| at <= end)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
@@ -208,11 +222,10 @@ impl Dispatcher {
 
     /// A scheduled folder firing of rule `id`, whose jobs are created at `at` if it was missed (`None`: on time).
     pub fn set_missed(&self, id: i64, at: Option<DateTime<Utc>>) {
-        let mut missed = lock(&self.missed);
-        match at {
-            Some(at) => missed.insert(id, at),
-            None => missed.remove(&id),
-        };
+        // An earlier missed batch may still wait for a decision: its mark stays, later batches are past it.
+        if let Some(at) = at {
+            lock(&self.missed).insert(id, at);
+        }
     }
 
     /// Sets the runner of `RunScript` steps (once).
@@ -594,7 +607,17 @@ impl Dispatcher {
         };
         let rule = match &job.rule_snapshot {
             // A resumed chain: no stability wait, the frozen rule goes on where it stopped.
-            Some(rule) => rule.clone(),
+            Some(rule) => {
+                // Nothing done yet: the content handled is today's. With a step begun, it may be the one before.
+                if job.step_intent.is_none() && !job.steps.iter().any(is_action) {
+                    if let Ok(print) = fingerprint_path(path) {
+                        let refreshed =
+                            lock(&self.store).refresh_fingerprint(job.id, &self.owner, &print);
+                        lost_or_log(refreshed, "file d'attente")?;
+                    }
+                }
+                rule.clone()
+            }
             None => match self.select(job)? {
                 Selection::Run(rule) => rule,
                 Selection::Over(result) => return Ok(result),
@@ -610,7 +633,10 @@ impl Dispatcher {
         let turn = async {
             if job.rule_snapshot.is_none() {
                 tracing::info!(file = %path.display(), "nouveau fichier : attente de la fin d'écriture");
-                match wait_until_stable(path, &self.stability).await {
+                let in_office = self
+                    .rule_for(job)
+                    .is_some_and(|r| r.trigger.takes_changes() && r.flow.leaves_the_file());
+                match wait_until_readable(path, &self.stability, in_office).await {
                     Err(StabilityError::Gone) => return Waited::Gone,
                     Err(StabilityError::Timeout) => return Waited::StillWriting,
                     Ok(()) => {}
@@ -639,12 +665,21 @@ impl Dispatcher {
         }
     }
 
-    /// The active rule a not-yet-selected job belongs to: its pinned rule, else the first one covering its file.
+    /// The active rule a not-yet-selected job belongs to: its pinned rule, else the first one that would take its
+    /// file, else the first one covering it.
     fn rule_for(&self, job: &Job) -> Option<Rule> {
-        self.rules().into_iter().find(|r| match job.pinned_rule_id {
-            Some(pinned) => r.id == Some(pinned),
-            None => event_covers(&r.trigger, &job.current_path, job.changed),
-        })
+        let rules = self.rules();
+        if let Some(pinned) = job.pinned_rule_id {
+            return rules.into_iter().find(|r| r.id == Some(pinned));
+        }
+        let path = &job.current_path;
+        let covers = |r: &&Rule| event_covers(&r.trigger, path, job.changed);
+        let mut covering = rules.iter().filter(covers);
+        covering
+            .clone()
+            .find(|r| may_take(r, path))
+            .or_else(|| covering.next())
+            .cloned()
     }
 
     /// Every allowed attempt was claimed and none reached an outcome: the agent died each time (spec §6.6.4).
@@ -758,14 +793,23 @@ impl Dispatcher {
             let this = Arc::clone(self);
             let lost = Arc::clone(&lost);
             let (id, flow, rule_name) = (job.id, rule.flow.clone(), rule.name.clone());
-            let earlier = rule.id.filter(|_| rule.trigger.replaces());
+            // Moved away, the file is not « the same one, saved again » next time: another one took its name.
+            let earlier = rule
+                .id
+                .filter(|_| rule.trigger.replaces() && rule.flow.leaves_the_file());
             let source = job.source_path.clone();
             tokio::task::spawn_blocking(move || {
+                let scripts = this.script.get().map(|inner| OwnEdits {
+                    inner: inner.as_ref(),
+                    dispatcher: &this,
+                    job: id,
+                    source: &source,
+                });
                 let ctx = ActionContext {
                     now: Local::now(),
                     converter: this.converter.as_deref(),
                     notifier: this.notifier.as_ref(),
-                    script: this.script.get().map(|s| s.as_ref()),
+                    script: scripts.as_ref().map(|s| s as &dyn ScriptRunner),
                     rule_name: &rule_name,
                 };
                 let journal = StoreJournal {
@@ -1000,7 +1044,7 @@ impl Dispatcher {
                 let (active, failed, wanted) = {
                     let store = lock(&self.store);
                     (
-                        store.active_pinned_jobs(id),
+                        store.due_pinned_jobs(id),
                         store.failed_pinned_jobs(id, job.created_at),
                         store.batch_wants_power(id, job.created_at),
                     )
@@ -1112,6 +1156,39 @@ impl Journal for StoreJournal<'_> {
     }
 }
 
+/// A script may edit the very file being handled: its own edit is not a new version to handle. A save made by the
+/// user while it runs cannot be told from it.
+struct OwnEdits<'a> {
+    inner: &'a dyn ScriptRunner,
+    dispatcher: &'a Dispatcher,
+    job: i64,
+    source: &'a Path,
+}
+
+impl ScriptRunner for OwnEdits<'_> {
+    fn run(
+        &self,
+        script: &str,
+        file: Option<&Path>,
+        rule_name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let d = self.dispatcher;
+        let print = || fingerprint_path(self.source).ok();
+        let handled = lock(&d.store).get_job(self.job).ok().flatten();
+        // Saved since an earlier step: that version is still to be handled.
+        let follows = print().is_some_and(|p| handled.is_some_and(|job| job.fingerprint == p));
+        let result = self.inner.run(script, file, rule_name, timeout);
+        if let Some(after) = print().filter(|_| follows) {
+            let refreshed = lock(&d.store).refresh_fingerprint(self.job, &d.owner, &after);
+            if let Err(e) = refreshed {
+                tracing::error!(job = self.job, "file d'attente : {e}");
+            }
+        }
+        result
+    }
+}
+
 /// Whether `rule` may do something with this file as it is; what an archive holds is only read later.
 fn may_take(rule: &Rule, path: &Path) -> bool {
     rule.flow.looks_inside() || FileFacts::from_path(path).is_ok_and(|f| rule.flow.takes(&f))
@@ -1150,6 +1227,10 @@ impl PreviousResult for Earlier<'_> {
             })
         });
         let Some((path, print)) = last else { return };
+        // Gone for good there, without a word: better one more version.
+        if !winflow_platform::has_recycle_bin(&path) {
+            return;
+        }
         // Edited or replaced by someone since: not ours any more.
         if fingerprint_path(&path).ok() != Some(print) {
             return;

@@ -246,7 +246,7 @@ export function RuleEditor({
               dispatch={dispatch}
             />
           </div>
-          {tested && <TestResult result={tested.result} onClose={() => setTest(null)} />}
+          {tested && <TestResult result={tested.result} trigger={rule.trigger} onClose={() => setTest(null)} />}
         </div>
         {(selected !== null || adding !== null) && (
           <aside

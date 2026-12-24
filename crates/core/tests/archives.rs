@@ -471,8 +471,12 @@ fn undo_of_an_extraction_removes_the_folder_unless_touched() {
     let ops = undo::plan(&out.steps, &data);
     undo::check(&ops, &data).unwrap();
 
-    // Work done inside is not thrown away.
-    let inside = d.path().join("a/x/1.txt");
+    // Work done inside is not thrown away: sorting and renaming included.
+    let (inside, sorted) = (d.path().join("a/x/1.txt"), d.path().join("a/x/un.txt"));
+    fs::rename(&inside, &sorted).unwrap();
+    assert!(undo::check(&ops, &data).is_err());
+    fs::rename(&sorted, &inside).unwrap();
+    undo::check(&ops, &data).unwrap();
     fs::write(&inside, "corrigé").unwrap();
     assert!(undo::check(&ops, &data).is_err());
 }
@@ -530,4 +534,124 @@ fn the_folder_being_filled_is_never_a_new_file() {
     let work = partial_path(Path::new("in"), "7", 0);
     assert!(paths::is_ignored(&work.join("été").join("1.jpg")));
     assert!(!paths::is_ignored(Path::new("in/été/1.jpg")));
+}
+
+/// The original could not be deleted at once (open in a viewer), and was edited before the next try.
+#[test]
+fn an_original_edited_since_is_never_deleted() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("rapport.txt");
+    for (action, ext) in [
+        (Action::Compress { keep_source: false }, "zip"),
+        (Action::ConvertToPdf { keep_source: false }, "pdf"),
+    ] {
+        fs::write(&file, "première").unwrap();
+        let target = d.path().join(format!("rapport.{ext}"));
+        if ext == "zip" {
+            compress(&file, &target).unwrap();
+        } else {
+            fs::write(&target, "%PDF").unwrap();
+        }
+        let intent = StepIntent {
+            index: 0,
+            node_id: None,
+            action,
+            input: file.clone(),
+            target: target.clone(),
+            partial: None,
+            phase: IntentPhase::Placed,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(&file, "annotée").unwrap();
+        assert_eq!(reconcile(&intent).unwrap(), Reconciled::Redo, "{ext}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "annotée");
+        // Untouched: the step is over, the original goes.
+        if ext == "zip" {
+            fs::write(&file, "première").unwrap();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            fs::write(&target, "%PDF").unwrap();
+        }
+        assert!(matches!(reconcile(&intent).unwrap(), Reconciled::Done(_)));
+        assert!(!file.exists() && target.exists());
+    }
+}
+
+#[test]
+fn naming_a_folder_never_replaces_anything() {
+    let d = tempfile::tempdir().unwrap();
+    let (work, taken) = (d.path().join("travail"), d.path().join("Photos"));
+    fs::create_dir(&work).unwrap();
+    fs::write(&taken, "à moi").unwrap();
+    assert!(actions::rename_new(&work, &taken).is_err());
+    assert_eq!(fs::read_to_string(&taken).unwrap(), "à moi");
+    actions::rename_new(&work, &d.path().join("libre")).unwrap();
+}
+
+#[test]
+fn too_many_names_that_are_one_are_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("a.zip");
+    let names: Vec<String> = (0..1100)
+        .map(|i| {
+            format!(
+                "x{}",
+                (0..11)
+                    .map(|b| if i >> b & 1 == 1 { '?' } else { '*' })
+                    .collect::<String>()
+            )
+        })
+        .collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+    zip_of(&path, &files);
+    let out = run(&[Action::Extract], &path);
+    assert_eq!(out.error.as_deref(), Some(ERR_TOO_BIG));
+    assert_eq!(tree(d.path()), ["a.zip"]);
+}
+
+/// After « Compresser », the branch looks at the new .zip; a locked archive is an error, as in the real run.
+#[test]
+fn simulation_follows_the_archive_of_the_moment() {
+    let d = tempfile::tempdir().unwrap();
+    let rule = flow_rule(Flow {
+        trigger_position: None,
+        nodes: vec![
+            act("zip", Action::Compress { keep_source: true }),
+            branch("b", vec![case("c1", "Word", vec![holds_only(&["docx"])])]),
+            act("fin", rename("W_{name}")),
+        ],
+        edges: vec![
+            edge("trigger", "out", "zip"),
+            edge("zip", "out", "b"),
+            edge("b", "c1", "fin"),
+        ],
+    });
+    let doc = d.path().join("a.docx");
+    fs::write(&doc, "x").unwrap();
+    let sim = simulate_rule(&rule, &doc, Local::now());
+    assert_eq!(sim.final_path, Some(d.path().join("W_a.zip")));
+}
+
+#[cfg(windows)]
+#[test]
+fn simulation_says_when_the_archive_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let rule = flow_rule(Flow {
+        trigger_position: None,
+        nodes: vec![
+            branch("b", vec![case("c1", "Images", vec![holds_only(&["jpg"])])]),
+            act("fin", rename("BD_{name}")),
+        ],
+        edges: vec![edge("trigger", "out", "b"), edge("b", "c1", "fin")],
+    });
+    let zip = d.path().join("a.zip");
+    zip_of(&zip, &[("1.jpg", b"1")]);
+    let _held = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&zip)
+        .unwrap();
+    let sim = simulate_rule(&rule, &zip, Local::now());
+    assert!(sim.error.is_some() && !sim.matched);
 }

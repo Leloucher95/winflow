@@ -15,4 +15,4 @@ pub use process::stop_process;
 pub use script::PowerShellRunner;
 pub use system::{input_idle_secs, power, sample, KeepAwake};
 pub use toast::ToastNotifier;
-pub use trash::move_to_recycle_bin;
+pub use trash::{has_recycle_bin, move_to_recycle_bin};

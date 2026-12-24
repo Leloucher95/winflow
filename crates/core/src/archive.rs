@@ -15,6 +15,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 pub const ARCHIVE_EXTENSIONS: [&str; 2] = ["zip", "cbz"];
 
 const MAX_ENTRIES: usize = 100_000;
+/// Names that are one and the same on Windows: finding a free one gets slower each time.
+const MAX_DOUBLES: usize = 1_000;
 /// An archive may always unpack to this much; beyond it, only up to [`MAX_RATIO`] times its own size.
 const ALWAYS_ALLOWED: u64 = 1 << 30;
 const MAX_RATIO: u64 = 200;
@@ -88,6 +90,7 @@ pub fn extract(archive: &Path, into: &Path) -> Result<(), ActionError> {
         return Err(refused(ERR_TOO_BIG));
     }
     let mut left = ALWAYS_ALLOWED.max(packed.saturating_mul(MAX_RATIO));
+    let mut doubles = 0;
     fs::create_dir(into)?;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(zip_error)?;
@@ -103,7 +106,10 @@ pub fn extract(archive: &Path, into: &Path) -> Result<(), ActionError> {
         let dir = target.parent().unwrap_or(into);
         fs::create_dir_all(dir)?;
         let modified = entry.last_modified().and_then(local_time);
-        let mut out = create_beside(&target, dir)?;
+        let mut out = create_beside(&target, dir, &mut doubles)?;
+        if doubles > MAX_DOUBLES {
+            return Err(refused(ERR_TOO_BIG));
+        }
         // Measured, not declared: the size written in the archive may lie.
         let written = io::copy(&mut (&mut entry).take(left + 1), &mut out).map_err(read_error)?;
         if written > left {
@@ -135,7 +141,7 @@ fn safe_relative(name: &Path) -> Result<PathBuf, ActionError> {
 }
 
 /// Creates `target`, or its next free name: two names of an archive may be one on Windows (`A.txt`, `a.txt`).
-fn create_beside(target: &Path, dir: &Path) -> io::Result<File> {
+fn create_beside(target: &Path, dir: &Path, doubles: &mut usize) -> io::Result<File> {
     let mut path = target.to_path_buf();
     loop {
         match fs::OpenOptions::new()
@@ -144,6 +150,7 @@ fn create_beside(target: &Path, dir: &Path) -> io::Result<File> {
             .open(&path)
         {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                *doubles += 1;
                 let stem = target.file_stem().unwrap_or_default().to_string_lossy();
                 let ext = target.extension().map(|e| e.to_string_lossy());
                 path = unique_destination(dir, &stem, ext.as_deref());

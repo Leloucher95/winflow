@@ -292,7 +292,7 @@ impl Store {
         self.enqueue_arrival(path, fingerprint, Arrival::default(), now)
     }
 
-    /// Like `enqueue_job`, for a job that only `rule_id` may process.
+    /// « Exécuter maintenant »: like `enqueue_job`, for a job that only `rule_id` may process.
     pub fn enqueue_pinned_job(
         &self,
         path: &Path,
@@ -300,6 +300,20 @@ impl Store {
         rule_id: i64,
         now: DateTime<Utc>,
     ) -> Result<Enqueued, StoreError> {
+        // Asked for by name: that is a decision for a file the pause held.
+        let held: Option<i64> = self
+            .conn
+            .query_row(
+                "UPDATE jobs SET held = 0, changed = 0, pinned_rule_id = ?2, fingerprint = ?3,
+                        created_at = ?4, next_attempt_at = ?4, updated_at = ?4
+                 WHERE path_key = ?1 AND state = 'queued' AND held = 1 RETURNING id",
+                params![path_key(path), rule_id, fingerprint, ts(now)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = held {
+            return Ok(Enqueued::New(id));
+        }
         let arrival = Arrival {
             pinned: Some(rule_id),
             ..Arrival::default()
@@ -326,6 +340,15 @@ impl Store {
             |r| r.get(0),
         )?;
         if active {
+            if !changed {
+                // A new file: the rules that do not take changes count again.
+                tx.execute(
+                    "UPDATE jobs SET changed = 0
+                     WHERE path_key = ?1 AND state = 'queued' AND rule_snapshot IS NULL",
+                    [&key],
+                )?;
+                tx.commit()?;
+            }
             return Ok(Enqueued::AlreadyActive);
         }
         // Only a job that left the file at this path processed it: a file the rule moved out and the user put
@@ -497,6 +520,17 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets held jobs whose file is gone. Nothing was done with them: the same file, back, is new.
+    pub fn forget_held(&self, ids: &[i64]) -> Result<(), StoreError> {
+        for id in ids {
+            self.conn.execute(
+                "DELETE FROM jobs WHERE id = ?1 AND state = 'queued' AND held = 1",
+                [id],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn get_job(&self, id: i64) -> Result<Option<Job>, StoreError> {
         read_job(&self.conn, id)
     }
@@ -517,6 +551,15 @@ impl Store {
     pub fn active_pinned_jobs(&self, rule_id: i64) -> Result<i64, StoreError> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND state IN ('queued','running')",
+            [rule_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// [`Store::active_pinned_jobs`] without those waiting for a decision.
+    pub fn due_pinned_jobs(&self, rule_id: i64) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE pinned_rule_id = ?1 AND held = 0 AND state IN ('queued','running')",
             [rule_id],
             |r| r.get(0),
         )?)
@@ -813,7 +856,7 @@ impl Store {
     /// the target but before `step_done` leaves a target with the input's dates).
     pub fn engine_outputs(&self) -> Result<HashSet<String>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT steps, current_path, produced, step_intent FROM jobs
+            "SELECT steps, current_path, produced, step_intent, path_key FROM jobs
              WHERE step_index > 0 OR step_intent IS NOT NULL",
         )?;
         let rows = stmt
@@ -823,15 +866,17 @@ impl Store {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut keys = HashSet::new();
-        for (steps, current, produced, intent) in rows {
-            // Before any action the current path is still the file itself.
+        for (steps, current, produced, intent, source) in rows {
+            // Before any action, or after a copy or a notification, the current path is still the user's file.
             let steps: Vec<StepRecord> = serde_json::from_str(&steps)?;
-            if steps.iter().any(is_action) {
-                keys.insert(path_key(Path::new(&current)));
+            let current = path_key(Path::new(&current));
+            if current != source && steps.iter().any(is_action) {
+                keys.insert(current);
             }
             let produced: Vec<PathBuf> = serde_json::from_str(&produced)?;
             keys.extend(produced.iter().map(|p| path_key(p)));

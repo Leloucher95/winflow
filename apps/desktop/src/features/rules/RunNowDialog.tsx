@@ -12,6 +12,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { replaceNote } from "../../lib/defaults";
 
 function baseName(path: string) {
   return path.split(/[\\/]/).pop() ?? path;
@@ -105,6 +106,7 @@ export function RunNowDialog({ rule, onClose }: { rule: Rule; onClose: () => voi
               {preview.unmatched} autre(s) fichier(s) ne correspondent pas aux conditions.
             </p>
           )}
+          {canRun && replaceNote(rule.trigger) && <p className="text-muted-foreground">{replaceNote(rule.trigger)}</p>}
           {!error && !message && preview !== null && (
             <p className="text-muted-foreground">Simulation : aucun fichier n'a été modifié.</p>
           )}

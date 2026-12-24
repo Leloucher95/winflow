@@ -13,6 +13,8 @@ pub const RESUMED_TITLE: &str = "Winflow — fin de la pause";
 pub const ERR_DURATION: &str = "Durée de pause invalide.";
 /// Holds a [`PauseInfo`] as JSON; empty: no pause. It outlives the agent.
 const KEY: &str = "pause";
+/// Between two looks at the held files.
+const LOOK_EVERY: TimeDelta = TimeDelta::seconds(5);
 /// A week.
 const MAX_MINUTES: u32 = 7 * 24 * 60;
 
@@ -34,6 +36,17 @@ pub struct Pauser {
     power: Arc<PowerRunner>,
     notifier: Arc<dyn Notifier>,
     state: Mutex<Option<PauseInfo>>,
+    held: Mutex<Held>,
+}
+
+/// What the last look at the held files gave.
+#[derive(Default)]
+struct Held {
+    count: usize,
+    looked: Option<DateTime<Utc>>,
+    gone: Vec<i64>,
+    /// A pause just ended (by itself?): to be told with the count.
+    to_tell: Option<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +90,7 @@ impl Pauser {
             power,
             notifier,
             state: Mutex::new(pause),
+            held: Mutex::default(),
         }
     }
 
@@ -106,31 +120,22 @@ impl Pauser {
         Ok(())
     }
 
-    /// Ends the pause, if any. `by_itself`: its time is up, nobody asked.
-    pub fn resume(&self, by_itself: bool) -> Result<(), String> {
+    /// Ends the pause, if any. `by_itself`: its time is up, nobody asked. The next [`Pauser::tick`] tells what is
+    /// waiting: looking for the files can be slow.
+    pub fn resume(&self, by_itself: bool, now: DateTime<Utc>) -> Result<(), String> {
         let mut state = lock(&self.state);
-        if state.is_none() {
+        let Some(pause) = state.as_ref() else {
             return Ok(());
-        }
+        };
+        let end = end_of(pause).map_or(now, |end| end.min(now));
         lock(&self.store)
             .set_agent_value(KEY, "")
             .map_err(|e| e.to_string())?;
         *state = None;
-        self.dispatcher.set_paused(false);
+        lock(&self.held).to_tell = Some(by_itself);
+        self.dispatcher.resume_from(end);
         drop(state);
         tracing::info!(by_itself, "fin de la pause");
-        match self.held() {
-            0 if by_itself => self
-                .notifier
-                .notify(RESUMED_TITLE, "Les règles s'appliquent de nouveau."),
-            0 => {}
-            n => self.notifier.notify(
-                RESUMED_TITLE,
-                &format!(
-                    "{n} fichier(s) arrivé(s) pendant la pause : ouvrez Winflow ou son icône pour les traiter ou les ignorer."
-                ),
-            ),
-        }
         self.publish();
         Ok(())
     }
@@ -139,12 +144,8 @@ impl Pauser {
     pub fn decide(&self, process: bool) -> Result<(), String> {
         {
             let store = lock(&self.store);
-            let ids: Vec<i64> = store
-                .held_jobs()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
+            let held = store.held_jobs().map_err(|e| e.to_string())?;
+            let ids: Vec<i64> = held.into_iter().map(|(id, _)| id).collect();
             store
                 .decide_held(&ids, process, Utc::now())
                 .map_err(|e| e.to_string())?;
@@ -154,6 +155,7 @@ impl Pauser {
                 "fichiers arrivés pendant la pause"
             );
         }
+        lock(&self.held).count = 0;
         self.dispatcher.wake();
         self.publish();
         Ok(())
@@ -163,37 +165,71 @@ impl Pauser {
         lock(&self.state).clone()
     }
 
-    /// Held files still there: those sorted by hand during the pause ask for nothing. On a drive that is unplugged
-    /// for now, they still count.
+    /// Files waiting for a decision, as last counted: never touches the disk, so an agent always answers.
     pub fn held(&self) -> usize {
-        let held = lock(&self.store).held_jobs();
-        held.unwrap_or_default()
-            .iter()
-            .filter(|(_, path)| path.exists() || path.parent().is_some_and(|dir| !dir.exists()))
-            .count()
+        lock(&self.held).count
     }
 
-    /// Ends a pause whose time is up; once it is over, forgets held files that are all gone. Called every second.
+    /// Ends a pause whose time is up, counts the held files, and tells about them after a pause. Called every
+    /// second, off the async threads: a file on an unreachable share takes seconds to look up.
     pub fn tick(&self, now: DateTime<Utc>) {
-        let pause = self.info();
-        match &pause {
-            Some(p) if end_of(p).is_some_and(|end| end <= now) => {
-                if let Err(e) = self.resume(true) {
-                    tracing::error!("fin de la pause : {e}");
-                }
-            }
-            Some(_) => {}
-            None => {
-                let any = lock(&self.store).held_jobs().is_ok_and(|h| !h.is_empty());
-                if any && self.held() == 0 {
-                    // Handed over: each one ends as any file that went away.
-                    if let Err(e) = self.decide(true) {
-                        tracing::error!("fichiers arrivés pendant la pause : {e}");
-                    }
-                }
+        if self
+            .info()
+            .is_some_and(|p| end_of(&p).is_some_and(|end| end <= now))
+        {
+            if let Err(e) = self.resume(true, now) {
+                tracing::error!("fin de la pause : {e}");
             }
         }
+        let due = {
+            let held = lock(&self.held);
+            held.to_tell.is_some() || held.looked.is_none_or(|at| (now - at).abs() >= LOOK_EVERY)
+        };
+        if due {
+            self.look(now);
+        }
         self.publish();
+    }
+
+    /// Counts the held files still there, and forgets those gone twice in a row (a program that saves by renaming
+    /// takes its file away for an instant). On a drive that is unplugged for now, they count.
+    fn look(&self, now: DateTime<Utc>) {
+        let jobs = match lock(&self.store).held_jobs() {
+            Ok(jobs) => jobs,
+            Err(e) => return tracing::error!("fichiers arrivés pendant la pause : {e}"),
+        };
+        let gone: Vec<i64> = jobs
+            .iter()
+            .filter(|(_, path)| !path.exists() && path.parent().is_none_or(|dir| dir.exists()))
+            .map(|(id, _)| *id)
+            .collect();
+        let (to_tell, forget) = {
+            let mut held = lock(&self.held);
+            let forget: Vec<i64> = gone
+                .iter()
+                .copied()
+                .filter(|id| held.gone.contains(id))
+                .collect();
+            held.count = jobs.len() - gone.len();
+            held.gone = gone;
+            held.looked = Some(now);
+            (held.to_tell.take(), forget)
+        };
+        if let Err(e) = lock(&self.store).forget_held(&forget) {
+            tracing::error!("fichiers arrivés pendant la pause : {e}");
+        }
+        match (to_tell, self.held()) {
+            (None, _) | (Some(false), 0) => {}
+            (Some(true), 0) => self
+                .notifier
+                .notify(RESUMED_TITLE, "Les règles s'appliquent de nouveau."),
+            (Some(_), n) => self.notifier.notify(
+                RESUMED_TITLE,
+                &format!(
+                    "{n} fichier(s) arrivé(s) pendant la pause : ouvrez Winflow ou son icône pour les traiter ou les ignorer."
+                ),
+            ),
+        }
     }
 
     fn publish(&self) {

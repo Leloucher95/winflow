@@ -309,6 +309,44 @@ async fn a_file_left_open_waits_without_failing() {
     assert!(matches!(&d.drain().await[..], [JobResult::Done(_)]));
 }
 
+/// Word and Excel keep the document open between two saves, but each save is whole at once.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_open_in_office_is_copied_at_each_save_but_never_moved() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let to_out = |fx: &Fx| {
+        Flow::line(vec![Action::Move {
+            destination: fx.p("out"),
+        }])
+    };
+    for (document, owner) in [
+        ("budget.xlsx", "~$budget.xlsx"),
+        ("rapport.docx", "~$pport.docx"),
+    ] {
+        for moves in [false, true] {
+            let fx = Fx::new();
+            let flow = if moves { to_out(&fx) } else { fx.copy() };
+            let d = fx.dispatcher(vec![fx.rule(true, true, flow)]);
+            let file = fx.write(&format!("in/{document}"), "1");
+            fx.write(&format!("in/{owner}"), "moi");
+            let _open = fs::File::options()
+                .read(true)
+                .write(true)
+                .share_mode(1)
+                .open(&file)
+                .unwrap();
+            d.enqueue(&file, true).unwrap();
+            let results = d.drain().await;
+            if moves {
+                assert!(matches!(&results[..], [JobResult::Released]), "{results:?}");
+            } else {
+                assert!(matches!(&results[..], [JobResult::Done(_)]), "{results:?}");
+                assert_eq!(fx.names("out"), [document]);
+            }
+        }
+    }
+}
+
 /// The real watcher: a save in place counts, a touched attribute does not, and what a rule wrote does not either.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_watcher_tells_a_save_from_a_touched_attribute() {
@@ -378,4 +416,163 @@ async fn saves_reach_the_copy_through_the_whole_agent_side() {
     assert_eq!(fx.store.lock().unwrap().list_runs(10).unwrap().len(), 3);
     stop.cancel();
     queue.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_at_the_end_replaces_too() {
+    let fx = Fx::new();
+    let flow = Flow::line(vec![
+        Action::ConvertToPdf { keep_source: true },
+        Action::Rename {
+            template: "{name}_final".into(),
+        },
+    ]);
+    let d = fx.dispatcher(vec![fx.rule(true, true, flow)]);
+    for text in ["un", "deux !", "trois !!"] {
+        d.enqueue(&fx.write("in/cv.docx", text), true).unwrap();
+        assert!(matches!(&d.drain().await[..], [JobResult::Done(_)]));
+    }
+    assert_eq!(fx.names("in"), ["cv.docx", "cv_final.pdf", "sous"]);
+}
+
+/// The file moved away is the only copy: whatever comes next under its name must not send it to the bin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_moves_the_file_replaces_nothing() {
+    let fx = Fx::new();
+    let flow = Flow::line(vec![Action::Move {
+        destination: fx.p("out"),
+    }]);
+    let d = fx.dispatcher(vec![fx.rule(true, true, flow)]);
+    for text in ["lundi", "mardi !"] {
+        d.enqueue_path(&fx.write("in/scan.txt", text)).unwrap();
+        d.drain().await;
+    }
+    assert_eq!(fx.names("out"), ["scan (1).txt", "scan.txt"]);
+}
+
+/// Stamps the file it is given, as a script editing it in place would.
+struct Stamp;
+impl winflow_core::script::ScriptRunner for Stamp {
+    fn run(&self, _: &str, file: Option<&Path>, _: &str, _: Duration) -> Result<(), String> {
+        let file = file.unwrap();
+        let text = fs::read_to_string(file).unwrap();
+        fs::write(file, format!("{text}*")).unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_editing_its_own_file_does_not_run_on_its_edit() {
+    let fx = Fx::new();
+    let script = Action::RunScript {
+        script: "x".into(),
+        timeout_secs: 5,
+    };
+    let d = fx.dispatcher(vec![fx.rule(true, true, Flow::line(vec![script]))]);
+    d.set_script_runner(Arc::new(Stamp));
+    let file = fx.write("in/a.txt", "un");
+    d.enqueue(&file, true).unwrap();
+    assert_eq!(d.drain().await.len(), 1);
+    // Known as handled for good, not only for as long as the script is remembered.
+    assert_eq!(d.enqueue(&file, true), None);
+    assert_eq!(d.enqueue_path(&file), None);
+    assert_eq!(fx.read("in/a.txt"), "un*");
+}
+
+/// A rule for something else comes first in the list: it must not decide for a workbook left open.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_file_is_the_business_of_the_rule_that_takes_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fx = Fx::new();
+    let pdf_only = Flow {
+        trigger_position: None,
+        nodes: vec![
+            common::branch(
+                "b",
+                vec![common::case("c", "PDF", vec![common::ext("pdf")])],
+            ),
+            common::act("n", common::notify()),
+        ],
+        edges: vec![
+            common::edge("trigger", "out", "b"),
+            common::edge("b", "c", "n"),
+        ],
+    };
+    let rules = vec![
+        fx.rule(false, false, pdf_only),
+        fx.rule(true, true, fx.copy()),
+    ];
+    let d = fx.dispatcher(rules);
+    let file = fx.write("in/budget.xlsx", "1");
+    let open = fs::File::options()
+        .read(true)
+        .write(true)
+        .share_mode(1)
+        .open(&file)
+        .unwrap();
+    d.enqueue_path(&file).unwrap();
+    assert!(matches!(&d.drain().await[..], [JobResult::Released]));
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(matches!(&d.drain().await[..], [JobResult::Done(_)]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_made_while_the_agent_was_off_is_caught_up() {
+    let fx = Fx::new();
+    let rule = fx.rule(true, true, fx.copy());
+    let d = fx.dispatcher(vec![rule.clone()]);
+    d.enqueue_path(&fx.write("in/cv.txt", "un")).unwrap();
+    d.drain().await;
+    fx.write("in/cv.txt", "deux !");
+    let d = fx.dispatcher(vec![rule]);
+    let caught = winflow_agent::catchup::catch_up(
+        &d,
+        &[(fx.p("in"), true)],
+        Some(chrono::Utc::now()),
+        chrono::Utc::now(),
+        &QueueOpts::default(),
+        &tokio_util::sync::CancellationToken::new(),
+    );
+    assert_eq!(caught, winflow_agent::catchup::CatchUp::Enqueued(1));
+    let results = d.drain().await;
+    assert!(
+        matches!(&results[..], [JobResult::Done(_)]),
+        "{results:?} {:?}",
+        fx.names("out")
+    );
+    assert_eq!(fx.read("out/cv.txt"), "deux !");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_saved_between_two_tries_is_handled_once() {
+    use winflow_core::testing::FlakyConverter;
+    let fx = Fx::new();
+    let flow = Flow::line(vec![Action::ConvertToPdf { keep_source: true }]);
+    let flaky = Arc::new(FlakyConverter::new(1, ConvertError::Timeout));
+    let d = fx.dispatcher_with(vec![fx.rule(true, false, flow)], flaky);
+    let file = fx.write("in/cv.docx", "un");
+    d.enqueue(&file, true).unwrap();
+    assert!(matches!(&d.drain().await[..], [JobResult::Retry { .. }]));
+    fx.write("in/cv.docx", "deux !");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(d.drain().await.len(), 1);
+    assert_eq!(fx.names("in"), ["cv.docx", "cv.pdf", "sous"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_behind_a_change_goes_to_the_first_rule() {
+    let fx = Fx::new();
+    let moves = Flow::line(vec![Action::Move {
+        destination: fx.p("out"),
+    }]);
+    let first = fx.rule(false, false, moves);
+    let second = fx.rule(true, false, Flow::line(vec![common::notify()]));
+    let d = fx.dispatcher(vec![first.clone(), second]);
+    let file = fx.write("in/a.txt", "1");
+    d.enqueue(&file, true).unwrap();
+    assert_eq!(d.enqueue_path(&file), None);
+    let results = d.drain().await;
+    assert!(matches!(&results[..], [JobResult::Done(r)] if r.rule_id == first.id));
 }
