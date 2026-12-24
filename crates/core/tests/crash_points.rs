@@ -341,6 +341,7 @@ fn reconciled_source_missing_stops_the_chain() {
         target: fx.p("out").join("gone.docx"),
         partial: None,
         phase: winflow_core::IntentPhase::Planned,
+        made_from: None,
     };
     let journal = RecordingJournal::default();
     let outcome = run(

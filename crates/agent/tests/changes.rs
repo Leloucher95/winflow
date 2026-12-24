@@ -485,7 +485,7 @@ async fn a_script_editing_its_own_file_does_not_run_on_its_edit() {
 async fn an_open_file_is_the_business_of_the_rule_that_takes_it() {
     use std::os::windows::fs::OpenOptionsExt;
     let fx = Fx::new();
-    let pdf_only = Flow {
+    let comics = Flow {
         trigger_position: None,
         nodes: vec![
             common::branch(
@@ -500,7 +500,7 @@ async fn an_open_file_is_the_business_of_the_rule_that_takes_it() {
         ],
     };
     let rules = vec![
-        fx.rule(false, false, pdf_only),
+        fx.rule(false, false, comics),
         fx.rule(true, true, fx.copy()),
     ];
     let d = fx.dispatcher(rules);
@@ -575,4 +575,27 @@ async fn a_new_file_behind_a_change_goes_to_the_first_rule() {
     assert_eq!(d.enqueue_path(&file), None);
     let results = d.drain().await;
     assert!(matches!(&results[..], [JobResult::Done(r)] if r.rule_id == first.id));
+}
+
+/// « Exécuter maintenant » or a scheduled folder only found the file there: it is still a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_does_not_make_a_change_a_new_file() {
+    let fx = Fx::new();
+    let moves = Flow::line(vec![Action::Move {
+        destination: fx.p("out"),
+    }]);
+    let first = fx.rule(false, false, moves);
+    let second = fx.rule(true, false, Flow::line(vec![common::notify()]));
+    let d = fx.dispatcher(vec![first, second.clone()]);
+    let file = fx.write("in/a.txt", "1");
+    d.enqueue(&file, true).unwrap();
+    let print = winflow_core::paths::fingerprint_path(&file).unwrap();
+    let store = fx.store.clone();
+    store
+        .lock()
+        .unwrap()
+        .enqueue_pinned_job(&file, &print, second.id.unwrap(), chrono::Utc::now())
+        .unwrap();
+    d.drain().await;
+    assert!(file.exists());
 }

@@ -7,7 +7,7 @@ use crate::convert::{ConvertError, PdfConverter, CONVERTIBLE_EXTENSIONS};
 use crate::journal::{partial_path, unique_token, IntentPhase, Journal, NoJournal, StepIntent};
 use crate::model::Action;
 use crate::notifier::Notifier;
-use crate::paths::{sanitize_file_stem, unique_destination};
+use crate::paths::{fingerprint_path, sanitize_file_stem, unique_destination};
 use crate::reconcile::remove_tree;
 use crate::script::{ScriptRunner, ERR_SCRIPT_UNAVAILABLE};
 use crate::template::{render, TemplateContext, TemplateError};
@@ -383,6 +383,7 @@ pub fn apply_step(
         target: PathBuf::new(),
         partial: Some(partial_path(dir, env.token, env.index)),
         phase: IntentPhase::Planned,
+        made_from: None,
     };
 
     match action {
@@ -475,14 +476,22 @@ pub fn apply_step(
                 });
             }
             let converter = ctx.converter.ok_or(ConvertError::NoConverter)?;
+            let made_from = fingerprint_path(current)?;
             // Never convert inside the watched folder: the converter's output would trigger rules.
             let temp = tempfile::tempdir()?;
             let pdf = converter.convert(current, temp.path())?;
+            if !keep_source {
+                unchanged(current, &made_from)?;
+            }
             // The name is chosen only now: another run may have taken it during the conversion.
-            let intent = intent_in(parts.dir);
+            let intent = StepIntent {
+                made_from: Some(made_from.clone()),
+                ..intent_in(parts.dir)
+            };
             let work = WorkFile::new(parts.dir, env);
             let dst = place_result(&parts, "pdf", env, intent, work, Some(&pdf))?;
             if !keep_source {
+                unchanged(current, &made_from)?;
                 fs::remove_file(current)?;
             }
             Ok(placed(dst, false))
@@ -496,6 +505,7 @@ pub fn apply_step(
             }
             let intent = intent_in(parts.dir);
             let mut work = WorkFile::new(parts.dir, env);
+            let made_from = fingerprint_path(current)?;
             work.prepare(env, &intent, &plan.target, |to| {
                 archive::compress(current, to)?;
                 // Read back before the only other copy goes.
@@ -506,6 +516,7 @@ pub fn apply_step(
             })?;
             let dst = place_result(&parts, "zip", env, intent, work, None)?;
             if !keep_source {
+                unchanged(current, &made_from)?;
                 fs::remove_file(current)?;
             }
             Ok(placed(dst, false))
@@ -536,6 +547,7 @@ pub fn apply_step(
                     target: PathBuf::new(),
                     partial: None,
                     phase: IntentPhase::Planned,
+                    made_from: None,
                 })
                 .map_err(ActionError::Journal)?;
             runner
@@ -566,6 +578,15 @@ pub fn apply_step(
             })
         }
     }
+}
+
+/// An original about to be deleted must still be the one the result was made from. Otherwise the step is tried again,
+/// on what it has become.
+fn unchanged(original: &Path, made_from: &str) -> Result<(), ActionError> {
+    if fingerprint_path(original)? == made_from {
+        return Ok(());
+    }
+    Err(ConvertError::Failed("Le fichier a été modifié pendant son traitement.".into()).into())
 }
 
 /// Places a converted file, `stem.ext` beside the original, from its work file (made from `made` if it is not
@@ -656,8 +677,23 @@ fn extract_beside(
 #[cfg(windows)]
 pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
-    let (from, to) = (wide(from), wide(to));
+    // As `fs::rename` does: without the prefix, a path stops at 260 characters.
+    let wide = |p: &Path| -> io::Result<Vec<u16>> {
+        let full = std::path::absolute(p)?.into_os_string();
+        let text = full.to_string_lossy();
+        let mut long = std::ffi::OsString::new();
+        if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+            long.push(&full);
+        } else if let Some(share) = text.strip_prefix(r"\\") {
+            long.push(r"\\?\UNC\");
+            long.push(share);
+        } else {
+            long.push(r"\\?\");
+            long.push(&full);
+        }
+        Ok(long.encode_wide().chain([0]).collect())
+    };
+    let (from, to) = (wide(from)?, wide(to)?);
     // SAFETY: both are NUL-terminated and outlive the call.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0)

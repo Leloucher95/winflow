@@ -33,6 +33,9 @@ pub struct StepIntent {
     /// The work file the step may write its bytes to before placing them at `target`.
     pub partial: Option<PathBuf>,
     pub phase: IntentPhase,
+    /// `ConvertToPdf`: fingerprint of the original as it was converted. `None` in intents older than v0.5.
+    #[serde(default)]
+    pub made_from: Option<String>,
 }
 
 /// Durable record of a chain's progress. An `Err` stops the step before any further disk change.

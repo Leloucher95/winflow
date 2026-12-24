@@ -438,6 +438,7 @@ fn intent(index: usize) -> StepIntent {
         target: PathBuf::from("b.txt"),
         partial: None,
         phase: IntentPhase::Planned,
+        made_from: None,
     }
 }
 

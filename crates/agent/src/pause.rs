@@ -203,6 +203,7 @@ impl Pauser {
             .filter(|(_, path)| !path.exists() && path.parent().is_none_or(|dir| dir.exists()))
             .map(|(id, _)| *id)
             .collect();
+        let paused = self.info().is_some();
         let (to_tell, forget) = {
             let mut held = lock(&self.held);
             let forget: Vec<i64> = gone
@@ -210,10 +211,13 @@ impl Pauser {
                 .copied()
                 .filter(|id| held.gone.contains(id))
                 .collect();
+            // A scheduled time that came during the pause may be seen only after it, on waking up.
+            let none_yet = held.looked.is_some() && held.count == 0;
             held.count = jobs.len() - gone.len();
+            let late = (!paused && none_yet && held.count > 0).then_some(false);
             held.gone = gone;
             held.looked = Some(now);
-            (held.to_tell.take(), forget)
+            (held.to_tell.take().or(late), forget)
         };
         if let Err(e) = lock(&self.store).forget_held(&forget) {
             tracing::error!("fichiers arrivés pendant la pause : {e}");

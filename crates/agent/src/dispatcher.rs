@@ -17,6 +17,7 @@ use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use winflow_core::actions::{ActionContext, ActionError, PreviousResult};
+use winflow_core::archive::is_archive;
 use winflow_core::conditions::FileFacts;
 use winflow_core::convert::PdfConverter;
 use winflow_core::engine::{
@@ -1191,7 +1192,9 @@ impl ScriptRunner for OwnEdits<'_> {
 
 /// Whether `rule` may do something with this file as it is; what an archive holds is only read later.
 fn may_take(rule: &Rule, path: &Path) -> bool {
-    rule.flow.looks_inside() || FileFacts::from_path(path).is_ok_and(|f| rule.flow.takes(&f))
+    FileFacts::from_path(path).is_ok_and(|f| {
+        rule.flow.takes(&f) || (rule.flow.looks_inside() && is_archive(f.extension.as_deref()))
+    })
 }
 
 /// What rule `rule_id` made from the version before of the file `source` (`Trigger::replaces`).

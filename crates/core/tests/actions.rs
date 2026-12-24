@@ -467,6 +467,7 @@ fn copy_goes_through_partial_and_leaves_none() {
             target,
             partial: Some(partial_path(&f.path("drive"), TOKEN, INDEX)),
             phase: IntentPhase::Planned,
+            made_from: None,
         })]
     );
 }
@@ -569,6 +570,7 @@ fn intent_is_journaled_for_every_candidate_name() {
 fn convert_journals_placed_before_deleting_source() {
     let f = Fixture::new();
     fs::write(f.path("rapport.docx"), "doc").unwrap();
+    let made_from = winflow_core::paths::fingerprint_path(&f.path("rapport.docx")).ok();
     let journal = DiskCheckingJournal::default();
     let convert = Action::ConvertToPdf { keep_source: false };
     let out = f.step(&convert, &f.path("rapport.docx"), &journal).unwrap();
@@ -587,6 +589,7 @@ fn convert_journals_placed_before_deleting_source() {
             target: f.path("rapport.pdf"),
             partial: Some(partial_path(f.dir.path(), TOKEN, INDEX)),
             phase: IntentPhase::Placed,
+            made_from,
         }]
     );
     assert_eq!(partials(f.dir.path()), Vec::<PathBuf>::new());

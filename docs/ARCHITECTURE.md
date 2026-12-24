@@ -397,7 +397,7 @@ Une écriture du journal qui échoue arrête la chaîne (erreur passagère) : Wi
 | | phase `planned`, `P` et `T` présents et identiques | le PDF était posé : comme `placed` avec `T` présent |
 | | phase `planned`, autre cas, `I` présent | supprimer `P` ; refaire la conversion |
 | `Compress` | comme `ConvertToPdf` | |
-| `ConvertToPdf`, `Compress`, `keep_source == false` | résultat posé, mais `I` a été modifié depuis (`Compress` : le `.zip` ne contient plus les mêmes octets ; PDF : `I` est plus récent) | `I` est conservé ; refaire (nouveau nom) |
+| `ConvertToPdf`, `Compress`, `keep_source == false` | résultat posé, mais `I` a été modifié depuis (`Compress` : le `.zip` ne contient plus les mêmes octets ; PDF : l'empreinte de `I` n'est plus celle relevée avant la conversion) | `I` est conservé ; refaire (nouveau nom) |
 | `Extract` | phase `filled` (le dossier de travail était plein), `P` absent, `T` présent | étape **terminée**, sortie `I` |
 | | autre cas, `I` présent | supprimer `P` ; refaire |
 | tout | `I` absent sans autre cas applicable | échec `Le fichier n'existe plus` |

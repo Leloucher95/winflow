@@ -57,6 +57,24 @@ Défaut trouvé et corrigé : dans la liste des règles, la dernière exécution
 
 **Reste à vérifier à la main :** l'apparence des notifications Windows, et une vraie mise à jour avec l'installateur par-dessus la v0.3.
 
+## v0.5 — recette menée par Claude
+
+Jouée le 24/12/2026 sur Windows 11, version de développement, sur un profil isolé comme celle de la v0.4. Vrais fichiers, vrai Word, vraie fenêtre.
+
+| # | Scénario | Observé | OK |
+|---|---|---|---|
+| 1 | Une règle sur deux dossiers ; une règle écrite au format de la v0.4. | Les fichiers des deux dossiers sont rangés ; l'ancienne règle s'applique telle quelle. | ☑ |
+| 2 | « Si l'archive ne contient que des `.jpg`, `.png`, alors `.cbz` ». | Le `.zip` d'images devient `.cbz`, celui qui contient aussi un `.txt` ne bouge pas. | ☑ |
+| 3 | « Décompresser » 60 photos dans un dossier surveillé avec ses sous-dossiers, puis déplacer l'archive. | Dossier du même nom, 60 photos, aucune reprise par la règle. `Annuler` remet l'archive et envoie le dossier à la Corbeille. | ☑ |
+| 4 | Archive dont un fichier vise `..\..\`. | Refusée, `Échec` dans l'historique, rien d'écrit nulle part. | ☑ |
+| 5 | « Compresser en .zip » sans conserver l'original. | `.zip` au contenu identique, original supprimé après relecture. | ☑ |
+| 6 | Trois enregistrements d'un `.txt`, « Remplacer » coché ; puis un attribut changé sans toucher au contenu. | Une seule copie, la dernière ; l'attribut ne relance rien. | ☑ |
+| 7 | `CV.docx` enregistré trois fois dans Word, qui reste ouvert ; règle « Convertir en PDF, puis Déplacer ». | Un PDF quelques secondes après chaque enregistrement, un seul fichier à la fin. | ☑ |
+| 8 | Pause, deux fichiers déposés, agent tué, relancé, reprise, « Traiter ». | Rien ne bouge pendant la pause, qui survit à l'arrêt ; les nouveaux passent dès la reprise, les deux autres seulement après « Traiter ». | ☑ |
+| 9 | Dans la fenêtre : pause de 15 minutes, bandeau, « Reprendre », « Traiter », « Dupliquer » puis enregistrer. | Conforme. | ☑ |
+
+**Reste à vérifier à la main :** le sous-menu « Mettre en pause » de l'icône de notification (ses commandes ont été essayées, pas ses clics), l'apparence des notifications, et la mise à jour avec l'installateur par-dessus la v0.4.
+
 ## Limites connues (à ne pas considérer comme des échecs)
 
 - **Lecteurs réseau** : la surveillance (`ReadDirectoryChangesW`) y est peu fiable.

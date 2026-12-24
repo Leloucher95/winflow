@@ -431,6 +431,7 @@ fn an_interrupted_extraction_is_settled_from_the_disk() {
             target: target.clone(),
             partial: Some(work.clone()),
             phase,
+            made_from: None,
         };
         let state = ChainState {
             intent: Some(intent),
@@ -560,6 +561,7 @@ fn an_original_edited_since_is_never_deleted() {
             target: target.clone(),
             partial: None,
             phase: IntentPhase::Placed,
+            made_from: None,
         };
         std::thread::sleep(std::time::Duration::from_millis(30));
         fs::write(&file, "annotée").unwrap();
@@ -654,4 +656,114 @@ fn simulation_says_when_the_archive_is_locked() {
         .unwrap();
     let sim = simulate_rule(&rule, &zip, Local::now());
     assert!(sim.error.is_some() && !sim.matched);
+}
+
+/// Saves the document again while it is being converted.
+struct SavedMeanwhile;
+impl convert::PdfConverter for SavedMeanwhile {
+    fn name(&self) -> &'static str {
+        "Lent"
+    }
+    fn convert(&self, input: &Path, out: &Path) -> Result<PathBuf, convert::ConvertError> {
+        let pdf = out.join("x.pdf");
+        fs::write(&pdf, fs::read(input).unwrap()).unwrap();
+        if fs::read_to_string(input).unwrap() == "v1" {
+            fs::write(input, "version 2").unwrap();
+        }
+        Ok(pdf)
+    }
+}
+
+#[test]
+fn a_document_saved_during_its_conversion_is_converted_again_not_deleted() {
+    let d = tempfile::tempdir().unwrap();
+    let doc = d.path().join("a.docx");
+    fs::write(&doc, "v1").unwrap();
+    let ctx = ActionContext {
+        now: Local::now(),
+        converter: Some(&SavedMeanwhile),
+        notifier: &RecordingNotifier::default(),
+        script: None,
+        rule_name: "",
+    };
+    let convert = || actions::apply(&Action::ConvertToPdf { keep_source: false }, &doc, &ctx);
+    assert!(convert().unwrap_err().is_transient());
+    assert_eq!(tree(d.path()), ["a.docx"]);
+    convert().unwrap();
+    assert_eq!(tree(d.path()), ["a.pdf"]);
+    assert_eq!(
+        fs::read_to_string(d.path().join("a.pdf")).unwrap(),
+        "version 2"
+    );
+}
+
+/// Replaced by another document with an older date, before the original could be deleted.
+#[test]
+fn the_original_is_told_by_its_fingerprint_not_by_its_date() {
+    let d = tempfile::tempdir().unwrap();
+    let (doc, pdf) = (d.path().join("a.docx"), d.path().join("a.pdf"));
+    fs::write(&doc, "v1").unwrap();
+    let intent = StepIntent {
+        index: 0,
+        node_id: None,
+        action: Action::ConvertToPdf { keep_source: false },
+        input: doc.clone(),
+        target: pdf.clone(),
+        partial: None,
+        phase: IntentPhase::Placed,
+        made_from: Some(paths::fingerprint_path(&doc).unwrap()),
+    };
+    fs::write(&pdf, "%PDF").unwrap();
+    fs::write(&doc, "autre document").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    fs::File::options()
+        .write(true)
+        .open(&doc)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(reconcile(&intent).unwrap(), Reconciled::Redo);
+    assert!(doc.exists());
+}
+
+#[test]
+fn extraction_works_in_a_deep_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let mut deep = d.path().to_path_buf();
+    while deep.as_os_str().len() < 235 {
+        deep.push("sous-dossier-profond");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let path = deep.join("a.zip");
+    zip_of(&path, &[("1.txt", b"1")]);
+    assert_eq!(run(&[Action::Extract], &path).error, None);
+    assert!(deep.join("a").join("1.txt").exists());
+}
+
+/// A comic named .cbr that is a zip, as many are.
+#[test]
+fn simulation_reads_an_archive_named_as_one_on_the_way() {
+    let d = tempfile::tempdir().unwrap();
+    let rule = flow_rule(Flow {
+        trigger_position: None,
+        nodes: vec![
+            act(
+                "cbz",
+                Action::ChangeExtension {
+                    extension: "cbz".into(),
+                },
+            ),
+            branch("b", vec![case("c1", "Images", vec![holds_only(&["jpg"])])]),
+            act("fin", rename("BD_{name}")),
+        ],
+        edges: vec![
+            edge("trigger", "out", "cbz"),
+            edge("cbz", "out", "b"),
+            edge("b", "c1", "fin"),
+        ],
+    });
+    let comic = d.path().join("a.cbr");
+    zip_of(&comic, &[("1.jpg", b"1")]);
+    let sim = simulate_rule(&rule, &comic, Local::now());
+    assert_eq!(sim.final_path, Some(d.path().join("BD_a.cbz")));
 }

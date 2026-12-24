@@ -114,7 +114,10 @@ fn still_the_same(intent: &StepIntent) -> Result<bool, ActionError> {
             held => held,
         };
     }
-    // A PDF does not tell: it was made after the last save.
+    if let Some(print) = &intent.made_from {
+        return Ok(crate::paths::fingerprint_path(original)? == *print);
+    }
+    // Begun by an older version: at least, not saved since.
     let saved = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
     Ok(saved(original)? <= saved(result)?)
 }
@@ -263,6 +266,7 @@ mod tests {
             target: d.path().join("out"),
             partial: Some(partial.clone()),
             phase: IntentPhase::Planned,
+            made_from: None,
         };
         if exists(&input).is_err() {
             assert!(matches!(reconcile(&intent), Err(ActionError::Io(_))));

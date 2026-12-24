@@ -521,6 +521,7 @@ async fn a_batch_held_since_yesterday_never_powers_off() {
     fx.pauser.pause(None, Utc::now()).unwrap();
     tick(&ctx, at(21, 22, 0));
     // Resumed long before the next evening, as this clock sees it.
+    fx.pauser.tick(Utc::now());
     fx.pauser.resume(false, at(21, 22, 10).to_utc()).unwrap();
     // The next evening, nothing new: its own power off is not held back by the undecided file.
     tick(&ctx, at(22, 22, 0));
@@ -550,4 +551,30 @@ async fn run_now_is_a_decision_for_held_files() {
     fx.pauser.resume(false, Utc::now()).unwrap();
     fx.dispatcher.drain().await;
     assert!(fx.moved("a.txt") && !fx.moved("b.txt"));
+}
+
+/// On waking up the pause is often over before the scheduler looks at the time it missed.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_held_after_the_pause_are_told_too() {
+    let fx = fx();
+    fx.sorting();
+    let now = Utc::now();
+    fx.pauser.pause(Some(15), now).unwrap();
+    fx.pauser.tick(now + TimeDelta::minutes(16));
+    let file = fx.write("a.txt");
+    let held = winflow_store::Arrival {
+        held: true,
+        ..Default::default()
+    };
+    fx.store
+        .lock()
+        .unwrap()
+        .enqueue_arrival(&file, "f", held, now)
+        .unwrap();
+    for later in [20, 30, 40] {
+        fx.pauser
+            .tick(now + TimeDelta::minutes(16) + TimeDelta::seconds(later));
+    }
+    assert_eq!(fx.told().len(), 2);
+    assert!(fx.told()[1].starts_with("1 fichier(s) arrivé(s) pendant la pause"));
 }

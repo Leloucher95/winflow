@@ -44,7 +44,7 @@ pub fn simulate_rule(rule: &Rule, path: &Path, now: DateTime<Local>) -> Simulati
         }
     };
     // Read once, from the real file, whatever its name becomes on the way.
-    let mut entries = if rule.flow.looks_inside() && is_archive(facts.extension.as_deref()) {
+    let mut entries = if rule.flow.looks_inside() {
         file_names(path)
     } else {
         Ok(None)

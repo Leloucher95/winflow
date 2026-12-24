@@ -340,7 +340,8 @@ impl Store {
             |r| r.get(0),
         )?;
         if active {
-            if !changed {
+            // A scan (pinned) only found it there.
+            if !changed && pinned.is_none() {
                 // A new file: the rules that do not take changes count again.
                 tx.execute(
                     "UPDATE jobs SET changed = 0

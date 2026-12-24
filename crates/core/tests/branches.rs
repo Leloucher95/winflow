@@ -295,6 +295,7 @@ fn an_intent_wins_over_the_branch_that_led_to_it() {
             target: target.clone(),
             partial: None,
             phase: IntentPhase::Planned,
+            made_from: None,
         }),
     };
     let o = run(&flow, state, &NoJournal);
